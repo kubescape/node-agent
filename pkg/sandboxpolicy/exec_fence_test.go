@@ -111,15 +111,8 @@ func (p *reconcileFenceProbe) BeforeReplace(_ context.Context, b Binding, revisi
 // removed or empty-exec candidate).
 func (p *reconcileFenceProbe) PrepareWithdrawal(_ context.Context, b Binding) (bool, error) {
 	p.withdrawalAsked = append(p.withdrawalAsked, b.ContainerID)
-	for i := len(p.prepared) - 1; p.requireOff && i >= 0; i-- {
-		c := p.prepared[i]
-		if bindingKey(c.Binding) != bindingKey(b) {
-			continue
-		}
-		if !c.Known || (!c.NoExec && len(c.Plan.Policies) != 0) {
-			return false, errors.New("withdrawal lacks authoritative Off classification")
-		}
-		break
+	if err := p.offClassified(b); err != nil {
+		return false, err
 	}
 	if p.inherited {
 		if p.sealed == nil {
@@ -147,9 +140,29 @@ func (p *reconcileFenceProbe) VerifyAndMove(_ context.Context, b Binding, revisi
 	return fmt.Errorf("attempted release outside known census")
 }
 
+// offClassified, with requireOff, refuses as ExecFenceManager.withdrawal
+// does (PrepareWithdrawal and Withdrawn) a binding whose last census
+// classification is not Off.
+func (p *reconcileFenceProbe) offClassified(b Binding) error {
+	for i := len(p.prepared) - 1; p.requireOff && i >= 0; i-- {
+		c := p.prepared[i]
+		if bindingKey(c.Binding) != bindingKey(b) {
+			continue
+		}
+		if !c.Known || (!c.NoExec && len(c.Plan.Policies) != 0) {
+			return errors.New("withdrawal lacks authoritative Off classification")
+		}
+		break
+	}
+	return nil
+}
+
 func (p *reconcileFenceProbe) Withdrawn(_ context.Context, b Binding) error {
 	if p.withdrawnError != nil {
 		return p.withdrawnError
+	}
+	if err := p.offClassified(b); err != nil {
+		return err
 	}
 	if _, live := p.backend.plans[bindingKey(b)]; live {
 		return fmt.Errorf("attempted Off before native withdrawal commit")

@@ -37,8 +37,38 @@ type fakeBackend struct {
 	mappingsNotEnforceable bool
 	// withdrawUnconfirmed: Withdraw commits but cannot confirm removal.
 	withdrawUnconfirmed bool
+	// withdrawUnconfirmedNoError: as withdrawUnconfirmed, with no error.
+	withdrawUnconfirmedNoError bool
 	// withdrawFail fails Withdraw only (Replace still commits).
 	withdrawFail bool
+	// retired: the records whose Withdraw committed with a cleanup error
+	// (withdrawPostCommit), which RetryRetired stops unless held;
+	// retiredStops counts those stops.
+	retired      map[string]retiredRecord
+	retiredStops int
+}
+
+// retiredRecord is a fakeBackend retired record. backoff: its failed stop
+// was just now, so the next RetryRetired skips it once (as
+// FullBackend's backoff after any failed stop).
+type retiredRecord struct {
+	binding Binding
+	backoff bool
+}
+
+// RetryRetired stops each retired record whose binding is not held (as
+// igbackend.FullBackend.RetryRetired).
+func (b *fakeBackend) RetryRetired(_ context.Context, held func(Binding) bool) {
+	for k, r := range b.retired {
+		switch {
+		case r.backoff:
+			r.backoff = false
+			b.retired[k] = r
+		case held == nil || !held(r.binding):
+			b.retiredStops++
+			delete(b.retired, k)
+		}
+	}
 }
 
 func (b *fakeBackend) Replace(_ context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
@@ -105,9 +135,17 @@ func (b *fakeBackend) Withdraw(_ context.Context, binding Binding) (WithdrawResu
 	if b.withdrawUnconfirmed {
 		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, errors.New("withdrawal not confirmed")
 	}
+	if b.withdrawUnconfirmedNoError {
+		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, nil
+	}
 	if b.withdrawPostCommit {
+		if b.retired == nil {
+			b.retired = map[string]retiredRecord{}
+		}
+		b.retired[bindingKey(binding)] = retiredRecord{binding: binding, backoff: true}
 		return WithdrawResult{Committed: true}, errors.New("withdraw cleanup failed after commit")
 	}
+	delete(b.retired, bindingKey(binding))
 	return WithdrawResult{Committed: true}, nil
 }
 

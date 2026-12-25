@@ -81,15 +81,18 @@ type OTELMetricsManager struct {
 	alertSuppressedTotal metric.Int64Counter
 
 	// SandboxPolicy verdict telemetry
-	sandboxExporterEventsTotal  metric.Int64Counter
-	sandboxKernelEventsTotal    metric.Int64Counter
-	sandboxSectionExporterTotal metric.Int64Counter
-	sandboxSectionKernelTotal   metric.Int64Counter
-	sandboxDecodeErrorsTotal    metric.Int64Counter
-	sandboxKernelStatsComplete  metric.Float64Gauge
-	sandboxAdoptedNoPolicy      metric.Float64Gauge
-	sandboxStartGateState       metric.Float64Gauge
-	sandboxStartGateDisconnects metric.Int64Counter
+	sandboxExporterEventsTotal      metric.Int64Counter
+	sandboxKernelEventsTotal        metric.Int64Counter
+	sandboxSectionExporterTotal     metric.Int64Counter
+	sandboxSectionKernelTotal       metric.Int64Counter
+	sandboxDecodeErrorsTotal        metric.Int64Counter
+	sandboxKernelStatsComplete      metric.Float64Gauge
+	sandboxAdoptedNoPolicy          metric.Float64Gauge
+	sandboxStartGateState           metric.Float64Gauge
+	sandboxStartGateDisconnects     metric.Int64Counter
+	sandboxExecModeSwitchTotal      metric.Int64Counter
+	sandboxExecModeSwitchDrain      metric.Float64Histogram
+	sandboxExecModeSwitchIneligible metric.Float64Gauge
 
 	// Live container count — incremented on start, decremented on stop.
 	// Exposed as node_agent.container.count observable gauge.
@@ -284,6 +287,14 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		"NRI start gate connection state: 1 for the current state (Connected/Connecting/Unavailable), 0 for the others")
 	m.sandboxStartGateDisconnects = mustCounter("node_agent.sandbox_policy.start_gate.disconnects.total",
 		"Registered NRI connections the start gate lost")
+	m.sandboxExecModeSwitchTotal = mustCounter("node_agent.sandbox_policy.exec_mode_switch.total",
+		"Live exec mode switch outcomes of running containers, by direction and result")
+	m.sandboxExecModeSwitchDrain = mustHistogram("node_agent.sandbox_policy.exec_mode_switch.drain_seconds",
+		"Duration of a live exec mode switch's exec backend call (committed, or refused while in-flight execs drained); other sections' work is not included", "s",
+		[]float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 15, 30})
+
+	m.sandboxExecModeSwitchIneligible = mustGauge("node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings",
+		"Audit exec bindings whose policy moved toward Strict at the last reconcile, by census: ineligible (IG's class-change census read Audit history, a restart is needed) or unknown (the census could not be read)")
 
 	registerResourceMetrics(meter, &m.containerCount, ownContainerID, ownPodUID, hostCgroupMounted)
 
@@ -654,6 +665,19 @@ func (m *OTELMetricsManager) SetSandboxPolicyStartGateState(state string, curren
 
 func (m *OTELMetricsManager) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
 	m.sandboxStartGateDisconnects.Add(context.Background(), sandboxDelta(delta))
+}
+
+func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitch(direction, result string) {
+	m.sandboxExecModeSwitchTotal.Add(context.Background(), 1, metric.WithAttributes(attribute.String("direction", direction), attribute.String("result", result)))
+}
+
+func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int) {
+	m.sandboxExecModeSwitchIneligible.Record(context.Background(), float64(ineligible), metric.WithAttributes(attribute.String("census", "ineligible")))
+	m.sandboxExecModeSwitchIneligible.Record(context.Background(), float64(unknown), metric.WithAttributes(attribute.String("census", "unknown")))
+}
+
+func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitchDrain(seconds float64) {
+	m.sandboxExecModeSwitchDrain.Record(context.Background(), seconds)
 }
 
 func (m *OTELMetricsManager) SetSandboxPolicyAdoptedWithoutPolicy(section string, bindings int) {

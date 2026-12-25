@@ -32,6 +32,15 @@ type fakeMaps struct {
 	// onDelete, when set, runs before every DeleteBinding; failDelete fails it for a cgroup.
 	onDelete   func(cgroup uint64)
 	failDelete map[uint64]bool
+	// renewals counts RenewLease calls; lapsed is what the next one reports, renewErr fails them.
+	// pending is the persistent recovery flag, clears counts its clears.
+	renewals int
+	lapsed   bool
+	renewErr error
+	pending  bool
+	clears   int
+	// failBindings fails that many Bindings reads.
+	failBindings int
 }
 
 func newFakeMaps() *fakeMaps {
@@ -49,6 +58,10 @@ func (f *fakeMaps) Bindings() (map[uint64]Binding, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failBindings > 0 {
+		f.failBindings--
+		return nil, errInjected
+	}
 	out := map[uint64]Binding{}
 	for k, v := range f.bindings {
 		out[k] = v
@@ -62,6 +75,25 @@ func (f *fakeMaps) SetBinding(cgroup uint64, b Binding) error {
 		return errInjected
 	}
 	f.bindings[cgroup] = b
+	return nil
+}
+func (f *fakeMaps) RenewLease() (bool, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return false, false, f.renewErr
+	}
+	f.renewals++
+	lapsed := f.lapsed
+	f.lapsed = false
+	f.pending = f.pending || lapsed
+	return lapsed, f.pending, nil
+}
+func (f *fakeMaps) ClearRecoveryPending() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clears++
+	f.pending = false
 	return nil
 }
 func (f *fakeMaps) DeleteBinding(cgroup uint64) error {

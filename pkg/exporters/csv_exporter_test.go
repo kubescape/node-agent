@@ -16,6 +16,7 @@ import (
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func TestCsvExporter(t *testing.T) {
@@ -25,7 +26,7 @@ func TestCsvExporter(t *testing.T) {
 			FixSuggestions: "Check the profile",
 			Timestamp:      time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
 		},
-		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{PID: 10, PPID: 3, Comm: "test-process"}},
+		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{PID: 10, PPID: 3, Comm: "test-process", Uid: ptr.To(uint32(1000)), Gid: ptr.To(uint32(3000))}},
 		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
 			ContainerID:   "testcontainerid",
 			ContainerName: "testcontainer",
@@ -78,7 +79,7 @@ func TestCsvExporter(t *testing.T) {
 
 	ruleRecords := [][]string{
 		{"Rule Name", "Alert Message", "Fix Suggestion", "Pod Name", "Container Name", "Namespace", "Container ID", "PID", "Comm", "UID", "GID", "PPID", "Timestamp"},
-		{"testrule", "Application profile is missing, check the pod", "Check the profile", "testpodname", "testcontainer", "testnamespace", "testcontainerid", "10", "test-process", "0", "0", "3", "2026-01-02 03:04:05 +0000 UTC"},
+		{"testrule", "Application profile is missing, check the pod", "Check the profile", "testpodname", "testcontainer", "testnamespace", "testcontainerid", "10", "test-process", "1000", "3000", "3", "2026-01-02 03:04:05 +0000 UTC"},
 	}
 	malwareRecords := [][]string{
 		{"Malware Name", "Description", "Cmdline", "MD5 Hash", "SHA256 Hash", "SHA1 Hash", "Size", "Namespace", "Pod Name", "Container Name", "Container ID", "Container Image", "Container Image Digest"},

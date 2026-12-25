@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -429,5 +430,286 @@ func TestCompatTask(t *testing.T) {
 	}
 	if after[rootbarrier.OpUnshareNS] != before[rootbarrier.OpUnshareNS] {
 		t.Error("an ia32 unshare was judged with the x86_64 syscall numbers")
+	}
+}
+
+const syscallHelperEnv = "IG_ROOT_BARRIER_SYSCALL_HELPER"
+
+// syscallProbes are the calls the capable program judges by syscall number.
+// A setup failure panics: its errno must not read as the verdict of the call.
+var syscallProbes = map[string]struct {
+	op   rootbarrier.Op
+	call func(high uintptr) unix.Errno
+}{
+	"unshare": {rootbarrier.OpUnshareNS, func(high uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall(unix.SYS_UNSHARE|high, unix.CLONE_NEWNS, 0, 0)
+		return errno
+	}},
+	"setns": {rootbarrier.OpSetns, func(high uintptr) unix.Errno {
+		fd, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			panic(err)
+		}
+		// setns refuses a mount namespace for a thread that shares its
+		// fs_struct.
+		if err := unix.Unshare(unix.CLONE_FS); err != nil {
+			panic(err)
+		}
+		_, _, errno := unix.RawSyscall(unix.SYS_SETNS|high, uintptr(fd), unix.CLONE_NEWNS, 0)
+		return errno
+	}},
+	"fsopen": {rootbarrier.OpNewMount, func(high uintptr) unix.Errno {
+		name := []byte("tmpfs\x00")
+		_, _, errno := unix.RawSyscall(unix.SYS_FSOPEN|high, uintptr(unsafe.Pointer(&name[0])), 0, 0)
+		return errno
+	}},
+}
+
+// The flags of Linux 7.1 that create an empty mount namespace.
+const (
+	unshareEmptyMntns = 0x00100000 // CLONE_PARENT_SETTID in clone and clone3
+	cloneEmptyMntns   = 1 << 37    // clone3 only
+)
+
+// inheritedFsFd is a tmpfs superblock (fsopen) in the helper process.
+const inheritedFsFd = 3
+
+// tmpfsSuperblock is a new tmpfs superblock to pass to a helper.
+func tmpfsSuperblock(t *testing.T) *os.File {
+	t.Helper()
+	fd, err := unix.Fsopen("tmpfs", unix.FSOPEN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.FsconfigCreate(fd); err != nil {
+		t.Fatal(err)
+	}
+	return os.NewFile(uintptr(fd), "tmpfs")
+}
+
+// rawClone returns the errno of one clone or clone3; the child exits at once.
+//
+//go:norace
+//go:nosplit
+func rawClone(nr, a, b, c uintptr) unix.Errno {
+	pid, _, errno := unix.RawSyscall(nr, a, b, c)
+	if pid == 0 && errno == 0 {
+		for {
+			unix.RawSyscall(unix.SYS_EXIT_GROUP, 0, 0, 0)
+		}
+	}
+	return errno
+}
+
+// emptyMntnsProbes are the calls that create a mount namespace with flags of
+// Linux 7.0 and 7.1, and a clone with the flag value that only unshare reads
+// as one.
+var emptyMntnsProbes = map[string]struct {
+	op   rootbarrier.Op
+	call func(high uintptr) unix.Errno
+}{
+	"unshare-empty": {rootbarrier.OpUnshareNS, func(uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall(unix.SYS_UNSHARE, unshareEmptyMntns, 0, 0)
+		return errno
+	}},
+	"unshare-empty-newuts": {rootbarrier.OpUnshareNS, func(uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall(unix.SYS_UNSHARE, unshareEmptyMntns|unix.CLONE_NEWUTS, 0, 0)
+		return errno
+	}},
+	"clone3-empty": {rootbarrier.OpCloneNS, func(uintptr) unix.Errno {
+		// struct clone_args: flags first, exit_signal fifth.
+		args := [8]uint64{0: cloneEmptyMntns, 4: uint64(unix.SIGCHLD)}
+		return rawClone(unix.SYS_CLONE3, uintptr(unsafe.Pointer(&args)), unsafe.Sizeof(args), 0)
+	}},
+	// OPEN_TREE_NAMESPACE (Linux 7.0): the mount namespace comes as a file.
+	"open-tree-namespace": {rootbarrier.OpNewMount, func(uintptr) unix.Errno {
+		root := []byte("/\x00")
+		_, _, errno := unix.RawSyscall(unix.SYS_OPEN_TREE, 0, uintptr(unsafe.Pointer(&root[0])), 2)
+		return errno
+	}},
+	// FSMOUNT_NAMESPACE (Linux 7.1), on a superblock that another process
+	// created: a covered task cannot call fsopen.
+	"fsmount-namespace": {rootbarrier.OpNewMount, func(uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall(unix.SYS_FSMOUNT, inheritedFsFd, 2, 0)
+		return errno
+	}},
+	"clone-parent-settid": {rootbarrier.OpCloneNS, func(uintptr) unix.Errno {
+		var tid int32
+		return rawClone(unix.SYS_CLONE, unshareEmptyMntns|uintptr(unix.SIGCHLD), 0, uintptr(unsafe.Pointer(&tid)))
+	}},
+}
+
+// kernelHas reports whether the running kernel is Linux major.minor or newer.
+func kernelHas(t *testing.T, major, minor int) bool {
+	t.Helper()
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		t.Fatal(err)
+	}
+	release := unix.ByteSliceToString(uts.Release[:])
+	var maj, min int
+	if _, err := fmt.Sscanf(release, "%d.%d", &maj, &min); err != nil {
+		t.Fatalf("kernel release %q: %v", release, err)
+	}
+	return maj > major || maj == major && min >= minor
+}
+
+// TestSyscallHelper is run by TestSyscallNumberHighBits and TestEmptyMntns, as
+// a process in the cgroup under test. It prints the errno of one probe.
+func TestSyscallHelper(t *testing.T) {
+	name, high, ok := strings.Cut(os.Getenv(syscallHelperEnv), ",")
+	if !ok {
+		t.Skip("helper process of TestSyscallNumberHighBits")
+	}
+	runtime.LockOSThread() // never unlocked: the thread ends with its namespaces
+	var bits uintptr
+	if high == "1" {
+		bits = 1 << 32
+	}
+	probe, ok := syscallProbes[name]
+	if !ok {
+		probe = emptyMntnsProbes[name]
+	}
+	fmt.Printf("errno=%d\n", int(probe.call(bits)))
+}
+
+// The kernel ignores bits 32 to 63 of an x86_64 syscall number, so a call
+// with such a bit set gets the same verdict as the plain call: denied for a
+// covered task, and allowed and counted for an Audit fault.
+func TestSyscallNumberHighBits(t *testing.T) {
+	optIn(t)
+	if runtime.GOARCH != "amd64" {
+		t.Skip("only x86_64 keeps the upper half of the syscall number")
+	}
+	collection := load(t, compile(t, "testdata/barrier.bpf.c"))
+	attach(t, collection, programs(rootbarrier.Hooks)...)
+	cgroup := coverCgroup(t, collection)
+	var st unix.Stat_t
+	if err := unix.Stat(cgroup, &st); err != nil {
+		t.Fatal(err)
+	}
+	denials := func(op rootbarrier.Op) uint64 {
+		counts, err := rootbarrier.Denials(collection.Maps[rootbarrier.CountersMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return counts[op]
+	}
+	allowedFaults := func(rootbarrier.Op) uint64 {
+		counts, err := rootbarrier.Faults(collection.Maps[rootbarrier.FaultsMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return counts[rootbarrier.FaultAllowed]
+	}
+	for _, mode := range []struct {
+		name     string
+		coverage uint32
+		count    func(rootbarrier.Op) uint64
+		errno    unix.Errno
+	}{{"strict", 1, denials, unix.EPERM}, {"audit fault", 3, allowedFaults, 0}} {
+		if err := collection.Maps["covered_cgroups"].Put(st.Ino, mode.coverage); err != nil {
+			t.Fatal(err)
+		}
+		for name, probe := range syscallProbes {
+			for _, high := range []int{0, 1} {
+				t.Run(fmt.Sprintf("%s/%s/high=%d", mode.name, name, high), func(t *testing.T) {
+					before := mode.count(probe.op)
+					script := fmt.Sprintf("echo $$ > %s/cgroup.procs && exec env %s=%s,%d %s -test.run=^TestSyscallHelper$", cgroup, syscallHelperEnv, name, high, os.Args[0])
+					out, err := exec.Command("sh", "-c", script).CombinedOutput()
+					if err != nil {
+						t.Fatalf("helper: %v: %s", err, out)
+					}
+					if want := fmt.Sprintf("errno=%d\n", int(mode.errno)); !strings.Contains(string(out), want) {
+						t.Errorf("got %q, want %q", out, want)
+					}
+					if mode.count(probe.op) == before {
+						t.Error("the barrier did not count the call")
+					}
+				})
+			}
+		}
+	}
+}
+
+// An empty mount namespace (Linux 7.1) is a new mount namespace: denied for a
+// covered task, and allowed and counted for an Audit fault. An older kernel
+// refuses the flags before any hook runs, so the barrier counts nothing. A
+// kernel whose release has a flag must accept it.
+func TestEmptyMntns(t *testing.T) {
+	optIn(t)
+	collection := load(t, compile(t, "testdata/barrier.bpf.c"))
+	attach(t, collection, programs(rootbarrier.Hooks)...)
+	cgroup := coverCgroup(t, collection)
+	var st unix.Stat_t
+	if err := unix.Stat(cgroup, &st); err != nil {
+		t.Fatal(err)
+	}
+	counts := func(op rootbarrier.Op) (denied, allowed uint64) {
+		denials, err := rootbarrier.Denials(collection.Maps[rootbarrier.CountersMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		faults, err := rootbarrier.Faults(collection.Maps[rootbarrier.FaultsMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return denials[op], faults[rootbarrier.FaultAllowed]
+	}
+	// probe returns the errno of one probe in the cgroup.
+	probe := func(t *testing.T, cgroup, name string) unix.Errno {
+		script := fmt.Sprintf("echo $$ > %s/cgroup.procs && exec env %s=%s,0 %s -test.run=^TestSyscallHelper$", cgroup, syscallHelperEnv, name, os.Args[0])
+		cmd := exec.Command("sh", "-c", script)
+		fs := tmpfsSuperblock(t)
+		defer fs.Close()
+		cmd.ExtraFiles = []*os.File{fs} // inheritedFsFd
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helper: %v: %s", err, out)
+		}
+		var errno int
+		if _, err := fmt.Sscanf(string(out), "errno=%d", &errno); err != nil {
+			t.Fatalf("helper: %v: %s", err, out)
+		}
+		return unix.Errno(errno)
+	}
+	for _, mode := range []struct {
+		name     string
+		coverage uint32
+	}{{"strict", 1}, {"audit fault", 3}} {
+		if err := collection.Maps["covered_cgroups"].Put(st.Ino, mode.coverage); err != nil {
+			t.Fatal(err)
+		}
+		for name, p := range emptyMntnsProbes {
+			t.Run(mode.name+"/"+name, func(t *testing.T) {
+				// The root cgroup is not covered: the kernel's own answer.
+				want := probe(t, "/sys/fs/cgroup", name)
+				since := 1 // Linux 7.1
+				if name == "open-tree-namespace" {
+					since = 0
+				}
+				if want != 0 && (want != unix.EINVAL || name == "clone-parent-settid" || kernelHas(t, 7, since)) {
+					t.Fatalf("outside the covered cgroup: errno %d", want)
+				}
+				var wantDenied, wantAllowed uint64
+				switch {
+				case name == "clone-parent-settid":
+				case want == unix.EINVAL && name != "fsmount-namespace":
+					// No hook runs. (Before Linux 7.1 fsmount checks
+					// CAP_SYS_ADMIN before its flags, so it is judged.)
+					t.Log("the kernel does not know the flag (Linux 7.0 or 7.1)")
+				case mode.coverage == 1:
+					want, wantDenied = unix.EPERM, 1
+				default:
+					wantAllowed = 1
+				}
+				denied, allowed := counts(p.op)
+				got := probe(t, cgroup, name)
+				deniedAfter, allowedAfter := counts(p.op)
+				if got != want || deniedAfter-denied != wantDenied || allowedAfter-allowed != wantAllowed {
+					t.Errorf("errno %d, %d denied, %d allowed by a fault; want %d, %d, %d", got, deniedAfter-denied, allowedAfter-allowed, want, wantDenied, wantAllowed)
+				}
+			})
+		}
 	}
 }

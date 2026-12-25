@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,6 +69,9 @@ type Options struct {
 	ExecHoldGrace time.Duration
 	// Now returns the current time (nil: time.Now). Tests set it.
 	Now func() time.Time
+	// ExecModeSwitchMetrics receives the live exec mode switch metrics
+	// (nil: not exported).
+	ExecModeSwitchMetrics ExecModeSwitchMetrics
 }
 
 // HooksUnproven lists the hooks of a section not proven to run (hook ->
@@ -100,26 +102,78 @@ type installed struct {
 	// (ExecModeSwitchRestartRequired) only when every unconfirmed binding of
 	// the policy has it.
 	execKeepsAudit bool
+	// execKeepsStrict: the binding is unconfirmed only because the fence
+	// keeps its child Strict under a refused Audit plan (keepsStrictOnly),
+	// or under this agent's Audit route until it releases a previous
+	// agent's child (adoptedOnly),
+	// also when another section committed (a partial commit). Status
+	// excludes it from the other unconfirmed causes, so an interrupted
+	// switch still reports ExecModeSwitchInterrupted (R7).
+	execKeepsStrict bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
 	fenceWithdrawPending bool
+	// execWeakenPending: the exec section committed a Strict to Audit
+	// switch whose fence step is pending (ExecFenceWeakenPendingError): the
+	// Audit route enforces and attested, the fence child is still Strict.
+	// Status keeps Ready, notes it and holds appliedGeneration back; the
+	// note stays also when another section leaves the binding unconfirmed
+	// (R7: a pending weaken always names its cause). execWeakenCause is
+	// the fence's error, named in that note.
+	execWeakenPending bool
+	execWeakenCause   string
+	// execSplit: the binding committed (another section moved) while its
+	// exec section did not (refused, held): exec still runs execPolicies,
+	// not plan's exec policies. Read through committedExec.
+	execSplit    bool
+	execPolicies []CompiledPolicy
+	// execRoute is the incarnation of the committed exec route (0: none),
+	// new whenever exec commits another exec revision (execRevision), or
+	// the same one after a withdrawal; a commit of another section keeps
+	// it. A class-change census is used only for the route it read
+	// (censusWant).
+	execRoute    uint64
+	execRevision string
+	// execWithdrawPending: replaceExec's fence withdrawal of the binding's
+	// exec route (an empty exec plan where a route ran) failed; the next
+	// replace runs it again, and the binding stays unconfirmed until then.
+	execWithdrawPending bool
+	// fenceOnly (a tombstone): its backend withdrawal committed cleanly,
+	// with no earlier exec cleanup error left; only the fence step is
+	// left, so a retry never withdraws the key again (the key may hold a
+	// plan published after it).
+	fenceOnly bool
+}
+
+// committedExec is the exec plan the exec section itself committed: the
+// exec class and route come only from exec's own commit, never from a
+// commit of the other sections.
+func (i installed) committedExec() []CompiledPolicy {
+	if i.execSplit {
+		return i.execPolicies
+	}
+	return execPolicies(i.plan)
 }
 
 type Controller struct {
-	mu           sync.Mutex
-	client       dynamic.Interface
-	backend      Backend
-	resolver     SourceResolver
-	writer       StatusWriter
-	options      Options
-	objects      map[string]*unstructured.Unstructured
-	bindings     map[string]Binding
-	active       map[string]installed
-	withdrawals  map[string]installed
-	lastError    error
-	bindingError error
-	configError  error
+	mu          sync.Mutex
+	client      dynamic.Interface
+	backend     Backend
+	resolver    SourceResolver
+	writer      StatusWriter
+	options     Options
+	objects     map[string]*unstructured.Unstructured
+	bindings    map[string]Binding
+	active      map[string]installed
+	withdrawals map[string]installed
+	// supersededOff holds the running containers whose tombstone skipped
+	// its fence Off step for a replacement exec plan (reconcile), until
+	// that plan commits, the step is done, or the container is gone.
+	supersededOff map[string]Binding
+	lastError     error
+	bindingError  error
+	configError   error
 	// clusterCIDRs fills the clusterInternal class (SetClusterCIDRs).
 	clusterCIDRs ClusterCIDRs
 	// readClusterCIDRs, when set, reads the class (SetClusterCIDRsReader).
@@ -162,7 +216,8 @@ type Controller struct {
 	// (publishClassifySnap). Nil until the first reconcile.
 	classify atomic.Pointer[classifySnap]
 	// bindingPending is a non-fatal *BindingPendingError from the last snapshot:
-	// its bindings were applied, but every policy stays Ready False.
+	// its bindings were applied, but the policies it concerns stay Ready False
+	// (pendingFor).
 	bindingPending error
 	// failedBindings counts, per policy UID, the bindings of the last
 	// reconcile that selected the policy and failed to apply it.
@@ -192,6 +247,53 @@ type Controller struct {
 	// (pruneExecHolds, at each reconcile) or when an exec policy of the
 	// same class comes back. Guarded by mu.
 	execHolds map[string]execHold
+	// execSwitches: bindings with a Strict to Audit switch in progress
+	// (markClassChange), pruned with the binding. Guarded by mu.
+	execSwitches map[string]execSwitch
+	// strictCensusReads: IG's Audit to Strict census of each binding whose
+	// policy moved toward Strict, read once per reconcile (strictCensus);
+	// strictEligible is built from them (refreshStrictEligibility). Both
+	// are reset at each reconcile and before every other status write
+	// (resetStrictEligibility). Guarded by mu.
+	strictCensusReads map[string]strictCensusRead
+	// strictCensusBudget bounds one round of census reads outside c.mu
+	// (readWantedCensuses; 0: execSwitchBudget).
+	strictCensusBudget time.Duration
+	// censusCache: the last census read outside c.mu per binding, used by
+	// strictCensus only for the same identity, plan revision and policy;
+	// censusWanted: the reads strictCensus asked for since the last round
+	// (each use asks again, so a read is never older than one round);
+	// censusMissed: one of them had no usable read (a new Strict edit),
+	// so Refresh reads and reconciles once more. Pruned to c.bindings at
+	// each round. Guarded by mu.
+	censusCache  map[string]censusCacheEntry
+	censusWanted map[string]censusWant
+	censusMissed map[string]bool
+	// execRouteSeq numbers the exec routes (installed.execRoute). Guarded
+	// by mu.
+	execRouteSeq uint64
+	// censusSeq orders census reads and commit refusals; censusTurn is, per
+	// binding, when it last had its full turn in a round (or was first
+	// wanted), so the next round starts with the one waiting longest.
+	// Pruned to c.bindings at each round. Guarded by mu.
+	censusSeq  uint64
+	censusTurn map[string]uint64
+	// switchReported: the switch results counted in the current Refresh
+	// (reportSwitch; nil outside one: no suppression). Guarded by mu.
+	switchReported map[string]bool
+	// rollbackSpent is the rollback time of this reconcile under c.mu
+	// (rollbackStrengthen), capped at rollbackCap (0: execRollbackLockCap);
+	// reset with strictCensusReads.
+	rollbackSpent time.Duration
+	rollbackCap   time.Duration
+	// strictCounted: the bindings the last refreshStrictEligibility counted
+	// in the gauge (kept through resets: a configuration or discovery
+	// failure reports those still live as unknown, gaugeUnknown).
+	strictCounted map[string]bool
+	// rollbackRetried: the pending rollbacks retried in this reconcile
+	// (attemptRollback), one attempt each; reset with the deadlines.
+	rollbackRetried map[string]bool
+	strictEligible  map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1029,6 +1131,8 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 			report = c.report(p, errExecStatusNotReported)
 		} else {
 			report = report.DeepCopy()
+			// The census behind it is not current.
+			report.Status.Conditions = slices.DeleteFunc(report.Status.Conditions, func(c metav1.Condition) bool { return c.Type == ExecStrictEligible })
 		}
 		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
@@ -1119,6 +1223,7 @@ func (c *Controller) stopReporting(ctx context.Context, reason, message string) 
 }
 
 func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
+	c.resetStrictEligibility(gaugeStop)
 	if c.writer == nil {
 		return nil
 	}
@@ -1303,6 +1408,29 @@ type preparedExecBinding struct {
 	// holdFenceRetry: execTerminal with the fence step of its withdrawal
 	// pending (execHold.fencePending).
 	holdFenceRetry bool
+	// classChange: plan carries the Strict to Audit switch intent
+	// (markClassChange).
+	classChange bool
+	// switchUnsupported: a Strict to Audit switch of a live route that
+	// this node cannot do (no capability): today's refusal applies.
+	switchUnsupported bool
+	// toStrict: classChange is an Audit to Strict switch (SUB-10616): IG's
+	// census read eligible before the fence census.
+	toStrict bool
+	// strictRefused: an Audit to Strict edit of a live route that IG's
+	// census read as ineligible (strictCensus) or could not read (nil):
+	// no intent, the last-good Audit route is kept, and the keeps-Audit
+	// refusal names the history.
+	strictRefused bool
+	strictCensus  *ExecStrictCensus
+	// strictUnread: strictRefused for an unstamped census and nothing else
+	// (ExecStrictCensus.unreadOnly): no history read, so no history
+	// claimed and no restart asked for; ExecModeSwitching, retried.
+	strictUnread bool
+	// strictNotRead: strictUnread only because no census was read outside
+	// c.mu yet (errCensusNotRead): Refresh reads it and reconciles again,
+	// so this pass counts no switch result.
+	strictNotRead bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1449,6 +1577,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	var built *configBuild
 	defer func() { c.publishClassifySnap(built) }()
 	c.plansComplete.Store(false)
+	c.resetStrictEligibility(gaugeKeep)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
 	}
@@ -1476,12 +1605,17 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// as above; every other pod's census committed.
 	held := map[types.UID]error{}
 	if c.options.ExecFence != nil {
+		// Every pending rollback first, before any census of the refresh.
+		c.retryPendingRollbacks(ctx)
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
+			b := c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 			prepared[key] = b
-			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
+			candidate := holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b)
+			sw := c.execSwitches[key]
+			candidate.ExecWithdrawn = sw.released && sw.rollbackEnded
+			fenceCandidates = append(fenceCandidates, candidate)
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
@@ -1535,8 +1669,34 @@ func (c *Controller) reconcile(ctx context.Context) error {
 
 	// Finish committed removals before admitting a new plan for the same identity.
 	// Tombstones are cleanup ownership only, never evidence of active protection.
-	for _, old := range c.withdrawals {
-		if err := c.withdraw(ctx, old); err != nil {
+	for key, old := range c.withdrawals {
+		superseded := false
+		if p, live := prepared[key]; live && old.fenceWithdrawPending && p.err == nil && !p.noExec() && c.execPlan(p.plan).Revision != "" {
+			// The census classifies the live container for an exec plan
+			// again (a replacement policy), never Off: this retry skips the
+			// old Off step (Withdrawn would refuse it), and the
+			// replacement's own fence handover decides the child once the
+			// tombstone clears. A candidate with only an error (an invalid
+			// policy, a profile read error) has no replacement plan: the
+			// step stays.
+			// Until the replacement commits, supersededOff keeps the step:
+			// a census or backend failure can keep it from committing,
+			// and it can go away before it does.
+			superseded = true
+			old.fenceWithdrawPending, old.execWithdrawPending = false, false
+			if c.supersededOff == nil {
+				c.supersededOff = map[string]Binding{}
+			}
+			c.supersededOff[key] = c.bindings[key]
+		}
+		err := c.withdraw(ctx, old)
+		if t, kept := c.withdrawals[key]; kept && superseded {
+			// The tombstone stays (a cleanup error): so does its Off step,
+			// in case the replacement goes away before it publishes.
+			t.fenceWithdrawPending = true
+			c.withdrawals[key] = t
+		}
+		if err != nil {
 			failures = append(failures, err)
 			for _, p := range old.plan.Policies {
 				policyErrors[string(p.Identity.UID)] = errors.Join(policyErrors[string(p.Identity.UID)], err)
@@ -1569,7 +1729,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
+			current = c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1584,6 +1744,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		if current.holdRefusal != nil {
 			// The policy's exec is not applied to this container until it
 			// restarts (its held route is withdrawn or being withdrawn).
+			current.holdRefusal = c.execSwitches[key].holdRefusal(current.holdRefusal)
 			failures = append(failures, current.holdRefusal)
 			for _, p := range selected {
 				if p.hasExec() {
@@ -1598,6 +1759,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			heldFenceErr = c.retryHeldFence(ctx, key, binding)
 		}
 		var execOut ExecSectionResult
+		switchReported := false // execSwitchOutcome stated the switch
 		if current.holdWithdraw {
 			// Never publish the incoming policy over the held route:
 			// withdraw it first (a held pod census is retried at the next
@@ -1626,13 +1788,16 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// Same-plan Replace is an attestation/cleanup retry, not a gadget restart.
 			// Never infer current protection merely from a prior successful revision.
 			if c.options.ExecFence != nil && census == nil && current.noExec() {
-				// A valid empty exec policy uses the native backend but no exec
-				// fence. If it replaces a managed route, first commit removal
-				// of that route, then publish the empty policy.
+				// A binding with no exec policy (http only, for example) gets
+				// no exec route and no exec fence: SectionBackend gives exec
+				// an empty plan. If a managed route is left, first commit its
+				// removal, then replace the binding's other sections.
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
+				backendErr = c.execSwitchOutcome(ctx, key, current, execOut, backendErr)
+				switchReported = true
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1650,6 +1815,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 		}
 		backendErr = errors.Join(backendErr, heldFenceErr)
+		if state := c.execSwitches[key].unreportedState(); !switchReported && state != nil {
+			// A branch that never reaches execSwitchOutcome (a held
+			// withdrawal, the policy cap, a fence withdrawal error, no
+			// plan) still states a pending rollback (the fence keeps the
+			// child Strict, maybe denying every exec) or a switch that
+			// ended unknown.
+			backendErr = switchState(backendErr, state)
+		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			for _, p := range selected {
@@ -1672,8 +1845,28 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			c.holdCommitted(key, current, execOut)
 		}
 	}
+	// A pending exec cleanup of a WithdrawExec whose binding no caller
+	// replaces or withdraws again (an exec-only held withdrawal, a route
+	// with no plan left) has no other retry. After the binding calls, so
+	// a cleanup one of them finished is not reported as pending.
+	// A binding whose exec is held (the census, node-wide or of its pod,
+	// was not committed) gets no exec change from the sweep either.
+	if sections, ok := c.backend.(execSections); ok {
+		heldExec := func(b Binding) bool { return census != nil || held[b.PodUID] != nil }
+		if err := sections.RetryExecCleanups(ctx, heldExec); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	c.failedBindings = failedBindings
 	c.plansComplete.Store(complete)
+	for key := range c.supersededOff {
+		// Gone: no fence row to set Off (as withdrawSealed). Committed: the
+		// replacement's handover decided the child.
+		old, owned := c.active[key]
+		if _, bound := c.bindings[key]; !bound || owned && !old.protectionUnconfirmed && len(old.committedExec()) != 0 {
+			delete(c.supersededOff, key)
+		}
+	}
 	if c.options.ExecFence != nil && census == nil && c.bindingPending == nil {
 		remaining := make(map[types.UID]bool)
 		for key, binding := range c.active {
@@ -1684,6 +1877,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		for _, binding := range c.withdrawals {
 			remaining[binding.binding.PodUID] = true
+		}
+		for _, binding := range c.supersededOff {
+			remaining[binding.PodUID] = true
 		}
 		for key, h := range c.execHolds {
 			// A held route withdrawn without its fence step done: the
@@ -1701,17 +1897,18 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
+	c.refreshStrictEligibility()
 	if c.writer != nil {
 		for _, p := range policies {
 			if p.identity.UID == "" {
 				continue
 			}
-			failure := policyErrors[string(p.identity.UID)]
+			failure, pending := policyErrors[string(p.identity.UID)], c.pendingFor(p)
 			if failure == nil {
 				// Unjoined, so report can tell pending-only from other failures.
-				failure = c.bindingPending
-			} else if c.bindingPending != nil {
-				failure = errors.Join(failure, c.bindingPending)
+				failure = pending
+			} else if pending != nil {
+				failure = errors.Join(failure, pending)
 			}
 			report := c.report(p, failure)
 			if err := c.writeStatus(ctx, p, report); err != nil {
@@ -1720,6 +1917,29 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 	return errors.Join(append(failures, c.bindingPending)...)
+}
+
+// pendingFor is the part of bindingPending that p reports: pending and kept
+// containers concern every policy on the node, a container missing from
+// runtime discovery only the policies that select it.
+func (c *Controller) pendingFor(p desiredPolicy) error {
+	var pending *BindingPendingError
+	if !errors.As(c.bindingPending, &pending) || len(pending.Missing) == 0 {
+		return c.bindingPending
+	}
+	own := *pending
+	own.Missing = nil
+	if p.err == nil && p.spec.Mode != api.ModeOff {
+		for _, m := range pending.Missing {
+			if p.matches(m) {
+				own.Missing = append(own.Missing, m)
+			}
+		}
+	}
+	if own.Containers == 0 && own.Kept == 0 && len(own.Missing) == 0 {
+		return nil
+	}
+	return replacePending(c.bindingPending, pending, &own)
 }
 
 // configBuild is what a reconcile derives from the configuration objects and
@@ -1834,6 +2054,7 @@ func (c *Controller) rejectBindings(ctx context.Context, failure error) error {
 }
 
 func (c *Controller) reportBindingFailure(ctx context.Context, failure error) error {
+	c.resetStrictEligibility(gaugeUnknown)
 	// No binding was applied from this snapshot: there is no count to report.
 	c.failedBindings = nil
 	var statusErrors []error
@@ -1873,11 +2094,17 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 	} else {
 		err = fmt.Errorf("backend does not support read-only protection attestation")
 	}
+	attestErr := err
+	if old.execWithdrawPending {
+		// The backend no longer knows the route: only the controller does.
+		// It is not refenced for that: the withdrawal takes the route away.
+		err = errors.Join(err, errExecWithdrawPending)
+	}
 	old.protectionUnconfirmed = err != nil
-	old.execKeepsAudit = false
+	old.execKeepsAudit, old.execKeepsStrict = false, false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
-		if c.options.ExecFence != nil {
+		if attestErr != nil && c.options.ExecFence != nil {
 			// This is an explicit coordinator action after a read-only
 			// backend attestation, not a mutation hidden in that API.
 			if refErr := c.options.ExecFence.Refence(ctx, old.binding); refErr != nil {
@@ -1917,6 +2144,37 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// unmarked, so its exec is allowed during the next outage: a held exec
 	// section is then unconfirmed, never just not ready.
 	censusHeld := census != nil
+	// A plan whose exec plan is empty on a binding whose exec route this
+	// agent runs (an invalid policy keeping a last-good plan without exec,
+	// or withdrawDisabled's retained plan) withdraws that route through the
+	// fence's withdrawal steps first, as for a noExec binding. A refusal
+	// holds only exec: the other sections still move.
+	// A failure keeps the binding unconfirmed and is retried at the next
+	// replace (execWithdrawPending): the route may already be gone from the
+	// exec section, which then no longer reports it (OwnsExec).
+	var withdrawErr error
+	// Kept until the gate withdraws cleanly or an exec plan commits (its
+	// fence handover replaces the withdrawal): a held or failed exec plan
+	// leaves it pending.
+	withdrawPending := c.active[key].execWithdrawPending
+	if hasSections && c.options.ExecFence != nil && census == nil && c.execPlan(plan).Revision == "" && (sections.OwnsExec(binding) || withdrawPending) {
+		retry := withdrawPending
+		old, hasOld := c.active[key]
+		withdrawErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
+		if withdrawErr == nil && retry {
+			// The fence may need no step any more (its child went Off with
+			// the first attempt): the exec cleanup is retried here, so the
+			// flag clears only after a clean withdrawal.
+			r, wErr := sections.WithdrawExec(ctx, binding)
+			if !r.Committed || r.ProtectionUnconfirmed || wErr != nil {
+				withdrawErr = errors.Join(wErr, errors.New("exec withdrawal of the binding's exec route not confirmed"))
+			}
+		}
+		withdrawPending = withdrawErr != nil
+		if withdrawPending {
+			census = withdrawErr
+		}
+	}
 	// A hold of this pod's census (not a node-wide refusal) does not keep a
 	// native-only binding from its product route: the fence says its native
 	// custody names no fence child of this agent process (no route yet, or
@@ -1927,6 +2185,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// child of this agent process stays held as above: updating it would
 	// refence that child. The fence decides, not controller memory, so a
 	// route handed over without a committed binding is never native-only.
+	// weakenPending: the exec section committed a Strict to Audit switch
+	// whose fence weaken step failed (ExecFenceWeakenPendingError).
+	weakenPending, weakenCause := false, ""
 	var podHold *execFencePodHold
 	nativeOnly := false
 	if errors.As(census, &podHold) {
@@ -1949,8 +2210,8 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// its Strict child is bound to this agent's live route (a failed
 			// Audit to Strict publication can leave an owned Audit route and
 			// a refenced Strict child that denies every exec: only when the
-			// fence did not know the route's class, native-only custody of a
-			// held pod; a known live Audit route keeps Audit, keepsAudit).
+			// fence did not know the route's class or the outcome of its
+			// last Audit publication; a known Audit route keeps Audit).
 			if !owned {
 				// No committed exec route of this agent (a first
 				// publication that is pending or that IG refused): there
@@ -1959,9 +2220,13 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			var bound *ExecFenceKeepsStrictError
 			attested := errors.As(refusal, &bound)
-			owned = owned && attested && bound.Bound && !bound.Unknown
+			// While the route may be Audit (a switch committed before its
+			// weaken, an unknown outcome) a bound Strict child is no
+			// confirmed Strict route, nor a deny-all: unknown (R4).
+			mayAudit := c.execSwitches[key].mayBeAudit()
+			owned = owned && attested && bound.Bound && !bound.Unknown && !mayAudit
 			if errors.Is(refusal, ErrExecFenceKeepsStrict) {
-				refusal = &keepsStrictError{owned: owned, unknown: attested && bound.Unknown, err: refusal}
+				refusal = &keepsStrictError{owned: owned, unknown: attested && (bound.Unknown || mayAudit), err: refusal}
 			}
 			if !hasSections {
 				// Refusing new publication does not revoke a healthy last-good
@@ -1983,13 +2248,17 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	if census != nil {
 		if !hasSections {
+			// Exec is held: the backend is not called (the switch outcome
+			// reads it: nothing published or strengthened).
+			exec.Held = true
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[key] = old
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
+		// exec.Published: SectionBackend times its exec call only.
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
 		if exec.Held && censusHeld {
 			result.ProtectionUnconfirmed = true
@@ -2020,8 +2289,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
 		} else {
 			_, ownsExec = c.active[key]
+			published := c.now()
 			result, err = c.backend.Replace(ctx, binding, plan)
-			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed}
+			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed, Published: c.now().Sub(published)}
 		}
 		if exec.Unconfirmed || !ownsExec {
 			// IG's class-change refusal (no fence) names a kept Audit
@@ -2030,13 +2300,52 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			disownKeepsAudit(err)
 		}
 		if c.options.ExecFence != nil {
+			// A previous agent's Strict child under an Audit publication
+			// that did not commit, or committed and failed its health
+			// check: still Strict, every exec denied, said so; no refence
+			// (the fence refuses it, R1) and no release.
+			adoptedFence, _ := c.options.ExecFence.(execAdoptedFence)
+			adopted := (!exec.Committed && err != nil || exec.Unconfirmed) && adoptedFence != nil && adoptedFence.AdoptedStrictChild(ctx, binding)
+			if adopted {
+				why := errAdoptedNotCommitted
+				if exec.Committed {
+					why = errAdoptedUnhealthy
+					exec.FencePending = true
+				}
+				err = errors.Join(err, &ExecFenceAdoptedError{Err: why})
+			}
 			// The exec section's own outcome decides: another section's
 			// failure leaves a committed exec section handed over.
 			switch {
+			case adopted:
 			case exec.Unconfirmed:
-				err = errors.Join(err, c.options.ExecFence.Refence(ctx, binding))
+				// The fence refuses this refence while the route may be
+				// Audit over a Strict child (R1).
+				refErr := c.options.ExecFence.Refence(ctx, binding)
+				var terminal *ExecBindingTerminalError
+				if f, ok := c.options.ExecFence.(execDenyingFence); ok && refErr == nil && errors.As(err, &terminal) {
+					terminal.denied = f.DeniesExec(ctx, binding)
+				}
+				err = errors.Join(err, refErr)
+				if exec.Committed {
+					// The fence step did not run: a switch keeps its
+					// intent (execSwitch.weakenPending) and retries it.
+					exec.FencePending = true
+				}
 			case exec.Committed && execRevision != "":
 				if moveErr := c.options.ExecFence.VerifyAndMove(ctx, binding, execRevision); moveErr != nil {
+					exec.FencePending = true
+					var weaken *ExecFenceWeakenPendingError
+					if errors.As(moveErr, &weaken) {
+						// A Strict to Audit switch committed and attested
+						// Audit; only the fence weaken step is left. The
+						// child stays Strict and bound to this route
+						// (stricter than it), so the binding is not
+						// unconfirmed: status keeps Ready and notes it.
+						weakenPending, weakenCause = true, weaken.Error()
+						exec.WeakenPending = true
+						break
+					}
 					result.ProtectionUnconfirmed = true
 					err = errors.Join(err, moveErr)
 				}
@@ -2047,9 +2356,17 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		result.ProtectionUnconfirmed = true
 		err = errors.Join(podHold, err)
 	}
+	if exec.Committed && execRevision != "" {
+		withdrawPending = false
+	}
+	if withdrawPending {
+		result.ProtectionUnconfirmed = true
+		err = errors.Join(withdrawErr, err, errExecWithdrawPending)
+	}
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
+	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && (keepsStrictOnly(err) || adoptedOnly(err))
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2057,7 +2374,25 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit}
+		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
+		prev := c.active[key]
+		next.execRoute, next.execRevision = prev.execRoute, prev.execRevision
+		if exec.Committed {
+			revision := c.execPlan(plan).Revision
+			switch {
+			case revision == "" || len(execPolicies(plan)) == 0:
+				next.execRoute, next.execRevision = 0, ""
+			case prev.execRoute == 0 || prev.execRevision != revision:
+				c.execRouteSeq++
+				next.execRoute, next.execRevision = c.execRouteSeq, revision
+			}
+		} else {
+			// Another section committed; exec keeps its last-good plan,
+			// and a pending weaken of that plan stays pending (R7).
+			next.execSplit, next.execPolicies = true, prev.committedExec()
+			next.execWeakenPending, next.execWeakenCause = prev.execWeakenPending, prev.execWeakenCause
+		}
+		c.active[key] = next
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -2070,7 +2405,11 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// An earlier unconfirmed state keeps the flag only if it was
 			// the kept Audit route too.
 			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
+			old.execKeepsStrict = keptStrict && (!old.protectionUnconfirmed || old.execKeepsStrict)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
+			// The gate ran (or was skipped) in this call: its outcome is
+			// kept also when the replace commits nothing.
+			old.execWithdrawPending = withdrawPending
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2079,6 +2418,11 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	return err
 }
+
+// errExecWithdrawPending: replaceExec's fence withdrawal of the binding's
+// exec route has not finished (execWithdrawPending); the binding is
+// unconfirmed until it does, whatever path writes its state.
+var errExecWithdrawPending = errors.New("exec fence withdrawal of the binding's exec route is pending")
 
 type protectionError struct{ error }
 
@@ -2159,7 +2503,14 @@ func (c *Controller) withdraw(ctx context.Context, old installed) error {
 // exact receipt without first sealing it and confirming native withdrawal.
 // With sections, only the exec section is withdrawn: the binding's other
 // sections keep enforcing throughout, also when the following replace fails.
-func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, old installed, hasOld bool) error {
+func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, old installed, hasOld bool) (err error) {
+	defer func() {
+		if err == nil {
+			// The child is Off (or none is managed): a step skipped for a
+			// replacement (supersededOff) is done, whichever caller ran it.
+			delete(c.supersededOff, bindingKey(binding))
+		}
+	}()
 	needed, err := c.options.ExecFence.PrepareWithdrawal(ctx, binding)
 	if err != nil || !needed {
 		return err
@@ -2171,7 +2522,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			// cannot confirm the route leaves it unconfirmed.
 			if result.ProtectionUnconfirmed && hasOld {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[bindingKey(binding)] = old
 			}
 			if err == nil {
@@ -2179,14 +2530,19 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			}
 			return err
 		}
+		fenceErr := c.fenceWithdrawn(ctx, binding, result)
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
+			old.execRoute, old.execRevision = 0, ""
+			// The exec section no longer reports the route (OwnsExec): an
+			// unfinished withdrawal is retried by replaceExec's gate.
+			old.execWithdrawPending = old.execWithdrawPending || err != nil || fenceErr != nil
 			c.active[bindingKey(binding)] = old
 		}
-		return errors.Join(err, c.fenceWithdrawn(ctx, binding, result))
+		return errors.Join(err, fenceErr)
 	}
 	if !hasOld {
 		old = installed{binding: binding}
@@ -2212,7 +2568,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	holder, ok := c.backend.(execSections)
 	if !ok {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 		return census
 	}
@@ -2220,7 +2576,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2229,6 +2585,17 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 		return err
 	}
 	delete(c.active, key)
+	if old.execWithdrawPending {
+		// The route went with the gate; its fence step did not: the
+		// tombstone retries it (withdrawSealed) once the census allows.
+		// Not fenceOnly: a cleanup error of the gate's exec withdrawal
+		// stays pending in the section backend (execCleanup), which
+		// refuses this held withdrawal while it is; the tombstone's
+		// backend Withdraw still retries any exec cleanup, also after the
+		// container exits.
+		old.fenceWithdrawPending, old.execWithdrawPending = true, false
+		err = errors.Join(err, errExecWithdrawPending)
+	}
 	if err != nil {
 		c.withdrawals[key] = old
 		return &withdrawalCleanupError{err}
@@ -2247,7 +2614,24 @@ func (c *Controller) withdrawWithIntent(ctx context.Context, old installed, expl
 
 func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicitPolicyRemoval bool) error {
 	key := bindingKey(old.binding)
-	result, err := c.backend.Withdraw(ctx, old.binding)
+	// A gate withdrawal whose fence step failed (execWithdrawPending) is a
+	// pending fence step of this withdrawal too.
+	// The one place that decides a pending fence step: a container gone
+	// from the census has no fence row to set Off (ExecFenceManager.
+	// withdrawal refuses it), so it gets none, whatever set the step
+	// (execWithdrawPending, or a tombstone of withdrawHoldingExec or of an
+	// explicit removal written while it was live).
+	_, live := c.bindings[key]
+	old.fenceWithdrawPending = live && (old.fenceWithdrawPending || old.execWithdrawPending)
+	old.execWithdrawPending = false
+	var result WithdrawResult
+	var err error
+	if old.fenceOnly {
+		result = WithdrawResult{Committed: true}
+	} else {
+		result, err = c.backend.Withdraw(ctx, old.binding)
+	}
+	backendErr := err
 	if result.Committed {
 		// A tombstone keeps the removal intent until the fence withdrawal
 		// completes (a retry runs without explicit intent).
@@ -2256,8 +2640,14 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 			old.fenceWithdrawPending = fenceErr != nil
 			err = errors.Join(err, fenceErr)
 		}
-		delete(c.active, key)
+		if !old.fenceOnly {
+			delete(c.active, key)
+		}
 		if err != nil {
+			// Clean only when confirmed too: fenceWithdrawn refuses an
+			// unconfirmed withdrawal, and a fenceOnly retry would set the
+			// child Off without withdrawing again.
+			old.fenceOnly = backendErr == nil && !result.ProtectionUnconfirmed
 			c.withdrawals[key] = old
 			return &withdrawalCleanupError{err}
 		}
@@ -2266,7 +2656,7 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 		if result.ProtectionUnconfirmed {
 			if retained, ok := c.active[key]; ok {
 				retained.protectionUnconfirmed = true
-				retained.execKeepsAudit = false
+				retained.execKeepsAudit, retained.execKeepsStrict = false, false
 				c.active[key] = retained
 			}
 		}
@@ -2293,11 +2683,12 @@ func (e *withdrawalCleanupError) Unwrap() error { return e.error }
 // bindings during API loss rather than use an incomplete config snapshot to
 // authorize state transitions. Backend.Close remains the shutdown cleanup path.
 func (c *Controller) reportConfigFailure(ctx context.Context) error {
+	c.resetStrictEligibility(gaugeUnknown)
 	// No backend call is safe here: Replace may resume a pending publication.
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 	}
 	failure := errors.Join(c.configError, c.bindingError)
@@ -2469,8 +2860,39 @@ func (c *Controller) AdoptedWithoutPolicy() (counts map[string]int, ok bool) {
 // NotReady reports, while last-good binding state is preserved. Valid explicit
 // off/deletion may withdraw previously owned policies; no new plan is installed.
 func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
+	// IG census reads run outside c.mu (BindStarting takes it within the
+	// start gate's work deadline): the round asked for by the last
+	// reconciles first, then, when this pass asked for one it had no read
+	// for (a binding that just moved toward Strict), that read and one more
+	// reconcile.
+	// Both passes count each switch result once (switchReported).
+	c.readWantedCensuses(ctx, false)
+	err := c.refresh(ctx, snapshot)
+	c.mu.Lock()
+	missed := len(c.censusMissed) > 0
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.switchReported = nil
+		c.mu.Unlock()
+	}()
+	if !missed || !c.readWantedCensuses(ctx, true) {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.configError != nil {
+		return err // the pass above reported it; nothing to reconcile
+	}
+	c.lastError = c.reconcile(ctx)
+	return c.lastError
+}
+
+// refresh is Refresh's pass under c.mu: lists, bindings, reconcile.
+func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.switchReported = map[string]bool{}
 	configuration, err := c.loadConfiguration(ctx)
 	if err != nil {
 		c.configurationVersions.Store(nil)
@@ -2528,25 +2950,23 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 		// bindings itself, and the status gets a copy that carries them.
 		kept := 0
 		for key, old := range c.bindings {
-			if _, ok := next[key]; !ok && pendingErr.Keeps(old) {
-				next[key] = old
-				if !sameRuntimeIdentity(pendingErr.Live, old) {
+			if _, ok := next[key]; ok {
+				continue
+			}
+			if b, keep := pendingErr.Keep(old); keep {
+				next[key] = b
+				if sameRuntimeIdentity(pendingErr.Unclaimed, old) && !sameRuntimeIdentity(pendingErr.Live, old) {
 					kept++
 				}
 			}
 		}
 		switch {
-		case pendingErr.Containers == 0 && kept == 0:
+		case pendingErr.Containers == 0 && kept == 0 && len(pendingErr.Missing) == 0:
 			pending = nil
 		case pendingErr.Kept != kept:
 			reported := *pendingErr
 			reported.Kept = kept
-			// Keep the message prefix the snapshot wrapped it in.
-			if prefix, ok := strings.CutSuffix(pending.Error(), pendingErr.Error()); ok && prefix != "" {
-				pending = fmt.Errorf("%s%w", prefix, &reported)
-			} else {
-				pending = &reported
-			}
+			pending = replacePending(pending, pendingErr, &reported)
 		}
 	}
 	c.objects = configuration
@@ -2609,6 +3029,12 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		}
 		retained.Revision = digest(retained.Policies)
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
+	}
+	// After the binding calls, as in reconcile. This path takes no census:
+	// with the exec fence active every binding's exec counts as held.
+	if sections, ok := c.backend.(execSections); ok {
+		fenced := c.options.ExecFence != nil
+		failures = append(failures, sections.RetryExecCleanups(ctx, func(Binding) bool { return fenced }))
 	}
 	return errors.Join(failures...)
 }

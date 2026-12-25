@@ -22,7 +22,6 @@ import (
 	igconfig "github.com/inspektor-gadget/inspektor-gadget/pkg/config"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerhook "github.com/inspektor-gadget/inspektor-gadget/pkg/container-hook"
-	iglogger "github.com/inspektor-gadget/inspektor-gadget/pkg/logger"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/go-logger"
@@ -31,6 +30,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/cloudmetadata"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
 	containerprofilemanagerv1 "github.com/kubescape/node-agent/pkg/containerprofilemanager/v1"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	containerwatcherv2 "github.com/kubescape/node-agent/pkg/containerwatcher/v2"
@@ -40,6 +40,9 @@ import (
 	"github.com/kubescape/node-agent/pkg/fimmanager"
 	"github.com/kubescape/node-agent/pkg/healthmanager"
 	"github.com/kubescape/node-agent/pkg/hostsensormanager"
+	"github.com/kubescape/node-agent/pkg/iglogbridge"
+	"github.com/kubescape/node-agent/pkg/igmetricsbridge"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	malwaremanagerv1 "github.com/kubescape/node-agent/pkg/malwaremanager/v1"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
@@ -67,7 +70,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/rulemanager/ruleswatcher"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	sandboxdns "github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	sandboxintegration "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
@@ -84,7 +86,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/rest"
 )
 
@@ -159,7 +160,10 @@ func main() {
 	})
 	if err != nil {
 		logger.L().Warning("OTEL init failed, running without telemetry", helpers.Error(err))
+	} else if berr := igmetricsbridge.Install(); berr != nil {
+		logger.L().Warning("igmetricsbridge: failed to register OTEL meter provider", helpers.Error(berr))
 	}
+	iglogbridge.Install(logger.L())
 	otelLogsReady := err == nil && (os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != "")
 	flushOTEL := func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -241,7 +245,7 @@ func main() {
 	rulemanager.InitServicePeerLabelResolver(k8sClient)
 
 	// Fetch cluster UID from kube-system namespace
-	clusterUID := utils.GetClusterUID(k8sClient.GetKubernetesClient())
+	clusterUID := k8sclient.GetClusterUID(k8sClient.GetKubernetesClient())
 
 	storageClient, err := storage.NewStorage(clusterData.Namespace)
 	if err != nil {
@@ -363,7 +367,11 @@ func main() {
 	}
 
 	if cfg.EnableApplicationProfile {
-		containerProfileManager, err = containerprofilemanagerv1.NewContainerProfileManager(ctx, cfg, k8sClient, k8sObjectCache, storageClient, dnsResolver, seccompManager, nil, ruleBindingCache, cloudMetadata)
+		var k8sInventory containerprofilemanager.K8sInventory
+		if cfg.KubernetesMode {
+			k8sInventory = iginventory.Default()
+		}
+		containerProfileManager, err = containerprofilemanagerv1.NewContainerProfileManager(ctx, cfg, k8sClient, k8sclient.NewEndpointSliceLister(k8sClient), k8sInventory, k8sObjectCache, storageClient, dnsResolver, seccompManager, nil, ruleBindingCache, cloudMetadata)
 		if err != nil {
 			logger.L().Ctx(ctx).Fatal("error creating the container profile manager", helpers.Error(err))
 		}
@@ -492,11 +500,6 @@ func main() {
 	// Create the IG k8sClient
 	if err := igconfig.Config.ReadInConfig(); err != nil {
 		logger.L().Warning("reading IG config", helpers.Error(err))
-	}
-	if logger.L().GetLevel() == "debug" {
-		iglogger.DefaultLogger().SetLevel(iglogger.DebugLevel)
-	} else {
-		iglogger.DefaultLogger().SetLevel(iglogger.ErrorLevel)
 	}
 	igK8sClient, err := containercollection.NewK8sClient(cfg.NodeName, "", "")
 	if err != nil {
@@ -636,7 +639,7 @@ func main() {
 				ContainerdSocket:             cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:        cfg.SandboxPolicyEngine,
 				ExecHoldGrace: cfg.SandboxPolicyExecHoldGrace,
-				Gateway:       sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
+				Gateway:       sandboxintegration.GatewayOptionsFromConfig(cfg.SandboxPolicyGateway, dnsAnswers),
 				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
 					MaxPathsPerContainer: cfg.SandboxPolicyFileWriteActivity.MaxPathsPerContainerHour,
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
@@ -887,26 +890,4 @@ func newPprofServer(addr string) *http.Server {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-}
-
-// sandboxGatewayOptions turns the validated gateway keys into the service's
-// options.
-func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
-	out := sandboxintegration.GatewayOptions{
-		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
-		ProxyDeniedCIDRs: g.ProxyDeniedCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
-		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
-	}
-	out.ProxyNamespace = g.ProxyNamespace
-	out.NetNSUpstream, out.NetNSLinkDir = g.NetnsUpstream, g.NetnsLinkDir
-	// Validated at load; a selector that does not parse matches nothing.
-	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
-		out.ProxySelector = sel
-	}
-	for _, d := range g.ProxyAllowedDestinations {
-		if a, err := httpgateway.ParseProxyAllow(d); err == nil { // validated at load
-			out.ProxyAllow = append(out.ProxyAllow, a)
-		}
-	}
-	return out
 }

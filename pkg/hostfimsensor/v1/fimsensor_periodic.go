@@ -1,3 +1,5 @@
+//go:build linux
+
 package hostfimsensor
 
 import (
@@ -29,6 +31,7 @@ type HostFimSensorPeriodic struct {
 	comparator         *filetree.TreeComparator
 	scanTicker         *time.Ticker
 	lastScanTime       time.Time
+	scanEvents         map[string]struct{} // non-write events that the running scan has reported
 	scanMutex          sync.Mutex
 }
 
@@ -91,6 +94,7 @@ func (h *HostFimSensorPeriodic) Start() error {
 		helpers.Int("directory_count", len(h.config.PathConfigs)))
 
 	if err := h.performInitialScan(); err != nil {
+		h.batchCollector.stop()
 		h.cleanup()
 		return fmt.Errorf("failed to create initial snapshots: %w", err)
 	}
@@ -149,9 +153,14 @@ func (h *HostFimSensorPeriodic) createSnapshotForDirectory(dirConfig HostFimPath
 			helpers.String("full_path", fullPath))
 	}
 
-	_, err := h.directorySnapshots[dirConfig.Path].CreateSnapshot(fullPath)
+	snapshot, err := h.directorySnapshots[dirConfig.Path].CreateSnapshot(fullPath)
 	if err != nil {
 		return fmt.Errorf("snapshot creation failed for directory %s: %w", dirConfig.Path, err)
+	}
+
+	if isInitial && snapshot.GetRoot() == nil {
+		logger.L().Warning("FIM path is empty now: it does not exist, or it is a symbolic link, excluded or too large",
+			helpers.String("path", fullPath))
 	}
 
 	return nil
@@ -184,11 +193,6 @@ func (h *HostFimSensorPeriodic) scanPeriodically() {
 				logger.L().Error("Periodic scan failed, will retry next cycle",
 					helpers.Error(err),
 					helpers.String("next_scan", time.Now().Add(h.config.PeriodicConfig.ScanInterval).String()))
-
-				// Clear current snapshots on error for all directories
-				for _, snapshotManager := range h.directorySnapshots {
-					snapshotManager.ClearCurrentSnapshot()
-				}
 			}
 		case <-h.stopChan:
 			return
@@ -206,6 +210,7 @@ func (h *HostFimSensorPeriodic) performScan() error {
 		helpers.String("last_scan", h.lastScanTime.String()))
 
 	var totalChanges int
+	h.scanEvents = make(map[string]struct{})
 
 	// Scan each configured directory individually
 	for _, dirConfig := range h.config.PathConfigs {
@@ -220,10 +225,8 @@ func (h *HostFimSensorPeriodic) performScan() error {
 			logger.L().Error("Failed to create snapshot for directory",
 				helpers.Error(err),
 				helpers.String("directory", dirPath))
-
-			// Clear current snapshot on error for this directory
-			snapshotManager.ClearCurrentSnapshot()
-			continue // Continue with other directories
+			// The next scan compares with the last snapshot. Continue with other directories
+			continue
 		}
 
 		// Get the new snapshot for comparison
@@ -243,23 +246,8 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 				totalChanges += len(changes)
 
-				// Convert changes to FIM events
-				events := h.comparator.ConvertToFimEvents(changes, h.hostPath)
-
-				// Filter events based on path configuration
-				filteredEvents := h.filterEventsByPathConfig(events, dirConfig)
-
-				// Send events through existing pipeline
-				for _, event := range filteredEvents {
-					// Check for duplicates before adding to batch
-					if h.dedupCache != nil && h.dedupCache.isDuplicate(event.GetPath(), event.GetEventType()) {
-						logger.L().Debug("FIM event duplicate detected, skipping",
-							helpers.String("path", event.GetPath()),
-							helpers.String("operation", string(event.GetEventType())))
-						continue
-					}
-
-					h.batchCollector.addEvent(event)
+				for _, change := range changes {
+					h.reportChange(change, dirConfig)
 				}
 			} else {
 				logger.L().Debug("No changes detected in directory",
@@ -278,6 +266,35 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 	h.lastScanTime = time.Now()
 	return nil
+}
+
+// reportChange sends a change through the filter, the de-duplication and the batch
+func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirConfig HostFimPathConfig) {
+	events := h.comparator.ConvertToFimEvents([]*filetree.FileChange{change}, h.hostPath)
+	for _, event := range h.filterEventsByPathConfig(events, dirConfig) {
+		if h.dedupCache != nil && h.isDuplicate(change, event) {
+			logger.L().Debug("FIM event duplicate detected, skipping",
+				helpers.String("path", event.GetPath()),
+				helpers.String("operation", string(event.GetEventType())))
+			continue
+		}
+
+		h.batchCollector.addEvent(event)
+	}
+}
+
+// isDuplicate checks if an event was reported before. Repeated writes to a file are reported once
+// per time window. The scanner finds every other change only once, so that change is a duplicate
+// only if another configured directory has it in the same scan.
+func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
+	if change.IsWrite() {
+		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
+		return h.dedupCache.isDuplicate(file, event.GetEventType())
+	}
+	key := eventKey(event.GetPath(), event.GetEventType())
+	_, exists := h.scanEvents[key]
+	h.scanEvents[key] = struct{}{}
+	return exists
 }
 
 // filterEventsByPathConfig filters events based on the specific path configuration

@@ -23,10 +23,11 @@ func TestSandboxGatewayDefaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SandboxPolicyGatewayConfig{
 		ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
+		ActivePortFile:   "/run/kubescape-sandbox-handoff/active-port",
 		ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
 		ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
-		NetnsLinkDir: "/run/kubescape-sandbox/netns",
+		NetnsLinkDir: "/run/kubescape-sandbox/netns", NetnsConnectorContainer: "netns-connector",
 	}, cfg.SandboxPolicyGateway)
 }
 
@@ -36,6 +37,7 @@ func TestSandboxGatewayNetnsKeys(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, cfg.SandboxPolicyGateway.NetnsUpstream)
 	assert.Equal(t, "/run/other/netns", cfg.SandboxPolicyGateway.NetnsLinkDir)
+	assert.Equal(t, "netns-connector", cfg.SandboxPolicyGateway.NetnsConnectorContainer)
 }
 
 // The list keys are read from the environment when the file omits them.
@@ -92,16 +94,17 @@ func TestSandboxGatewayDeprecatedKeyValidation(t *testing.T) {
 func TestSandboxGatewayKeys(t *testing.T) {
 	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
 		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayListenPort": 28443, "sandboxPolicyGatewayHealthPort": 28444,
-		"sandboxPolicyGatewayLookupSocket": "/run/other/lookup.sock", "sandboxPolicyGatewayTrustNamespace": "kubescape",
+		"sandboxPolicyGatewayLookupSocket": "/run/other/lookup.sock", "sandboxPolicyGatewayProcessorGID": 65532, "sandboxPolicyGatewayTrustNamespace": "kubescape",
 		"sandboxPolicyGatewayProxyDeniedCIDRs": ["169.254.169.254", "100.64.0.0/10"], "sandboxPolicyGatewayIPv6": true,
 		"sandboxPolicyGatewayProbeInterval": "1s", "sandboxPolicyGatewayProbeTimeout": "800ms", "sandboxPolicyGatewayHealthyFor": "30s", "sandboxPolicyGatewayCertificateMargin": "10m"}`)
 	require.NoError(t, err)
 	assert.Equal(t, SandboxPolicyGatewayConfig{
-		Enabled: true, ListenPort: 28443, HealthPort: 28444, LookupSocket: "/run/other/lookup.sock", TrustNamespace: "kubescape",
+		Enabled: true, ListenPort: 28443, HealthPort: 28444, LookupSocket: "/run/other/lookup.sock", ProcessorGID: 65532, TrustNamespace: "kubescape",
+		ActivePortFile:   "/run/kubescape-sandbox-handoff/active-port",
 		ProxyDeniedCIDRs: []string{"169.254.169.254", "100.64.0.0/10"}, ExemptCIDRs: []string{}, IPv6: true,
 		ProbeInterval: time.Second, ProbeTimeout: 800 * time.Millisecond, HealthyFor: 30 * time.Second, CertificateMargin: 10 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
-		NetnsLinkDir: "/run/kubescape-sandbox/netns",
+		NetnsLinkDir: "/run/kubescape-sandbox/netns", NetnsConnectorContainer: "netns-connector",
 	}, cfg.SandboxPolicyGateway)
 }
 
@@ -119,25 +122,33 @@ func TestSandboxGatewayProxyKeys(t *testing.T) {
 func TestSandboxGatewayRefusals(t *testing.T) {
 	base := `"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock", "sandboxPolicyGatewayEnabled": true`
 	for name, tc := range map[string]struct{ json, want string }{
-		"needs the sandbox policy feature": {`{"sandboxPolicyGatewayEnabled": true}`, "requires sandboxPolicyEnabled"},
-		"port":                             {`{` + base + `, "sandboxPolicyGatewayListenPort": 0}`, "sandboxPolicyGatewayListenPort"},
-		"socket path":                      {`{` + base + `, "sandboxPolicyGatewayLookupSocket": "run/lookup.sock"}`, "sandboxPolicyGatewayLookupSocket"},
-		"timer":                            {`{` + base + `, "sandboxPolicyGatewayHealthyFor": "0s"}`, "sandboxPolicyGatewayHealthyFor"},
-		"exempt range":                     {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
-		"proxy denied range":               {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.0.0.0/33"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
-		"zoned proxy denied address":       {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::1%eth0"]}`, "zoned"},
-		"zoned exempt address":             {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["fe80::1%eth0"]}`, "zoned"},
-		"zoned prefix":                     {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::%eth0/64"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
-		"empty proxy selector":             {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": ""}`, "sandboxPolicyGatewayProxyPodSelector"},
-		"bad proxy selector":               {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "a in ("}`, "sandboxPolicyGatewayProxyPodSelector"},
-		"negation-only proxy selector":     {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "!foo,app!=x"}`, "sandboxPolicyGatewayProxyPodSelector"},
-		"existence-only proxy selector":    {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "app"}`, "sandboxPolicyGatewayProxyPodSelector"},
-		"proxy allows everything":          {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["0.0.0.0/0"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
-		"proxy allows metadata":            {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["169.254.169.254:80"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
-		"proxy destination by name":        {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["kube-dns:53"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
-		"relative netns link dir":          {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "run/netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
-		"root netns link dir":              {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/"}`, "sandboxPolicyGatewayNetnsLinkDir"},
-		"unclean netns link dir":           {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/run/../netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"needs the sandbox policy feature":     {`{"sandboxPolicyGatewayEnabled": true}`, "requires sandboxPolicyEnabled"},
+		"port":                                 {`{` + base + `, "sandboxPolicyGatewayListenPort": 0}`, "sandboxPolicyGatewayListenPort"},
+		"socket path":                          {`{` + base + `, "sandboxPolicyGatewayLookupSocket": "run/lookup.sock"}`, "sandboxPolicyGatewayLookupSocket"},
+		"negative processor group":             {`{` + base + `, "sandboxPolicyGatewayProcessorGID": -1}`, "sandboxPolicyGatewayProcessorGID"},
+		"processor group too large":            {`{` + base + `, "sandboxPolicyGatewayProcessorGID": 2147483648}`, "sandboxPolicyGatewayProcessorGID"},
+		"timer":                                {`{` + base + `, "sandboxPolicyGatewayHealthyFor": "0s"}`, "sandboxPolicyGatewayHealthyFor"},
+		"exempt range":                         {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
+		"proxy denied range":                   {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.0.0.0/33"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
+		"zoned proxy denied address":           {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::1%eth0"]}`, "zoned"},
+		"zoned exempt address":                 {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["fe80::1%eth0"]}`, "zoned"},
+		"zoned prefix":                         {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::%eth0/64"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
+		"empty proxy selector":                 {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": ""}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"bad proxy selector":                   {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "a in ("}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"negation-only proxy selector":         {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "!foo,app!=x"}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"existence-only proxy selector":        {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "app"}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"proxy allows everything":              {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["0.0.0.0/0"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
+		"proxy allows metadata":                {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["169.254.169.254:80"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
+		"proxy destination by name":            {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["kube-dns:53"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
+		"relative netns link dir":              {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "run/netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"root netns link dir":                  {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"unclean netns link dir":               {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/run/../netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"no netns connector container":         {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsConnectorContainer": ""}`, "sandboxPolicyGatewayNetnsConnectorContainer"},
+		"half a handoff pair":                  {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445}`, "sandboxPolicyGatewayHandoffHealthPort"},
+		"handoff port reused":                  {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18443, "sandboxPolicyGatewayHandoffHealthPort": 18446}`, "both 18443"},
+		"handoff without active port file":     {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446, "sandboxPolicyGatewayActivePortFile": ""}`, "needs sandboxPolicyGatewayActivePortFile"},
+		"active port beside the lookup socket": {`{` + base + `, "sandboxPolicyGatewayActivePortFile": "/run/kubescape-sandbox/active-port"}`, "directory of its own"},
+		"relative active port file":            {`{` + base + `, "sandboxPolicyGatewayActivePortFile": "run/x/active-port"}`, "directory of its own"},
 	} {
 		_, err := loadGatewayConfig(t, tc.json)
 		if assert.Error(t, err, name) {
@@ -147,4 +158,12 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 	// A disabled gateway is not validated: its keys are not in use.
 	_, err := loadGatewayConfig(t, `{"sandboxPolicyGatewayListenPort": 0}`)
 	assert.NoError(t, err)
+}
+
+func TestSandboxGatewayHandoffKeys(t *testing.T) {
+	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
+		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446}`)
+	require.NoError(t, err)
+	assert.Equal(t, 18445, cfg.SandboxPolicyGateway.HandoffPort)
+	assert.Equal(t, 18446, cfg.SandboxPolicyGateway.HandoffHealthPort)
 }

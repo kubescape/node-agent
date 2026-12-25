@@ -24,12 +24,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,7 +84,15 @@ func TestMain(m *testing.M) {
 		runClient(spec)
 		return
 	}
-	os.Exit(m.Run())
+	if spec := os.Getenv(openEnv); spec != "" {
+		runOpen(spec)
+		return
+	}
+	code := m.Run()
+	if sharedDir != "" {
+		_ = os.RemoveAll(sharedDir)
+	}
+	os.Exit(code)
 }
 
 // runClient makes count connections to target, one at a time. spec is
@@ -320,10 +331,11 @@ func newEnv(t *testing.T) *env {
 		if e.redirect != nil {
 			e.redirect.Close()
 		}
-		if err := Remove(e.pinDir); err != nil {
+		// Cgroups first: Remove keeps a connector guard until the kernel releases its cgroup.
+		removeCgroups(e.cgroup)
+		if err := removePinsEventually(e.pinDir); err != nil {
 			t.Errorf("remove pins: %v", err)
 		}
-		removeCgroups(e.cgroup)
 	})
 	e.load()
 	e.serve(netip.AddrPortFrom(extHost, 443), "direct")
@@ -359,6 +371,18 @@ func (e *env) addresses() {
 	for _, a := range []netip.Addr{ext6Host, gateway6} {
 		// IPv6 tests skip when the address cannot be used.
 		_ = exec.Command("ip", "-6", "addr", "add", a.String()+"/128", "dev", dev, "nodad").Run()
+	}
+}
+
+// removePinsEventually runs Remove until dir is gone: a released cgroup's guard goes a moment later.
+func removePinsEventually(dir string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := Remove(dir)
+		if _, serr := os.Stat(dir); err != nil || errors.Is(serr, fs.ErrNotExist) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -456,7 +480,7 @@ func (e *env) gatewayConn(c net.Conn) {
 
 // check compares the conns entry of a connection with the client that made it.
 func (e *env) check(pid int, k ConnKey) {
-	key := encodeConnKey(k)
+	key := EncodeConnKey(k)
 	var value [ConnValueSize]byte
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -466,7 +490,7 @@ func (e *env) check(pid int, k ConnKey) {
 		return
 	}
 	err := e.redirect.coll.Maps[MapConns].Lookup(key, &value)
-	conn, decodeErr := decodeConn(value[:])
+	conn, decodeErr := DecodeConn(value[:])
 	switch {
 	case err != nil || decodeErr != nil:
 		e.missed++
@@ -815,12 +839,56 @@ func TestSkip(t *testing.T) {
 
 // TestRestartKeepsRedirecting: after Close the redirect still runs and conns
 // keeps filling; the next Load adopts the links and the maps with their
-// content.
+// content. The pins come from an earlier object whose bindings map lacks
+// BPF_F_RDONLY_PROG: a Load that cannot carry the bindings over fails and
+// leaves the old map and programs enforcing, and the one that can carries
+// every ID, posture and gate over before it switches the links, so bound pods
+// stay redirected with no reconcile yet (the gateway has not answered).
 func TestRestartKeepsRedirecting(t *testing.T) {
 	e := newEnv(t)
-	dir, id := e.mkcgroup("pod/ctr")
-	if err := e.redirect.SetBinding(id, Binding{ID: 3, Posture: PostureDeny}); err != nil {
+	e.redirect.Close()
+	e.redirect = nil
+	if err := Remove(e.pinDir); err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { redirectSpec = loadRedirect })
+	editSpec := func(edit func(*ebpf.MapSpec)) {
+		redirectSpec = func() (*ebpf.CollectionSpec, error) {
+			spec, err := loadRedirect()
+			if err == nil {
+				edit(spec.Maps[MapBindings])
+			}
+			return spec, err
+		}
+	}
+	editSpec(func(ms *ebpf.MapSpec) { ms.Flags &^= unix.BPF_F_RDONLY_PROG })
+	e.mu.Lock()
+	e.load()
+	e.mu.Unlock()
+	dir, id := e.mkcgroup("pod/ctr")
+	openDir, openID := e.mkcgroup("open/ctr")
+	_, recoveringID := e.mkcgroup("recovering/ctr")
+	want := map[uint64]Binding{
+		id:           {ID: 3, Posture: PostureDeny},
+		openID:       {ID: 4, Gate: GateFailingOpen},
+		recoveringID: {ID: 5, Posture: PostureDeny, Gate: GateRecovering},
+	}
+	for cg, b := range want {
+		if err := e.redirect.SetBinding(cg, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinnedFlags := func() uint32 {
+		t.Helper()
+		m, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, MapBindings), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		return m.Flags()
+	}
+	if pinnedFlags()&unix.BPF_F_RDONLY_PROG != 0 {
+		t.Fatal("the pre-upgrade bindings map is already read-only to programs")
 	}
 	target := netip.AddrPortFrom(extHost, 443)
 
@@ -833,28 +901,130 @@ func TestRestartKeepsRedirecting(t *testing.T) {
 		t.Fatalf("with no loader running: replies %v errors %v, want 20 from the gateway", res.Replies, res.Errors)
 	}
 
+	// A new map too small for the old entries: the copy fails.
+	editSpec(func(ms *ebpf.MapSpec) { ms.MaxEntries = 1 })
+	if r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr}); err == nil {
+		r.Close()
+		t.Fatal("Load succeeded with bindings it could not carry over")
+	}
+	if pinnedFlags()&unix.BPF_F_RDONLY_PROG != 0 {
+		t.Error("a failed carry-over replaced the pinned bindings map")
+	}
+	e.expectReply("after a failed carry-over", e.reply(dir, id, "tcp4", target), "gateway")
+	e.expectReply("failing open after a failed carry-over", e.reply(openDir, openID, "tcp4", target), "direct")
+
+	// The upgrade, with a pod connecting all along and nothing reconciled after it.
+	redirectSpec = loadRedirect
+	during := e.client(dir, id, "tcp4", target, 400)
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
 	e.mu.Lock()
-	e.load()
+	e.redirect = r
 	e.mu.Unlock()
+	if res := during(); res.Replies["gateway"] != 400 {
+		t.Errorf("during the upgrade: replies %v errors %v, want 400 from the gateway", res.Replies, res.Errors)
+	}
 	if !e.redirect.Adopted {
 		t.Error("second Load did not adopt the pinned links")
 	}
-	b, ok, err := e.redirect.Binding(id)
-	if err != nil || !ok || b != (Binding{ID: 3, Posture: PostureDeny}) {
-		t.Errorf("binding after restart: %+v %v %v", b, ok, err)
+	if pinnedFlags()&unix.BPF_F_RDONLY_PROG == 0 {
+		t.Error("the pinned bindings map is still writable by programs")
+	}
+	if _, err := os.Stat(filepath.Join(e.pinDir, MapBindings+"_new")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the temporary bindings pin is still there: %v", err)
+	}
+	got, err := e.redirect.Bindings()
+	if err != nil || !maps.Equal(got, want) {
+		t.Errorf("bindings after the upgrade: %v %v, want %v", got, err, want)
 	}
 	stats, err := e.redirect.Stats()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Established != 20 || stats.Closed != 20 {
-		t.Errorf("stats after restart %+v, want the 20 connections made while no loader ran", stats)
+	if stats.Established < 20 || stats.Closed < 20 {
+		t.Errorf("stats after restart %+v, want the connections made while no loader ran", stats)
 	}
+	before, _, _ := e.counts()
 	res = e.client(dir, id, "tcp4", target, 20)()
 	matched, missed, wrong := e.counts()
-	if res.Replies["gateway"] != 20 || matched != 20 || wrong != 0 {
-		t.Errorf("after restart: replies %v, %d matched %d missed %d wrong", res.Replies, matched, missed, wrong)
+	if res.Replies["gateway"] != 20 || matched-before != 20 || wrong != 0 {
+		t.Errorf("after restart: replies %v, %d matched %d missed %d wrong", res.Replies, matched-before, missed, wrong)
 	}
+	e.expectReply("failing open after the upgrade", e.reply(openDir, openID, "tcp4", target), "direct")
+}
+
+// TestCarryOverOpenErrorKeepsOldPin: an error other than a missing pin when
+// carryOver opens the old bindings fails the load and leaves the old pin, its
+// bindings and its programs; the retry carries them over.
+func TestCarryOverOpenErrorKeepsOldPin(t *testing.T) {
+	e := newEnv(t)
+	e.redirect.Close()
+	e.redirect = nil
+	if err := Remove(e.pinDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { redirectSpec, openPinnedMap = loadRedirect, ebpf.LoadPinnedMap })
+	redirectSpec = func() (*ebpf.CollectionSpec, error) {
+		spec, err := loadRedirect()
+		if err == nil {
+			spec.Maps[MapBindings].Flags &^= unix.BPF_F_RDONLY_PROG
+		}
+		return spec, err
+	}
+	e.mu.Lock()
+	e.load()
+	e.mu.Unlock()
+	dir, id := e.mkcgroup("pod/ctr")
+	want := map[uint64]Binding{id: {ID: 3, Posture: PostureDeny}}
+	if err := e.redirect.SetBinding(id, want[id]); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.redirect.Close()
+	e.redirect = nil
+	e.mu.Unlock()
+	pinned := func() (uint32, map[uint64]Binding) {
+		t.Helper()
+		m, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, MapBindings), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		got, err := (&Redirect{coll: &ebpf.Collection{Maps: map[string]*ebpf.Map{MapBindings: m}}}).Bindings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Flags(), got
+	}
+	target := netip.AddrPortFrom(extHost, 443)
+
+	redirectSpec = loadRedirect
+	openPinnedMap = func(path string, opts *ebpf.LoadPinOptions) (*ebpf.Map, error) {
+		openPinnedMap = ebpf.LoadPinnedMap
+		return nil, unix.EMFILE
+	}
+	if r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr}); err == nil {
+		r.Close()
+		t.Fatal("Load succeeded although the old bindings could not be opened")
+	}
+	if flags, got := pinned(); flags&unix.BPF_F_RDONLY_PROG != 0 || !maps.Equal(got, want) {
+		t.Errorf("after the failed open: pinned flags %#x bindings %v, want the old map with %v", flags, got, want)
+	}
+	e.expectReply("after the failed open", e.reply(dir, id, "tcp4", target), "gateway")
+
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr})
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	e.mu.Lock()
+	e.redirect = r
+	e.mu.Unlock()
+	if flags, got := pinned(); flags&unix.BPF_F_RDONLY_PROG == 0 || !maps.Equal(got, want) {
+		t.Errorf("after the retry: pinned flags %#x bindings %v, want the new map with %v", flags, got, want)
+	}
+	e.expectReply("after the retry", e.reply(dir, id, "tcp4", target), "gateway")
 }
 
 // TestAttachMoves: links pinned at another cgroup (the cgroup root before the
@@ -878,7 +1048,7 @@ func TestAttachMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, spec := range []*ebpf.MapSpec{
-		{Name: "stats", Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 12},
+		{Name: "stats", Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 10},
 		{Name: "exempt", Type: ebpf.LPMTrie, KeySize: prefixKeySize, ValueSize: 1, MaxEntries: 1024, Flags: 1},
 		{Name: "ai_dsts", Type: ebpf.LPMTrie, KeySize: prefixKeySize, ValueSize: 1, MaxEntries: 16, Flags: 1},
 	} {
@@ -912,7 +1082,7 @@ func TestAttachMoves(t *testing.T) {
 		}
 		_ = l.Close()
 	}
-	if info, err := e.redirect.coll.Maps["stats"].Info(); err != nil || info.MaxEntries == 12 {
+	if info, err := e.redirect.coll.Maps["stats"].Info(); err != nil || info.MaxEntries == 10 {
 		t.Errorf("stats map %+v %v: the old definition was kept", info, err)
 	}
 	for _, name := range staleMaps {
@@ -1677,5 +1847,291 @@ func TestKillListenerFamilies(t *testing.T) {
 	}
 	if int(res.Destroyed) != len(reset)+1 {
 		t.Errorf("destroyed %d of %d seen, want %d", res.Destroyed, res.Seen, len(reset)+1)
+	}
+}
+
+// setLease writes the lease, keeping the gateway.
+func (e *env) setLease(until uint64) {
+	e.t.Helper()
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &leaseState{until: until}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// TestLeaseFailsAllowOpen: while node-agent's lease has run out, an allow
+// binding's connections keep their own route, whatever its gate value, and a
+// deny binding keeps redirecting. A renewal reports the lapse, sets the
+// recovery flag in the same write and redirects the allow binding again.
+func TestLeaseFailsAllowOpen(t *testing.T) {
+	e := newEnv(t)
+	allowDir, allowID := e.mkcgroup("allow/ctr")
+	denyDir, denyID := e.mkcgroup("deny/ctr")
+	if err := e.redirect.SetBinding(allowID, Binding{ID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.redirect.SetBinding(denyID, Binding{ID: 8, Posture: PostureDeny}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || st.until <= monotonicNow(t)+uint64(LeaseLifetime-5*time.Second) || st.pending {
+		t.Fatalf("lease after the first Load: %+v %v, want about LeaseLifetime from now, no recovery pending", st, err)
+	}
+	ext := netip.AddrPortFrom(extHost, 443)
+	e.expectReply("fresh lease, allow", e.reply(allowDir, allowID, "tcp4", ext), "gateway")
+	e.expectReply("fresh lease, deny", e.reply(denyDir, denyID, "tcp4", ext), "gateway")
+
+	e.setLease(monotonicNow(t) - 1)
+	e.expectReply("lapsed, allow", e.reply(allowDir, allowID, "tcp4", ext), "direct")
+	e.expectReply("lapsed, allow, dual-stack socket", e.reply(allowDir, allowID, "mapped", ext), "direct")
+	e.expectReply("lapsed, allow, UDP to 443", e.reply(allowDir, allowID, "udp4", ext), "sent")
+	e.expectReply("lapsed, deny", e.reply(denyDir, denyID, "tcp4", ext), "gateway")
+	e.expectReply("lapsed, deny, UDP to 443", e.reply(denyDir, denyID, "udp4", ext), "error")
+	if err := e.redirect.SetBinding(allowID, Binding{ID: 7, Gate: GateRecovering}); err != nil {
+		t.Fatal(err)
+	}
+	e.expectReply("lapsed, allow recovering", e.reply(allowDir, allowID, "tcp4", ext), "direct")
+	e.setLease(0)
+	e.expectReply("never renewed, allow", e.reply(allowDir, allowID, "tcp4", ext), "direct")
+
+	lapsed, pending, err := e.redirect.RenewLease()
+	if err != nil || !lapsed || !pending {
+		t.Errorf("renewal after the lapse: lapsed %v pending %v %v, want both", lapsed, pending, err)
+	}
+	e.expectReply("renewed, allow", e.reply(allowDir, allowID, "tcp4", ext), "gateway")
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || !pending {
+		t.Errorf("renewal of a fresh lease: lapsed %v pending %v %v, want only the flag, kept", lapsed, pending, err)
+	}
+	if err := e.redirect.ClearRecoveryPending(); err != nil {
+		t.Fatal(err)
+	}
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("renewal after the clear: lapsed %v pending %v %v, want neither", lapsed, pending, err)
+	}
+	stats, err := e.redirect.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.LeaseOpen != 5 {
+		t.Errorf("stats %+v, want 5 connections left alone for the lease", stats)
+	}
+}
+
+// TestSetGatewayKeepsLease: a gateway change does not renew or clear the lease or the recovery flag.
+func TestSetGatewayKeepsLease(t *testing.T) {
+	e := newEnv(t)
+	want := leaseState{until: 12345, pending: true}
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.redirect.SetGateway(netip.AddrPortFrom(gatewayAddr.Addr(), gatewayAddr.Port()+1), netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || st != want {
+		t.Errorf("lease after SetGateway: %+v %v, want %+v", st, err, want)
+	}
+}
+
+// pinCfg replaces the pinned cfg with an array map of valueSize bytes holding value.
+func (e *env) pinCfg(valueSize uint32, value []byte) {
+	e.t.Helper()
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: valueSize, MaxEntries: 1})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	if err := m.Put(uint32(0), value); err != nil {
+		e.t.Fatal(err)
+	}
+	path := filepath.Join(e.pinDir, "cfg")
+	if err := os.Remove(path); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := m.Pin(path); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// TestLoadKeepsLease: a restart keeps a lapsed lease, so the gate finds the
+// lapse, and the recovery flag a renewal set; a cfg from before the lease (24
+// bytes) starts with a fresh one; a layout with the lease and no flag carries
+// the lease, and a later one carries both.
+func TestLoadKeepsLease(t *testing.T) {
+	e := newEnv(t)
+	dir, id := e.mkcgroup("allow/ctr")
+	if err := e.redirect.SetBinding(id, Binding{ID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	ext := netip.AddrPortFrom(extHost, 443)
+	// restart runs between with no process, then loads again.
+	restart := func(between func()) {
+		t.Helper()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.redirect.Close()
+		e.redirect = nil
+		between()
+		e.load()
+	}
+
+	e.setLease(1)
+	restart(func() {})
+	if st, err := e.redirect.leaseNow(); err != nil || st.until != 1 {
+		t.Errorf("lease after a restart: %+v %v, want the lapsed one kept", st, err)
+	}
+	e.expectReply("lapsed across a restart", e.reply(dir, id, "tcp4", ext), "direct")
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || !lapsed || !pending {
+		t.Errorf("first renewal after the restart: lapsed %v pending %v %v, want both", lapsed, pending, err)
+	}
+	// A process that stops right after that renewal leaves the recovery to the next one.
+	restart(func() {})
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || !pending {
+		t.Errorf("first renewal of the next process: lapsed %v pending %v %v, want the flag kept", lapsed, pending, err)
+	}
+
+	gw := gatewayAddr.Addr().As4()
+	legacy := make([]byte, 24)
+	copy(legacy, gw[:])
+	binary.BigEndian.PutUint16(legacy[4:], gatewayAddr.Port())
+	before := monotonicNow(t)
+	restart(func() { e.pinCfg(24, legacy) })
+	if st, err := e.redirect.leaseNow(); err != nil || st.until < before+uint64(LeaseLifetime) || st.pending {
+		t.Errorf("lease after an upgrade from a cfg without one: %+v %v, want fresh, no recovery", st, err)
+	}
+	e.expectReply("upgraded from a cfg without a lease", e.reply(dir, id, "tcp4", ext), "gateway")
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("first renewal after the upgrade: lapsed %v pending %v %v, want neither", lapsed, pending, err)
+	}
+
+	leaseOnly := make([]byte, 32)
+	copy(leaseOnly, legacy)
+	binary.NativeEndian.PutUint64(leaseOnly[24:], 1)
+	restart(func() { e.pinCfg(32, leaseOnly) })
+	if st, err := e.redirect.leaseNow(); err != nil || st != (leaseState{until: 1}) {
+		t.Errorf("lease after a layout with no flag: %+v %v, want the lease carried", st, err)
+	}
+
+	later := make([]byte, 48)
+	copy(later, leaseOnly)
+	binary.NativeEndian.PutUint32(later[32:], 1)
+	restart(func() { e.pinCfg(48, later) })
+	if st, err := e.redirect.leaseNow(); err != nil || st != (leaseState{until: 1, pending: true}) {
+		t.Errorf("lease after a later layout: %+v %v, want the lease and the flag carried", st, err)
+	}
+	m, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, "cfg"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.ValueSize() != configSize {
+		t.Errorf("pinned cfg value size %d, want %d", m.ValueSize(), configSize)
+	}
+	e.expectReply("lapsed lease carried", e.reply(dir, id, "tcp4", ext), "direct")
+}
+
+// TestGateAdoptsLapsedLease: node-agent goes away, its lease runs out and an
+// allow pod opens a direct connection while a deny pod keeps redirecting. The
+// next process's gate finds the lapse at its first round and redirects new
+// connections at once, then stops before the recovery. The process after it
+// adopts the recovery from the pinned flag and resets the connection once the
+// gateway has been healthy for HealthyFor.
+func TestGateAdoptsLapsedLease(t *testing.T) {
+	g := newGateEnv(t)
+	allow, allowDir, allowID := g.testPod("allow", false)
+	deny, denyDir, denyID := g.testPod("deny", true)
+	states, err := g.rec.Apply([]Pod{allow, deny}, "aa11", Rotation{}, g.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.gate.Bound(context.Background(), states); errors.Is(err, ErrKillUnsupported) {
+		t.Skip(err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if st := g.gate.Status(); len(st.PreAttachBypass) != 0 {
+		t.Skipf("the kill cannot run on this kernel: %+v", st.PreAttachBypass)
+	}
+	target := netip.AddrPortFrom(extHost, 443)
+	g.observe(0, true)
+
+	// node-agent is gone and its lease ran out.
+	g.setLease(1)
+	inLapse := g.hold(allowDir, allowID, target, "direct")
+	res := g.client(denyDir, denyID, "tcp4", target, 1)()
+	if res.Replies["gateway"] != 1 {
+		t.Fatalf("lapsed: deny pod replies %v errors %v, want the gateway", res.Replies, res.Errors)
+	}
+
+	// The next process, twice: the first stops after its first round.
+	for i := range 2 {
+		g.rec = NewReconciler(g.redirect)
+		g.gate = NewHealthGate(DefaultGateConfig(), g.redirect, g, g.rec.States, func() time.Time { return g.clock })
+		g.gate.SetRowLock(g.rec.Rows)
+		g.rec.InitialGate = g.gate.InitialGate
+		if _, err := g.rec.Apply([]Pod{allow, deny}, "aa11", Rotation{}, g.clock); err != nil {
+			t.Fatal(err)
+		}
+		g.duringKill = nil
+		g.observe(500*time.Millisecond, true)
+		if got := g.gate.Status().State; got != GateFailingOpen {
+			t.Fatalf("process %d: state %d after the first round, want the lapse adopted as an open window", i, got)
+		}
+		res = g.client(allowDir, allowID, "tcp4", target, 1)()
+		if res.Replies["gateway"] != 1 {
+			t.Errorf("process %d: after the renewal: allow pod replies %v errors %v, want the gateway", i, res.Replies, res.Errors)
+		}
+		if got := inLapse(); got != "still open" {
+			t.Fatalf("process %d: the connection opened in the lapse: %q before the recovery", i, got)
+		}
+	}
+	g.observe(10*time.Second, true)
+	if got := g.gate.Status().State; got != GateRedirecting {
+		t.Fatalf("state %d after the recovery", got)
+	}
+	if got := inLapse(); got != resetReply {
+		t.Errorf("the connection opened in the lapse: %q, want a reset", got)
+	}
+	if st, err := g.redirect.leaseNow(); err != nil || st.pending {
+		t.Errorf("lease after the recovery: %+v %v, want the flag cleared", st, err)
+	}
+}
+
+// TestRenewLeaseWritesLapseProvisionally: the write that replaces the old
+// deadline already carries the recovery flag, so a process that stops before
+// the clock is read again loses no lapse. The flag is cleared after only when
+// the old lease was still running and no recovery was pending; a lease that
+// runs out between the two clock reads is a lapse.
+func TestRenewLeaseWritesLapseProvisionally(t *testing.T) {
+	e := newEnv(t)
+	t.Cleanup(func() { betweenLeaseWrites = func() {} })
+	var seen leaseState
+	betweenLeaseWrites = func() {
+		var err error
+		if seen, err = e.redirect.leaseNow(); err != nil {
+			t.Error(err)
+		}
+	}
+	e.setLease(monotonicNow(t) + uint64(time.Minute))
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("renewal of a running lease: lapsed %v pending %v %v, want neither", lapsed, pending, err)
+	}
+	if !seen.pending {
+		t.Errorf("between the writes: %+v, want the flag set provisionally", seen)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || st.pending {
+		t.Errorf("after the renewal: %+v %v, want the flag cleared", st, err)
+	}
+
+	// The old lease runs out between the write and the second clock read.
+	old := monotonicNow(t) + uint64(20*time.Millisecond)
+	e.setLease(old)
+	betweenLeaseWrites = func() {
+		for monotonicNow(t) <= old {
+			runtime.Gosched()
+		}
+	}
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || !lapsed || !pending {
+		t.Errorf("renewal of a lease that ran out meanwhile: lapsed %v pending %v %v, want both", lapsed, pending, err)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || !st.pending {
+		t.Errorf("after that renewal: %+v %v, want the flag kept", st, err)
 	}
 }

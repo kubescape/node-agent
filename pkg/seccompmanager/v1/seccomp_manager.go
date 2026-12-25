@@ -28,7 +28,7 @@ type SeccompManager struct {
 }
 
 func NewSeccompManager() (*SeccompManager, error) {
-	seccompProfilesDir, err := getProfilesDir()
+	seccompProfilesDir, err := ProfilesDir()
 	if err != nil {
 		return nil, err
 	}
@@ -172,10 +172,10 @@ func insideDir(dir, path string) bool {
 	return err == nil && filepath.IsLocal(rel) && rel != "."
 }
 
-// getProfilesDir returns the kubelet's seccomp profiles directory as seen from
+// ProfilesDir returns the kubelet's seccomp profiles directory as seen from
 // this container: <HOST_ROOT>/<KUBELET_ROOT>/seccomp, with HOST_ROOT defaulting
 // to /host and KUBELET_ROOT to /var/lib/kubelet.
-func getProfilesDir() (string, error) {
+func ProfilesDir() (string, error) {
 	hostRoot, exists := os.LookupEnv("HOST_ROOT")
 	if !exists {
 		hostRoot = "/host"

@@ -240,6 +240,106 @@ func TestPidReuse_DelayedExit_LayerTwoKeepsNewerNodeWithoutRebuild(t *testing.T)
 	assert.False(t, stillPending, "L2 consumes the stale pending entry rather than retrying forever")
 }
 
+// The same case on the clock used outside Linux (boottime_other.go): wall-clock
+// nanoseconds since the Unix epoch, the domain of the process creation time on
+// those platforms. The predecessor is known only from a fork, so it has no
+// recorded start time; a scan then records the successor's creation time while
+// the predecessor's exit is still pending. With a clock that reports 0 the guard
+// is switched off and the delayed exit deletes the live successor.
+func TestPidReuse_DelayedExit_WallClockKeepsNewerNode(t *testing.T) {
+	pt := newReuseTestCreator(t)
+	pt.nowBootNs = newWallClock().nowNs
+
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ForkEvent, PID: 100, PPID: 1, Comm: "old"})
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
+
+	pt.mutex.RLock()
+	pending := pt.pendingExits[100]
+	pt.mutex.RUnlock()
+	require.NotNil(t, pending, "precondition: the exit must be pending")
+	require.NotZero(t, pending.ArrivalBootNs, "the wall clock must stamp the exit's arrival")
+
+	// The successor was created one second after the exit arrived.
+	successorStartNs := pending.ArrivalBootNs + uint64(time.Second)
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 2, Comm: "new",
+		StartTimeNs: successorStartNs})
+
+	flushPendingExits(pt)
+
+	node, err := pt.GetProcessNode(100)
+	require.NoError(t, err)
+	require.NotNil(t, node, "the delayed exit of the predecessor must not delete the live successor")
+	assert.Equal(t, "new", node.Comm)
+
+	pt.mutex.RLock()
+	_, stillPending := pt.pendingExits[100]
+	pt.mutex.RUnlock()
+	assert.False(t, stillPending, "the stale pending exit must be consumed")
+}
+
+// A process that was created before its exit arrived is still deleted on the
+// wall clock: the guard must keep only a node it can prove is newer.
+func TestPidReuse_DelayedExit_WallClockDeletesSameGeneration(t *testing.T) {
+	pt := newReuseTestCreator(t)
+	pt.nowBootNs = newWallClock().nowNs
+
+	startNs := uint64(time.Now().Add(-time.Minute).UnixNano())
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
+		StartTimeNs: startNs})
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
+
+	flushPendingExits(pt)
+
+	node, err := pt.GetProcessNode(100)
+	require.NoError(t, err)
+	assert.Nil(t, node, "an exited process must still be removed")
+}
+
+// A backward step of the wall clock between the creation of a process and the
+// arrival of its own exit makes the creation time look later than the exit. The
+// guard must not keep the dead node then: the clock reports unknown after a
+// backward step and the exit is deleted unconditionally.
+func TestPidReuse_DelayedExit_WallClockRollbackDeletesSameGeneration(t *testing.T) {
+	tests := []struct {
+		name      string
+		stepBack  time.Duration
+		exitAfter time.Duration
+	}{
+		{name: "set back by 50s, exit 10s later", stepBack: 50 * time.Second, exitAfter: 10 * time.Second},
+		// The exit arrives 400ms before the recorded creation time.
+		{name: "set back by 500ms, exit 100ms later", stepBack: 500 * time.Millisecond, exitAfter: 100 * time.Millisecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pt := newReuseTestCreator(t)
+			clock, advance, step := fakeWallClock()
+			pt.nowBootNs = clock.nowNs
+
+			advance(time.Minute)
+			startNs := clock.nowNs()
+			require.NotZero(t, startNs)
+			pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
+				StartTimeNs: startNs})
+
+			step(-tt.stepBack)
+			advance(tt.exitAfter)
+			pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
+
+			flushPendingExits(pt)
+
+			node, err := pt.GetProcessNode(100)
+			require.NoError(t, err)
+			assert.Nil(t, node, "a dead process must be removed even when the clock was set back before its exit")
+
+			pt.mutex.RLock()
+			_, stillPending := pt.pendingExits[100]
+			pt.mutex.RUnlock()
+			assert.False(t, stillPending)
+		})
+	}
+}
+
 // Layer 1 applies to exec, not only fork. An exec proves a live process holds the
 // pid just as a fork does, and while exec already overwrites comm/cmdline/path,
 // the predecessor's delayed exit would still delete this live node and its

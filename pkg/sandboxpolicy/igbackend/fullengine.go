@@ -5,7 +5,7 @@ import (
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
@@ -32,16 +32,19 @@ type FullEngine interface {
 	Start(context.Context, string, FullStartConfig, func(RawFullVerdict)) (FullInstance, error)
 }
 
-// sharedAuditFaultEngine is implemented only by the shared node engine
-// (product and qualification starts): its decoders admit the shared Audit
+// sharedAuditFaultEngine is implemented only by the shared node engine:
+// its decoders admit the shared Audit
 // fault (G020 D1). Other engines (test doubles) decode faults as before.
 type sharedAuditFaultEngine interface {
 	decodesSharedAuditFaults() bool
 }
 
 // FullEngineCloser optionally owns node-wide resources shared by instances.
-// The backend calls Close only after every instance and untransferred lease has
-// drained. An error retains ownership for retry; success is called only once.
+// The backend calls Close after it tried to stop every instance, also when a
+// stop failed or a record's lock was not taken in time: Close must refuse, and
+// change nothing, while it owns an instance (a Strict route may still be
+// bound), and must not wait for a start past ctx. An error retains ownership
+// for retry; success is called only once.
 // Close must not release the borrowed runtime or binding source: their caller
 // closes those only after backend Close succeeds. Legacy engines need no Close.
 type FullEngineCloser interface {

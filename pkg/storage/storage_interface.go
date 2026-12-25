@@ -1,32 +1,21 @@
 package storage
 
 import (
-	"context"
-
+	"github.com/kubescape/node-agent/pkg/storage/profileclient"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 )
 
-type ProfileClient interface {
-	GetContainerProfile(ctx context.Context, namespace, name string) (*v1beta1.ContainerProfile, error)
-	// ListContainerProfiles lists ContainerProfiles in a namespace, optionally
-	// filtered by a label selector — used to gather the fragments of a signed
-	// bundle (label signature.kubescape.io/bundle=<name>).
-	ListContainerProfiles(ctx context.Context, namespace string, opts metav1.ListOptions) (*v1beta1.ContainerProfileList, error)
-}
+// ProfileClient is profileclient.ProfileClient.
+type ProfileClient = profileclient.ProfileClient
 
-// ReadyNotifier is a storage client that tells when storage was first ready
-// (Storage: WaitReady succeeded). A nil channel means ready.
-type ReadyNotifier interface {
-	Ready() <-chan struct{}
-}
+// ReadyNotifier is profileclient.ReadyNotifier.
+type ReadyNotifier = profileclient.ReadyNotifier
 
-// ProfileCreator defines the interface for creating container profiles
-type ProfileCreator interface {
-	CreateContainerProfileDirect(profile *v1beta1.ContainerProfile) error
-}
+// ProfileCreator is profileclient.ProfileCreator.
+type ProfileCreator = profileclient.ProfileCreator
 
 type SbomClient interface {
 	CreateSBOM(SBOM *v1beta1.SBOMSyft) (*v1beta1.SBOMSyft, error)

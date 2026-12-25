@@ -33,7 +33,11 @@ type fakeSharedSession struct {
 	publishErrFor func(fullruntime.SharedBindingPolicy) error
 	// compileErr fails Compile (IG answers ErrSharedBindingWithdrawn there).
 	compileErr error
-	onPublish  func(fullruntime.SharedCompiled)
+	// withdrawn: like IG, an ErrSharedPublishUnknown answer latches the
+	// session withdrawn: Compile and PublishCompiled then answer
+	// ErrSharedBindingWithdrawn.
+	withdrawn bool
+	onPublish func(fullruntime.SharedCompiled)
 	// receiptScope overrides the scope PublishCompiled reports;
 	// receiptGeneration (nonzero) offsets the generation it reports.
 	receiptScope      *uint64
@@ -42,11 +46,24 @@ type fakeSharedSession struct {
 	removeErr         error
 	// status amends what Inspect reports (product receipts, faults).
 	status func(*fullruntime.SharedBindingStatus)
+	// eligibility answers ClassChangeEligibility (eligibilityErr first).
+	eligibility    fullruntime.SharedClassChangeEligibility
+	eligibilityErr error
+	// eligibilityReads counts ClassChangeEligibility calls.
+	eligibilityReads int
+}
+
+func (s *fakeSharedSession) ClassChangeEligibility(context.Context) (fullruntime.SharedClassChangeEligibility, error) {
+	s.eligibilityReads++
+	return s.eligibility, s.eligibilityErr
 }
 
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {
 	s.compiles++
 	s.inputs = append(s.inputs, p)
+	if s.withdrawn {
+		return fullruntime.SharedCompiled{}, fmt.Errorf("fake: %w", fullruntime.ErrSharedBindingWithdrawn)
+	}
 	if s.compileErr != nil {
 		return fullruntime.SharedCompiled{}, s.compileErr
 	}
@@ -78,7 +95,11 @@ func (s *fakeSharedSession) PublishCompiled(_ context.Context, c fullruntime.Sha
 		s.route++ // a concurrent commit moved the route
 		return fullruntime.SharedRouteState{}, fmt.Errorf("fake race: %w", fullruntime.ErrSharedCompiledStale)
 	}
+	if s.withdrawn {
+		return fullruntime.SharedRouteState{}, fmt.Errorf("fake: %w", fullruntime.ErrSharedBindingWithdrawn)
+	}
 	if s.publishErr != nil {
+		s.withdrawn = errors.As(s.publishErr, new(*fullruntime.ErrSharedPublishUnknown))
 		return fullruntime.SharedRouteState{}, s.publishErr
 	}
 	if s.publishErrFor != nil && len(s.inputs) > 0 {
@@ -117,6 +138,152 @@ func (s *fakeSharedSession) Remove(_ context.Context, generation uint64) error {
 	return s.removeErr
 }
 
+// heldLeakDetails names a live binding's leak, remembers a gone container's
+// name for its withdrawn-route leak, falls back to the slot for an unseen
+// scope, and forgets every name once a scope is no longer held.
+func TestSharedEngineHeldLeakDetails(t *testing.T) {
+	node := &fakeSharedNode{}
+	e := &SharedEngine{node: node, instances: map[*sharedInstance]struct{}{}}
+	live := &sharedInstance{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p", ContainerName: "c"}, scope: 7}
+	e.instances[live] = struct{}{}
+
+	// Read 1: a live binding's leak (named) and an unseen scope (slot fallback).
+	// Scope 7 also has unreaped slots: an own ExecTaskLimit line, not a leak.
+	node.held = []fullruntime.SharedHeldLeak{
+		{Slot: 1, Scope: 7, Suspected: 2, Unreaped: 4},
+		{Slot: 3, Scope: 9, State: fullruntime.SharedLeakUnreadable},
+	}
+	leak, unreaped := e.heldLeakDetails(node)
+	if len(leak) != 2 || !strings.Contains(leak[0], "ns/p/c") || !strings.Contains(leak[0], "no live owner") {
+		t.Fatalf("read1 leak lines: %v", leak)
+	}
+	if !strings.Contains(leak[1], "exec binding slot 3") || !strings.Contains(leak[1], "could not read") {
+		t.Fatalf("read1 unseen slot fallback: %v", leak)
+	}
+	if len(unreaped) != 1 || !strings.Contains(unreaped[0], "ns/p/c") || !strings.Contains(unreaped[0], "were not reaped") || strings.Contains(unreaped[0], "leak") {
+		t.Fatalf("read1 unreaped line (not a leak): %v", unreaped)
+	}
+	e.leakMu.Lock()
+	_, remembered9 := e.leakNames[9]
+	e.leakMu.Unlock()
+	if remembered9 {
+		t.Fatal("an unnamed scope must not be remembered")
+	}
+
+	// Read 2 (error): the names from read 1 must survive, one line says so.
+	node.heldErr = errors.New("map read failed")
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 1 || !strings.Contains(leak[0], "could not be read") || unreaped != nil {
+		t.Fatalf("read2 error line: %v / %v", leak, unreaped)
+	}
+	e.leakMu.Lock()
+	kept7 := e.leakNames[7]
+	e.leakMu.Unlock()
+	if kept7 != "ns/p/c" {
+		t.Fatalf("a failed read must keep the gone container's name, got %q", kept7)
+	}
+	node.heldErr = nil
+
+	// Read 3: the scope-7 container is gone (binding removed) but still held
+	// and withdrawn; its name is remembered from read 1, no unreaped now.
+	delete(e.instances, live)
+	node.held = []fullruntime.SharedHeldLeak{{Slot: 1, Scope: 7, Suspected: 2, Withdrawn: true}}
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 1 || !strings.Contains(leak[0], "ns/p/c") || !strings.Contains(leak[0], "container gone") || unreaped != nil {
+		t.Fatalf("read3 remembered gone name: %v / %v", leak, unreaped)
+	}
+
+	// Read 4: an entry with only unreaped slots is not a leak (no leak line).
+	node.held = []fullruntime.SharedHeldLeak{{Slot: 1, Scope: 7, Unreaped: 2, Withdrawn: true}}
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 0 || len(unreaped) != 1 {
+		t.Fatalf("read4 unreaped-only must not be a leak: %v / %v", leak, unreaped)
+	}
+
+	// Read 5: nothing held (slot recycled); every name forgotten, no detail.
+	node.held = nil
+	if leak, unreaped := e.heldLeakDetails(node); leak != nil || unreaped != nil {
+		t.Fatalf("read5 cleared: %v / %v", leak, unreaped)
+	}
+	e.leakMu.Lock()
+	n := len(e.leakNames)
+	e.leakMu.Unlock()
+	if n != 0 {
+		t.Fatalf("names not cleared after recycle: %d", n)
+	}
+}
+
+// ExecLimitLeak maps SharedBindingStatus to the report: a limit only when the
+// refusal count is readable, Unreaped only with the TASK share full, and the
+// leak only when a check completed (not NotDue) or was unreadable.
+func TestSharedInstanceExecLimitLeak(t *testing.T) {
+	leak := func(mut func(*fullruntime.SharedBindingStatus)) sandboxpolicy.ExecLimitLeak {
+		return (&sharedInstance{session: &fakeSharedSession{route: 1, status: mut}}).ExecLimitLeak()
+	}
+	// RefusalsKnown false: no limit asserted, but used/limit still carried.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusedTaskActive, s.RefusedWorkActive = true, true
+		s.TaskUsed, s.TaskLimit = 90, 128
+	}); got.TaskLimited || got.WorkLimited || got.TaskUsed != 90 || got.TaskLimit != 128 {
+		t.Fatalf("refusals unknown must not assert a limit: %+v", got)
+	}
+	// TASK active with the share full: TaskLimited and Unreaped; WORK inactive.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive = true, true
+		s.TaskUsed, s.TaskLimit, s.Unreaped = 128, 128, 5
+	}); !got.TaskLimited || got.WorkLimited || got.Unreaped != 5 {
+		t.Fatalf("task-limited mapping: %+v", got)
+	}
+	// Unreaped is meaningful only with the TASK share full (WORK only here).
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedWorkActive, s.Unreaped = true, true, 7
+	}); got.TaskLimited || !got.WorkLimited || got.Unreaped != 0 {
+		t.Fatalf("unreaped only with task full: %+v", got)
+	}
+	// StalledActive is carried only with readable refusal counts.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+	}); !got.Stalled || !got.TaskLimited {
+		t.Fatalf("stalled mapping: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusedTaskActive, s.StalledActive = true, true
+	}); got.Stalled {
+		t.Fatalf("refusals unknown must not assert a stall: %+v", got)
+	}
+	// An Audit binding held past its TASK limit stays TaskLimited also with
+	// unreadable refusal counts, and carries the running count and whether it
+	// is known.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 13, true
+		s.TaskUsed, s.TaskLimit, s.Unreaped = 128, 128, 2
+	}); !got.TaskLimited || !got.OverLimitHeld || got.OverLimitRunning != 13 || !got.OverLimitKnown || got.Unreaped != 2 || got.Stalled {
+		t.Fatalf("over-limit hold with refusals unknown: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld = true
+	}); !got.TaskLimited || !got.OverLimitHeld || got.OverLimitKnown {
+		t.Fatalf("over-limit hold with an unknown count: %+v", got)
+	}
+	// LeakState Checked reports SuspectedLeaks; NotDue reports nothing.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakChecked, 3
+	}); got.SuspectedLeaks != 3 || got.LeakUnreadable {
+		t.Fatalf("checked leak: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakNotDue, 9
+	}); got.SuspectedLeaks != 0 || got.LeakUnreadable {
+		t.Fatalf("not-due leak must report nothing: %+v", got)
+	}
+	// Unreadable sets the flag, no count.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState = fullruntime.SharedLeakUnreadable
+	}); !got.LeakUnreadable || got.SuspectedLeaks != 0 {
+		t.Fatalf("unreadable leak: %+v", got)
+	}
+}
+
 type fakeSharedNode struct {
 	mu         sync.Mutex
 	sessions   []*fakeSharedSession
@@ -132,6 +299,12 @@ type fakeSharedNode struct {
 	onBind     func(*fakeSharedSession)
 	bindErr    error // Bind refuses, closing the lease if it acquired one
 	preAcquire bool  // bindErr refuses before Acquire (IG's capacity check)
+	held       []fullruntime.SharedHeldLeak
+	heldErr    error
+}
+
+func (n *fakeSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
+	return n.held, n.heldErr
 }
 
 func (n *fakeSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingConfig) (sharedSession, error) {
@@ -211,17 +384,17 @@ type sharedFixture struct {
 	binding  sandboxpolicy.Binding
 }
 
-// newSharedFixture is a qualification engine (Check never passes); see
-// newProductFixture for the product engine.
+// newSharedFixture is an engine over a fake Ready node whose binding
+// receipts are attached (newProductFixture).
 func newSharedFixture(t *testing.T) *sharedFixture {
 	t.Helper()
-	return newEngineFixture(t, sharedQualification)
+	return newProductFixture(t)
 }
 
-func newEngineFixture(t *testing.T, mode sharedEngineMode) *sharedFixture {
+func newEngineFixture(t *testing.T) *sharedFixture {
 	t.Helper()
 	f := &sharedFixture{node: &fakeSharedNode{route0: 9}, source: &fullTestSource{lease: &fullTestLease{}}, receiver: &collectingReceiver{}}
-	f.engine = newSharedEngine(mode, func(context.Context) (sharedNode, error) { f.starts++; return f.node, nil }, func(err error) { f.errs = append(f.errs, err) })
+	f.engine = newSharedEngine(func(context.Context) (sharedNode, error) { f.starts++; return f.node, nil }, func(err error) { f.errs = append(f.errs, err) })
 	var err error
 	f.backend, err = NewFull(f.engine, f.source, f.receiver, func(err error) { f.errs = append(f.errs, err) })
 	if err != nil {
@@ -242,8 +415,7 @@ func TestSharedEngineBackendLifecycle(t *testing.T) {
 	f := newSharedFixture(t)
 	ctx := context.Background()
 	r, err := f.backend.Replace(ctx, f.binding, singlePlan())
-	// Committed, but never confirmed: the shared engine stays NotReady.
-	if !r.Committed || !r.ProtectionUnconfirmed || r.ActiveRevision != "combined-revision" || !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if !r.Committed || r.ProtectionUnconfirmed || r.ActiveRevision != "combined-revision" || err != nil {
 		t.Fatalf("first replace %+v %v", r, err)
 	}
 	if f.starts != 1 || len(f.node.sessions) != 1 || f.source.calls != 1 {
@@ -307,7 +479,7 @@ func TestSharedEngineBackendLifecycle(t *testing.T) {
 	next.Revision, next.Policies[0].Revision = "next", "policy-next"
 	s.stale = 1
 	r, err = f.backend.Replace(ctx, f.binding, next)
-	if !r.Committed || r.ActiveRevision != "next" || !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if !r.Committed || r.ActiveRevision != "next" || err != nil {
 		t.Fatalf("reload %+v %v", r, err)
 	}
 	if s.route != 12 || s.compiles != 3 || f.starts != 1 || f.source.calls != 1 {
@@ -356,11 +528,115 @@ func TestSharedEngineBackendLifecycle(t *testing.T) {
 	}
 }
 
+// A failed stop leaves its route bound: Close stops the other binding, and
+// the engine refuses to stop the node until a retry removed the route.
+func TestSharedEngineCloseKeepsNodeWhileRouteBound(t *testing.T) {
+	f := newProductFixture(t)
+	ctx := context.Background()
+	other := f.binding
+	other.ContainerID, other.CgroupID = "other", f.binding.CgroupID+1
+	for _, b := range []sandboxpolicy.Binding{f.binding, other} {
+		f.source.lease = &fullTestLease{}
+		if r, err := f.backend.Replace(ctx, b, singlePlan()); err != nil || !r.Committed {
+			t.Fatalf("replace %+v %v", r, err)
+		}
+	}
+	stuck := f.node.sessions[0]
+	stuck.removeErr = errors.New("withdraw refused")
+	err := f.backend.Close(ctx)
+	if !errors.Is(err, stuck.removeErr) || !strings.Contains(err.Error(), "still owns 1 bindings") {
+		t.Fatalf("close: %v", err)
+	}
+	if f.node.stops != 0 || f.engine.startedNode() == nil || len(f.node.sessions[1].removedAt) != 1 {
+		t.Fatalf("node stops %d, other binding removed at %v", f.node.stops, f.node.sessions[1].removedAt)
+	}
+	stuck.removeErr = nil
+	for range 2 { // the second Close repeats nothing
+		if err := f.backend.Close(ctx); err != nil || f.node.stops != 1 {
+			t.Fatalf("retried close %v, node stops %d", err, f.node.stops)
+		}
+	}
+}
+
+// A failed stop that leaves no route (only a node-agent lease whose Close
+// fails) does not keep the node open.
+func TestSharedEngineClosesNodeAfterFailedLeaseClose(t *testing.T) {
+	f := newProductFixture(t)
+	ctx := context.Background()
+	if err := f.engine.StartNode(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.source.prepareErr, f.source.lease.failClose = errors.New("prepare"), true
+	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); !errors.Is(err, f.source.prepareErr) {
+		t.Fatalf("replace %v", err)
+	}
+	if err := f.backend.Close(ctx); err == nil || !strings.Contains(err.Error(), "lease close") || f.node.stops != 1 {
+		t.Fatalf("close %v, node stops %d", err, f.node.stops)
+	}
+	f.source.lease.failClose = false
+	if err := f.backend.Close(ctx); err != nil || f.node.stops != 1 || f.source.lease.closed != 1 {
+		t.Fatalf("retried close %v, node stops %d, lease closed %d", err, f.node.stops, f.source.lease.closed)
+	}
+}
+
+// A Replace inside a node start that ignores its cancellation holds its
+// record lock and the engine's start lock: Close ends with its context,
+// reports the engine close that did not run, and a later Close finishes.
+func TestSharedEngineCloseDuringNodeStartEndsWithContext(t *testing.T) {
+	f := newProductFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.engine.start = func(context.Context) (sharedNode, error) {
+		close(entered)
+		<-release
+		return f.node, nil
+	}
+	replaced := make(chan error, 1)
+	go func() {
+		_, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+		replaced <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-replaced:
+		t.Fatalf("Replace ended before the node start: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not reach the node start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- f.backend.Close(ctx) }()
+	var err error
+	select {
+	case err = <-closed:
+	case <-time.After(10 * time.Second):
+		t.Error("Close waited for the node start past its context")
+	}
+	close(release)
+	select {
+	case replaceErr := <-replaced:
+		if replaceErr == nil {
+			t.Error("Replace committed on a closing backend")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not end after the node start")
+	}
+	if t.Failed() {
+		return
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "close exec engine") {
+		t.Fatalf("close during a node start: %v", err)
+	}
+	if err := f.backend.Close(context.Background()); err != nil || f.node.stops != 1 {
+		t.Fatalf("retried close %v, node stops %d", err, f.node.stops)
+	}
+}
+
 func TestSharedEngineStaleRetryIsBounded(t *testing.T) {
 	f := newSharedFixture(t)
 	f.node.route0 = 0
 	ctx := context.Background()
-	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil {
 		t.Fatal(err)
 	}
 	s := f.node.sessions[0]
@@ -389,7 +665,7 @@ func TestSharedEngineStaleRetryIsBounded(t *testing.T) {
 	}
 	// A later publication at the same route generation replaces the staging.
 	s.publishErr = nil
-	if _, err := f.backend.Replace(ctx, f.binding, next); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) || instance.generations[s.route] != instance.Generation() {
+	if _, err := f.backend.Replace(ctx, f.binding, next); err != nil || instance.generations[s.route] != instance.Generation() {
 		t.Fatalf("resolved %v map %v generation %d", err, instance.generations, instance.Generation())
 	}
 	// A superseded unknown-outcome publication is aborted with its staging.
@@ -401,7 +677,7 @@ func TestSharedEngineStaleRetryIsBounded(t *testing.T) {
 	s.publishErr = nil
 	third := singlePlan()
 	third.Revision = "third"
-	if r, err := f.backend.Replace(ctx, f.binding, third); !r.Committed || !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) || instance.PendingGeneration() != 0 || instance.generations[pendingRoute] != instance.Generation() {
+	if r, err := f.backend.Replace(ctx, f.binding, third); !r.Committed || err != nil || instance.PendingGeneration() != 0 || instance.generations[pendingRoute] != instance.Generation() {
 		t.Fatalf("superseded %+v %v map %v", r, err, instance.generations)
 	}
 }
@@ -410,7 +686,7 @@ func TestSharedEngineStaleRetryIsBounded(t *testing.T) {
 func TestSharedEngineReusedCgroupDropsRetiredScope(t *testing.T) {
 	f := newSharedFixture(t)
 	ctx := context.Background()
-	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil {
 		t.Fatal(err)
 	}
 	old := f.node.sessions[0]
@@ -427,6 +703,7 @@ func TestSharedEngineReusedCgroupDropsRetiredScope(t *testing.T) {
 	var fresh *fakeSharedSession
 	f.node.onBind = func(s *fakeSharedSession) {
 		fresh = s
+		s.status = func(st *fullruntime.SharedBindingStatus) { st.Attached = true }
 		s.onPublish = func(fullruntime.SharedCompiled) {
 			f.engine.route(sharedEvent(old.scope, 10))
 			f.engine.route(sharedEvent(s.scope, 10)) // the new commit's event
@@ -434,7 +711,7 @@ func TestSharedEngineReusedCgroupDropsRetiredScope(t *testing.T) {
 	}
 	errs := len(f.errs)
 	r, err := f.backend.Replace(ctx, f.binding, singlePlan())
-	if !r.Committed || !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) || fresh == nil || fresh.scope == old.scope {
+	if !r.Committed || err != nil || fresh == nil || fresh.scope == old.scope {
 		t.Fatalf("rebind %+v %v", r, err)
 	}
 	f.engine.route(sharedEvent(old.scope, 10))
@@ -621,7 +898,7 @@ func TestSharedEngineRefusesArgvPlans(t *testing.T) {
 func TestSharedEngineRoutesEventsByCgroup(t *testing.T) {
 	var errs []error
 	node := &fakeSharedNode{}
-	e := newSharedEngine(sharedQualification, func(context.Context) (sharedNode, error) { return node, nil }, func(err error) { errs = append(errs, err) })
+	e := newSharedEngine(func(context.Context) (sharedNode, error) { return node, nil }, func(err error) { errs = append(errs, err) })
 	ctx := context.Background()
 	got := map[uint64][]RawFullVerdict{}
 	plan := singlePlan()
@@ -677,7 +954,7 @@ func TestSharedEngineRoutesEventsByCgroup(t *testing.T) {
 func TestSharedEngineStartFailureKeepsLease(t *testing.T) {
 	var starts int
 	startErr := errors.New("collection refused")
-	e := newSharedEngine(sharedQualification, func(context.Context) (sharedNode, error) { starts++; return nil, startErr }, nil)
+	e := newSharedEngine(func(context.Context) (sharedNode, error) { starts++; return nil, startErr }, nil)
 	clock := time.Unix(1000, 0)
 	e.now = func() time.Time { return clock }
 	source := &fullTestSource{lease: &fullTestLease{}}
@@ -701,16 +978,6 @@ func TestSharedEngineStartFailureKeepsLease(t *testing.T) {
 	}
 }
 
-func TestSharedEngineCheckNeverReady(t *testing.T) {
-	f := newSharedFixture(t)
-	if _, err := f.backend.Replace(context.Background(), f.binding, singlePlan()); err == nil {
-		t.Fatal("shared engine confirmed protection")
-	}
-	if err := f.backend.Attest(context.Background(), f.binding, "combined-revision"); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
-		t.Fatalf("attested: %v", err)
-	}
-}
-
 func TestApplySharedNodeHealth(t *testing.T) {
 	now := metav1.Now()
 	condition := func(s *api.NodeStatus, kind string) metav1.Condition {
@@ -722,9 +989,9 @@ func TestApplySharedNodeHealth(t *testing.T) {
 		t.Fatalf("no %s condition in %+v", kind, s.Conditions)
 		return metav1.Condition{}
 	}
-	healthy := SharedNodeHealth{Qualification: true, Started: true, Ready: fullruntime.ErrSharedNativeUnavailable, FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}}
+	healthy := SharedNodeHealth{Started: true, FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}}
 	loss := healthy
-	loss.Ready = errors.Join(fullruntime.ErrSharedNativeUnavailable, fmt.Errorf("lost=3: %w", fullruntime.ErrSharedVerdictEventLoss))
+	loss.Degraded = fmt.Errorf("lost=3: %w", fullruntime.ErrSharedVerdictEventLoss)
 	loss.Counters = fullruntime.KernelEventCounters{Submitted: 10, Lost: 3}
 	degraded := healthy
 	degraded.FailClosed.State = fullruntime.SharedFailClosedDegraded
@@ -740,12 +1007,12 @@ func TestApplySharedNodeHealth(t *testing.T) {
 		health                  SharedNodeHealth
 		readyReason, degradedOn string
 	}{
-		{"not started", SharedNodeHealth{Qualification: true}, "SharedNodeNotStarted", ""},
-		{"healthy", healthy, "QualificationOnly", ""},
-		{"event loss is Degraded only", loss, "QualificationOnly", "VerdictEventLoss"},
-		{"fail-closed degraded", degraded, "QualificationOnly", "FailClosedDegraded"},
+		{"not started", SharedNodeHealth{}, "SharedNodeNotStarted", ""},
+		{"healthy", healthy, "", ""},
+		{"event loss is Degraded only", loss, "", "VerdictEventLoss"},
+		{"fail-closed degraded", degraded, "", "FailClosedDegraded"},
 		{"fail-closed not ready", notReady, "SharedNodeNotReady", ""},
-		{"runtime entry is Degraded only", entry, "QualificationOnly", "RuntimeEntry"},
+		{"runtime entry is Degraded only", entry, "", "RuntimeEntry"},
 		{"unknown witness", unknown, "SharedNodeNotReady", "FactWitnessUnavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -756,7 +1023,12 @@ func TestApplySharedNodeHealth(t *testing.T) {
 				t.Fatalf("appliedGeneration %d, want %d", status.AppliedGeneration, want)
 			}
 			ready, deg := condition(status, "Ready"), condition(status, "Degraded")
-			if ready.Status != metav1.ConditionFalse || ready.Reason != tc.readyReason || ready.ObservedGeneration != 4 {
+			// A node that is not NotReady keeps the controller's Ready (True here).
+			if tc.readyReason == "" {
+				if ready.Status != metav1.ConditionTrue {
+					t.Fatalf("ready %+v, want the controller's", ready)
+				}
+			} else if ready.Status != metav1.ConditionFalse || ready.Reason != tc.readyReason || ready.ObservedGeneration != 4 {
 				t.Fatalf("ready %+v", ready)
 			}
 			if (tc.degradedOn != "") != (deg.Status == metav1.ConditionTrue) || !strings.Contains(deg.Reason, tc.degradedOn) {
@@ -767,12 +1039,14 @@ func TestApplySharedNodeHealth(t *testing.T) {
 			}
 		})
 	}
+	notReadyLoss := notReady
+	notReadyLoss.Counters = loss.Counters
 	if !strings.Contains(condition(func() *api.NodeStatus {
 		s := &api.NodeStatus{}
-		ApplySharedNodeHealth(s, loss, 1, now)
+		ApplySharedNodeHealth(s, notReadyLoss, 1, now)
 		return s
 	}(), "Ready").Message, "lost=3") {
-		t.Fatal("ready message omits verdict counters")
+		t.Fatal("NotReady message omits verdict counters")
 	}
 	unreadable := healthy
 	unreadable.CountersErr = errors.New("counters map unreadable")
@@ -795,9 +1069,9 @@ func TestApplySharedNodeHealth(t *testing.T) {
 // replaced as before.
 func TestApplySharedNodeHealthKeepsDegradedUnknown(t *testing.T) {
 	now := metav1.Now()
-	healthy := SharedNodeHealth{Qualification: true, Started: true, Ready: fullruntime.ErrSharedNativeUnavailable, FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}}
+	healthy := SharedNodeHealth{Started: true, FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}}
 	loss := healthy
-	loss.Ready = errors.Join(fullruntime.ErrSharedNativeUnavailable, fmt.Errorf("lost=3: %w", fullruntime.ErrSharedVerdictEventLoss))
+	loss.Degraded = fmt.Errorf("lost=3: %w", fullruntime.ErrSharedVerdictEventLoss)
 	for _, tc := range []struct {
 		name     string
 		existing metav1.Condition
@@ -867,7 +1141,7 @@ func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
 
 func TestSharedEngineHealthReadsNode(t *testing.T) {
 	node := &fakeSharedNode{ready: fullruntime.ErrSharedNativeUnavailable, counters: fullruntime.KernelEventCounters{Submitted: 2}}
-	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+	e := newSharedEngine(func(context.Context) (sharedNode, error) { return node, nil }, nil)
 	if h := e.Health(); h.Started {
 		t.Fatal("health started the node")
 	}
@@ -898,7 +1172,7 @@ func TestSharedEngineConfigDefaults(t *testing.T) {
 // only clears.
 func TestSharedEngineAttachState(t *testing.T) {
 	var reported []error
-	e := newSharedEngine(sharedProduct, nil, func(err error) { reported = append(reported, err) })
+	e := newSharedEngine(nil, func(err error) { reported = append(reported, err) })
 	now := time.Unix(1000, 0)
 	e.now = func() time.Time { return now }
 	e.starting = true // as during ensureNode's start
@@ -965,7 +1239,7 @@ func TestSharedEngineAttachStateClearedByStartEnd(t *testing.T) {
 	}
 	var e *SharedEngine
 	var during string
-	e = newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e = newSharedEngine(func(context.Context) (sharedNode, error) {
 		e.attachState(refused)
 		during = reason(e)
 		return nil, refused
@@ -977,7 +1251,7 @@ func TestSharedEngineAttachStateClearedByStartEnd(t *testing.T) {
 		t.Fatalf("during %s, after %s %+v", during, reason(e), e.Health())
 	}
 	node := &fakeSharedNode{}
-	e = newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e = newSharedEngine(func(context.Context) (sharedNode, error) {
 		e.attachState(refused)
 		return node, nil
 	}, nil)
@@ -992,7 +1266,7 @@ func TestSharedEngineAttachStateClearedByStartEnd(t *testing.T) {
 // Outside a start a refusal is still reported but never stored for Health.
 func TestSharedEngineAttachStateOutsideStart(t *testing.T) {
 	var reported []error
-	e := newSharedEngine(sharedProduct, nil, func(err error) { reported = append(reported, err) })
+	e := newSharedEngine(nil, func(err error) { reported = append(reported, err) })
 	e.attachState(errors.New("late refusal"))
 	if h := e.Health(); h.AttachRefusal != nil || len(reported) != 1 {
 		t.Fatalf("health %+v reported %v", h, reported)
@@ -1002,7 +1276,7 @@ func TestSharedEngineAttachStateOutsideStart(t *testing.T) {
 // The final clear after suppressed refusals says how many were suppressed.
 func TestSharedEngineAttachStateClearReport(t *testing.T) {
 	var reported []error
-	e := newSharedEngine(sharedProduct, nil, func(err error) { reported = append(reported, err) })
+	e := newSharedEngine(nil, func(err error) { reported = append(reported, err) })
 	e.attachState(errors.New("refused"))
 	e.attachState(errors.New("refused"))
 	e.attachState(errors.New("refused"))
@@ -1015,7 +1289,7 @@ func TestSharedEngineAttachStateClearReport(t *testing.T) {
 // startNode passes sharedNodeConfig to IG: its AttachState is this engine's.
 func TestSharedNodeConfigWiresAttachState(t *testing.T) {
 	var reported []error
-	e := newSharedEngine(sharedProduct, nil, func(err error) { reported = append(reported, err) })
+	e := newSharedEngine(nil, func(err error) { reported = append(reported, err) })
 	e.starting = true
 	n := e.sharedNodeConfig(SharedEngineConfig{Image: "img:abi3-development"})
 	if n.AttachState == nil || n.Image != "img:abi3-development" || n.ImageProcRoot != SharedDefaultImageProcRoot {
@@ -1033,7 +1307,7 @@ func TestSharedNodeConfigWiresAttachState(t *testing.T) {
 func TestSharedEngineAttachStateConcurrentHealth(t *testing.T) {
 	refused := errors.New("refused")
 	var e *SharedEngine
-	e = newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e = newSharedEngine(func(context.Context) (sharedNode, error) {
 		var wg sync.WaitGroup
 		stop := make(chan struct{})
 		for range 4 {

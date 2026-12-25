@@ -47,11 +47,13 @@ jobs:
           go-version: "1.27.4"
 
       # The Dockerfile copies tracers.tar; an empty stand-in is enough to
-      # build the binaries and check the image layout.
+      # build the binaries and check the image layout. It has no product
+      # images (PRODUCT_IMAGES=none): the binary records no manifest, so its
+      # exec engine would refuse at start.
       - name: Build the image
         run: |
           tar -cf tracers.tar --files-from /dev/null
-          docker build -f build/Dockerfile -t node-agent:fence-ci .
+          docker build -f build/Dockerfile --build-arg PRODUCT_IMAGES=none -t node-agent:fence-ci .
 
       - name: Check the image ships fence-provision
         run: |

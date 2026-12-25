@@ -1227,9 +1227,14 @@ func normalizeImageID(imageName, imageDigest string) string {
 		// add missing prefix
 		imageDigest = prefix + imageDigest
 	}
-	// docker.io is parsed as index.docker.io
-	normalizedImageName := strings.Replace(tag.Context().String(), "index.docker.io", "docker.io", 1)
-	return normalizedImageName + digestDelim + imageDigest
+	// docker.io is parsed as index.docker.io. Rename only the registry, so
+	// a repository that contains "index.docker.io" keeps it.
+	repository := tag.Context()
+	registry := repository.RegistryStr()
+	if registry == name.DefaultRegistry {
+		registry = "docker.io"
+	}
+	return registry + "/" + repository.RepositoryStr() + digestDelim + imageDigest
 }
 
 func packageVersion(name string) string {

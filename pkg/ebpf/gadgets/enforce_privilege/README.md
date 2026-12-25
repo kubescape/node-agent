@@ -28,8 +28,9 @@ node:
 operator an owner drives with `runtime.WithConfig` and `runtime.GetBindings`.
 
 Requires cgroup v2, kernel BTF and BPF LSM enabled (`bpf` in
-`/sys/kernel/security/lsm`). Linux 6.1 or later (the `userns_create` hook;
-`io_uring_setup` reaches `inode_init_security_anon` from 5.16).
+`/sys/kernel/security/lsm`) and Linux 6.12 or later (the supported kernels;
+the owner does not check the version). The `userns_create` hook was added in
+6.1, and `io_uring_setup` reaches `inode_init_security_anon` from 5.16.
 Build the image with `make build` (it sets `IG_SOURCE_PATH`, see the library
 README).
 
@@ -62,6 +63,10 @@ policy:
   `unshare`, `setns`, `clone`, `clone3`; required for `clone` and `clone3`,
   because a plain fork is never judged), `capability` (short names such as
   `SYS_ADMIN`) or `mountFsType`.
+- In `unshare`, `CLONE_NEWNS` also covers `UNSHARE_EMPTY_MNTNS` (Linux 7.1, a
+  new empty mount namespace): a deny, an allow and the default apply to it as to
+  `CLONE_NEWNS`, and its event shows `CLONE_NEWNS`. In `clone3`, `CLONE_NEWNS`
+  covers `CLONE_EMPTY_MNTNS`. An older kernel refuses both flags.
 - Resolution: an explicit deny beats an allow, an allow beats the default,
   independent of rule order. Each rule has its own mode. Each namespace flag of
   a call resolves on its own.
@@ -267,7 +272,9 @@ policy:
   - The program needs `CONFIG_IO_URING` (its `uring_override_creds` hook).
 - **Syscalls without their own hook** (`unshare` without a user namespace,
   `setns`, `open_tree`, `fsopen`, `fsmount`, `fspick`, `mount_setattr`) are
-  judged at their `CAP_SYS_ADMIN` check by syscall number. For a 32-bit
+  judged at their `CAP_SYS_ADMIN` check by syscall number. The number is the
+  low 32 bits of the register, as in the kernel's own dispatch, so a call with
+  upper bits set is judged as the syscall that runs. For a 32-bit
   (compat) task the number is not mapped, so these checks fail closed: every
   candidate syscall rule applies. The same holds for `mknod`: for a compat
   task every `inode_mknod` call is judged as `mknod`, including a unix socket
@@ -314,7 +321,8 @@ policy:
   forces them to 0 as native constants, which the eBPF operator applies after
   the parameters and before the load; it also reads the loaded constants and
   refuses an instance with one set.
-- **Kernels older than 6.1** are not supported yet.
+- **Kernels older than 6.12** are not supported. The owner does not refuse
+  them: the gadget may load there.
 - **Leaving the bound cgroup.** A task that can write to a cgroup outside its
   binding's subtree (its `cgroup.procs`, or `clone3` with `CLONE_INTO_CGROUP`)
   runs there without this binding's policy. A child cgroup of a Strict binding
@@ -350,8 +358,9 @@ enforcement family, and 8 left free for third parties. The privilege family uses
 instance overlaps the old one (an image or layout change, or a restart that
 adopts the pinned links). `task_alloc` is shared with the other sections and
 the root barrier, so each section counts its own link there.
-`TestTaskAllocWithSharedExec` (`runtime/exec_coexist_kernel_test.go`) runs this
-gadget next to enforce_exec's shared node (IG's product object) on one cgroup,
+`TestTaskAllocWithSharedExec` (`runtime/exec_coexist_kernel_test.go`, build tags
+`privilege_kernel exec_coexist_kernel`) runs this gadget next to enforce_exec's
+shared node (IG's product image, started as the agent starts it) on one cgroup,
 in both attach orders, Strict and Audit on each side: a fork that this gadget
 denies leaves no exec TASK or WORK credit and no unsettled birth. An attach refused
 with `E2BIG` is reported as `enforcement.AttachCapacityError` naming the hook;

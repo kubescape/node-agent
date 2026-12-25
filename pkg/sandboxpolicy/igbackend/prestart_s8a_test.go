@@ -106,7 +106,7 @@ func TestS8aSetPrestartPredicate(t *testing.T) {
 // is returned and retried only after the backoff.
 func TestS8aStartNodeStartsOnce(t *testing.T) {
 	starts := 0
-	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e := newSharedEngine(func(context.Context) (sharedNode, error) {
 		starts++
 		return &fakeSharedNode{}, nil
 	}, nil)
@@ -119,7 +119,7 @@ func TestS8aStartNodeStartsOnce(t *testing.T) {
 		t.Fatalf("starts %d, node %v", starts, e.startedNode())
 	}
 	fault := errors.New("load failed")
-	failing := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return nil, fault }, nil)
+	failing := newSharedEngine(func(context.Context) (sharedNode, error) { return nil, fault }, nil)
 	if err := failing.StartNode(context.Background()); !errors.Is(err, fault) {
 		t.Fatalf("StartNode = %v", err)
 	}

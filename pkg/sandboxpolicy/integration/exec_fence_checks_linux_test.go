@@ -92,7 +92,9 @@ func TestExecFenceVerifyAndMoveRechecksLease(t *testing.T) {
 // bound to a native route of this agent's live incarnation. A child refenced
 // by a failed Audit to Strict publication (the agent still runs its Audit
 // route), bound to a previous incarnation, or under a disarmed fence is not
-// bound: nothing serves its exec.
+// bound: nothing serves its exec. Each census here follows an earlier one of
+// this process (censused): a Strict child found at the first census is a
+// previous agent's (adopted, TestExecFenceAdoptedStrictChild).
 func TestExecFenceKeepsStrictReportsWhetherChildIsBound(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -111,6 +113,7 @@ func TestExecFenceKeepsStrictReportsWhetherChildIsBound(t *testing.T) {
 			tc.child.ChildRef = rf.ChildRef{ID: 11, Identity: fenceBindingID(b)}
 			f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 2}, Fallback: rf.Strict, Children: []rf.ChildState{tc.child}}
 			c := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceTestPlan(api.ModeAudit), Known: true, Scope: true}
+			m.censused = map[uint64]bool{fenceBindingID(b): true}
 			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{c}); err != nil {
 				t.Fatal(err)
 			}

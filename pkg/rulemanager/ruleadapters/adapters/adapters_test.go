@@ -3,10 +3,11 @@ package adapters
 import (
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	iouringsyscall "github.com/iceber/iouring-go/syscall"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -155,7 +156,7 @@ func TestBpfKmodUnshareSyscallAdapters_SetFailureMetadata(t *testing.T) {
 	assert.Equal(t, uint32(404), syscallFailure.GetBaseRuntimeAlert().InfectedPID)
 }
 
-func TestSSHHTTPAndIoUringAdapters_SetFailureMetadata(t *testing.T) {
+func TestSSHAndHTTPAdapters_SetFailureMetadata(t *testing.T) {
 	sshEv := &utils.StructEvent{
 		Pid:         505,
 		Comm:        "ssh",
@@ -199,26 +200,14 @@ func TestSSHHTTPAndIoUringAdapters_SetFailureMetadata(t *testing.T) {
 	assert.Equal(t, "api.example.com", httpAlert.Identifiers.Http.Domain)
 	assert.Equal(t, "/v1/login", httpAlert.Identifiers.Http.Endpoint)
 	assert.Equal(t, "curl/8.0", httpAlert.Identifiers.Http.UserAgent)
+}
 
-	ok, opName := GetOpcodeName(uint8(iouringsyscall.IORING_OP_OPENAT))
-	assert.True(t, ok)
-	assert.Equal(t, "Open file (relative)", opName)
-
-	okUnknown, unknownName := GetOpcodeName(255)
-	assert.False(t, okUnknown)
-	assert.Equal(t, "Unknown operation", unknownName)
-
-	ioEv := &utils.StructEvent{
-		Pid:         707,
-		Comm:        "uring-worker",
-		Opcode:      int(iouringsyscall.IORING_OP_OPENAT),
-		Flags:       []string{"IOSQE_ASYNC"},
-		ContainerID: "cid-uring",
-		Pod:         "pod-uring",
+// TestLinkAdaptersShareFailureMetadata checks that the hardlink and symlink adapters
+// leave the event to setLinkFailureMetadata. They used to have a copy of it each.
+func TestLinkAdaptersShareFailureMetadata(t *testing.T) {
+	for _, name := range []string{"hardlink.go", "symlink.go"} {
+		src, err := os.ReadFile(name)
+		require.NoError(t, err)
+		assert.Zero(t, strings.Count(string(src), "utils.LinkEvent"), "%s reads the event on its own, use setLinkFailureMetadata", name)
 	}
-	ioFailure := &types.GenericRuleFailure{}
-	NewIoUringAdapter().SetFailureMetadata(ioFailure, &events.EnrichedEvent{Event: ioEv}, nil)
-	ioAlert := ioFailure.GetBaseRuntimeAlert()
-	assert.Equal(t, int(iouringsyscall.IORING_OP_OPENAT), ioAlert.Arguments["opcode"])
-	assert.Equal(t, "Open file (relative)", ioAlert.Arguments["operation"])
 }

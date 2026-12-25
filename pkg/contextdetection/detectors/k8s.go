@@ -3,7 +3,7 @@ package detectors
 import (
 	"fmt"
 
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 	"github.com/kubescape/node-agent/pkg/contextdetection"
 )
 

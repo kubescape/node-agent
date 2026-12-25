@@ -5,8 +5,8 @@ package igbackend
 // admits (fullruntime.SharedProductKernel). The gate runs again at agent
 // start and right before the node starts, the image's manifest digest is
 // bound both times, and the node starts through fullruntime.WithSharedNodeHost
-// (IG runs its gate a third time and admits only a product image of its
-// release).
+// (IG runs its gate a third time and admits only the eBPF object of the bound
+// manifest: SharedEngineConfig.ProductObjectSHA256).
 
 import (
 	"context"
@@ -21,7 +21,9 @@ import (
 	instancemanager "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/instance-manager"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/oci"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"gopkg.in/yaml.v3"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 )
@@ -32,9 +34,10 @@ var ErrSharedManifestMismatch = errors.New("shared image manifest digest mismatc
 
 // ErrKernelNotQualified: the running kernel fails the architecture or an
 // identity check of IG's product kernel gate (another architecture, or an
-// unreadable BTF digest, release or GNU build-id). Health reports it with
+// unreadable BTF digest, release or GNU build-id), or its BTF lacks a function
+// the product attaches to (trace-target). Health reports it with
 // reason KernelNotQualified.
-var ErrKernelNotQualified = errors.New("running kernel fails the architecture or identity check of IG's product kernel gate")
+var ErrKernelNotQualified = errors.New("running kernel fails the architecture, identity or trace-target check of IG's product kernel gate")
 
 // SharedProductImage is the product image: the image reference in Store, the
 // profile it was built with (Profile when set, else the JSON at ProfileFile)
@@ -77,13 +80,14 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 	if err != nil {
 		return nil, err
 	}
-	e := newSharedEngine(sharedProduct, nil, onError)
+	e := newSharedEngine(nil, onError)
 	config, err := selectSharedProduct(ctx, c)
 	if err != nil {
 		e.refuse(err)
 		return e, nil
 	}
 	e.profile = &config.Profile
+	e.imageClassChange = config.classChange
 	e.start = func(ctx context.Context) (sharedNode, error) {
 		// The kernel controls can change after agent start, and IG resolves
 		// the same reference in the same read-only store: check both again
@@ -105,7 +109,7 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 // Start fails and Health reports the reason, wrapping
 // fullruntime.ErrSharedNativeUnavailable. The reason is reported once.
 func NewUnavailableSharedEngine(reason error, onError func(error)) *SharedEngine {
-	e := newSharedEngine(sharedProduct, nil, onError)
+	e := newSharedEngine(nil, onError)
 	e.refuse(reason)
 	return e
 }
@@ -153,10 +157,70 @@ func selectSharedProduct(ctx context.Context, c SharedProductConfig) (SharedEngi
 	} else if profile, err = LoadSharedProfile(image.ProfileFile); err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	if err := verifySharedManifest(ctx, c.Store, image.Image, image.ManifestDigest); err != nil {
+	manifest, err := selectSharedManifest(ctx, c.Store, image.Image, image.ManifestDigest, goruntime.GOARCH)
+	if err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}, nil
+	classChange, err := sharedImageClassChange(ctx, c.Store, manifest)
+	if err != nil {
+		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
+	}
+	object, err := sharedProductObject(manifest)
+	if err != nil {
+		return SharedEngineConfig{}, fmt.Errorf("kernel %s: shared image %q: %w: %w", kernel.Release, image.Image, err, fullruntime.ErrSharedNativeUnavailable)
+	}
+	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ProductObjectSHA256: object, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot, classChange: classChange}, nil
+}
+
+// sharedProgramMediaType is the media type of a gadget image's eBPF object
+// layer (IG pkg/oci).
+const sharedProgramMediaType = "application/vnd.gadget.ebpf.program.v1+binary"
+
+// sharedProductObject is the hex sha256 of the one eBPF object layer of
+// manifest: the object IG must load (fullruntime.SharedNodeConfig
+// ProductObjectSHA256). A manifest with no or more than one such layer, or
+// a non-sha256 digest, is refused.
+func sharedProductObject(manifest ocispec.Manifest) (string, error) {
+	var objects []ocispec.Descriptor
+	for _, layer := range manifest.Layers {
+		if layer.MediaType == sharedProgramMediaType {
+			objects = append(objects, layer)
+		}
+	}
+	if len(objects) != 1 {
+		return "", fmt.Errorf("%d eBPF object layers, want 1", len(objects))
+	}
+	if err := objects[0].Digest.Validate(); err != nil || objects[0].Digest.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("eBPF object layer digest %q is not a sha256 digest", objects[0].Digest)
+	}
+	return objects[0].Digest.Encoded(), nil
+}
+
+// sharedImageClassChange reads the class-change capability the image
+// advertises (fullruntime.SharedClassChangeAnnotation "1") from its config
+// blob, IG's gadget metadata, fetched digest- and size-verified. IG admits
+// the image at node start only if the annotation matches the object
+// (sharedClassChangeOf), and the started node's answer then replaces this
+// one (nodeClassChange.Supported).
+func sharedImageClassChange(ctx context.Context, store oras.ReadOnlyTarget, manifest ocispec.Manifest) (bool, error) {
+	data, err := content.FetchAll(ctx, store, manifest.Config)
+	if err != nil {
+		return false, fmt.Errorf("shared image config: %w", err)
+	}
+	var metadata struct {
+		Annotations map[string]string `yaml:"annotations"`
+	}
+	if err := yaml.Unmarshal(data, &metadata); err != nil {
+		return false, fmt.Errorf("shared image config: %w", err)
+	}
+	switch value := metadata.Annotations[fullruntime.SharedClassChangeAnnotation]; value {
+	case "":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("shared image %s %q, want \"1\" or none", fullruntime.SharedClassChangeAnnotation, value)
+	}
 }
 
 // verifySharedManifest is the agent's start check of a product image:
@@ -175,46 +239,19 @@ func verifySharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image,
 func selectSharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image, expected, arch string) (ocispec.Manifest, error) {
 	var manifest ocispec.Manifest
 	if expected == "" {
-		return manifest, fmt.Errorf("shared image %q: no pinned manifest for %s", image, arch)
+		return manifest, fmt.Errorf("shared image %q: no recorded manifest for %s", image, arch)
 	}
-	ref, err := normalizeSharedImage(image)
+	selected, err := sharedIndexManifest(ctx, store, image, arch)
 	if err != nil {
 		return manifest, err
 	}
-	desc, err := store.Resolve(ctx, ref)
-	if err != nil {
-		return manifest, fmt.Errorf("shared image %q: resolve %q: %w", image, ref, err)
+	if selected.Digest.String() != expected {
+		return manifest, fmt.Errorf("shared image %q: %w: resolved %s, configured %s", image, ErrSharedManifestMismatch, selected.Digest, expected)
 	}
-	if desc.MediaType != ocispec.MediaTypeImageIndex {
-		return manifest, fmt.Errorf("shared image %q: %s is not an image index", image, desc.MediaType)
+	if selected.MediaType != ocispec.MediaTypeImageManifest {
+		return manifest, fmt.Errorf("shared image %q: manifest %s is %s", image, selected.Digest, selected.MediaType)
 	}
-	data, err := content.FetchAll(ctx, store, desc)
-	if err != nil {
-		return manifest, fmt.Errorf("shared image %q: index: %w", image, err)
-	}
-	var index ocispec.Index
-	if err := json.Unmarshal(data, &index); err != nil {
-		return manifest, fmt.Errorf("shared image %q: index: %w", image, err)
-	}
-	var selected []ocispec.Descriptor
-	for _, m := range index.Manifests {
-		if m.Platform == nil {
-			return manifest, fmt.Errorf("shared image %q: index manifest %s has no platform", image, m.Digest)
-		}
-		if m.Platform.Architecture == arch {
-			selected = append(selected, m)
-		}
-	}
-	if len(selected) != 1 {
-		return manifest, fmt.Errorf("shared image %q: %d manifests for %s, want 1", image, len(selected), arch)
-	}
-	if selected[0].Digest.String() != expected {
-		return manifest, fmt.Errorf("shared image %q: %w: resolved %s, configured %s", image, ErrSharedManifestMismatch, selected[0].Digest, expected)
-	}
-	if selected[0].MediaType != ocispec.MediaTypeImageManifest {
-		return manifest, fmt.Errorf("shared image %q: manifest %s is %s", image, selected[0].Digest, selected[0].MediaType)
-	}
-	data, err = content.FetchAll(ctx, store, selected[0])
+	data, err := content.FetchAll(ctx, store, selected)
 	if err != nil {
 		return manifest, fmt.Errorf("shared image %q: manifest: %w", image, err)
 	}
@@ -224,22 +261,92 @@ func selectSharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image,
 	return manifest, nil
 }
 
+// sharedIndexManifest resolves image the way IG's OCI handler does (its
+// normalized name must be an image index, fetched digest- and
+// size-verified) and returns the one manifest descriptor of arch. An index
+// with a manifest without a platform, or with no or more than one manifest
+// of arch, is refused.
+func sharedIndexManifest(ctx context.Context, store oras.ReadOnlyTarget, image, arch string) (ocispec.Descriptor, error) {
+	ref, err := normalizeSharedImage(image)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	desc, err := store.Resolve(ctx, ref)
+	if err != nil {
+		return ocispec.Descriptor{}, fmt.Errorf("shared image %q: resolve %q: %w", image, ref, err)
+	}
+	if desc.MediaType != ocispec.MediaTypeImageIndex {
+		return ocispec.Descriptor{}, fmt.Errorf("shared image %q: %s is not an image index", image, desc.MediaType)
+	}
+	data, err := content.FetchAll(ctx, store, desc)
+	if err != nil {
+		return ocispec.Descriptor{}, fmt.Errorf("shared image %q: index: %w", image, err)
+	}
+	var index ocispec.Index
+	if err := json.Unmarshal(data, &index); err != nil {
+		return ocispec.Descriptor{}, fmt.Errorf("shared image %q: index: %w", image, err)
+	}
+	var selected []ocispec.Descriptor
+	for _, m := range index.Manifests {
+		if m.Platform == nil {
+			return ocispec.Descriptor{}, fmt.Errorf("shared image %q: index manifest %s has no platform", image, m.Digest)
+		}
+		if m.Platform.Architecture == arch {
+			selected = append(selected, m)
+		}
+	}
+	if len(selected) != 1 {
+		return ocispec.Descriptor{}, fmt.Errorf("shared image %q: %d manifests for %s, want 1", image, len(selected), arch)
+	}
+	return selected[0], nil
+}
+
+// SharedImageManifest is the build-time read of a product image in the
+// archive an agent image will ship: the digest of its one manifest of arch,
+// after the same checks as VerifySharedImage with that digest (every blob
+// present and digest-verified), a manifest with exactly one eBPF object
+// layer, and a config whose class-change annotation the start check accepts.
+// The image build records the result in the agent binary.
+func SharedImageManifest(ctx context.Context, store oras.ReadOnlyTarget, image, arch string) (string, error) {
+	selected, err := sharedIndexManifest(ctx, store, image, arch)
+	if err != nil {
+		return "", err
+	}
+	manifest, err := verifySharedImage(ctx, store, image, selected.Digest.String(), arch)
+	if err != nil {
+		return "", err
+	}
+	if _, err := sharedProductObject(manifest); err != nil {
+		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
+	}
+	// The start check also reads the class-change annotation of the config.
+	if _, err := sharedImageClassChange(ctx, store, manifest); err != nil {
+		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
+	}
+	return selected.Digest.String(), nil
+}
+
 // VerifySharedImage is the build-time check of a product image in the
 // agent's tracers.tar: the agent's start check for arch (the image's
 // architecture, amd64 or arm64, not the builder's), then every blob the manifest references
 // (its config and layers) is fetched digest- and size-verified, so the
-// archive cannot ship content other than the pinned image's.
+// archive cannot ship content other than the recorded image's.
 func VerifySharedImage(ctx context.Context, store oras.ReadOnlyTarget, image, expected, arch string) error {
+	_, err := verifySharedImage(ctx, store, image, expected, arch)
+	return err
+}
+
+func verifySharedImage(ctx context.Context, store oras.ReadOnlyTarget, image, expected, arch string) (ocispec.Manifest, error) {
 	manifest, err := selectSharedManifest(ctx, store, image, expected, arch)
 	if err != nil {
-		return err
+		return manifest, err
 	}
 	for _, blob := range append([]ocispec.Descriptor{manifest.Config}, manifest.Layers...) {
 		if _, err := content.FetchAll(ctx, store, blob); err != nil {
-			return fmt.Errorf("shared image %q: blob %s: %w", image, blob.Digest, err)
+			return manifest, fmt.Errorf("shared image %q: blob %s: %w", image, blob.Digest, err)
 		}
 	}
-	return nil
+	return manifest, nil
 }
 
 // normalizeSharedImage is IG's image name normalization (pkg/oci: the IG

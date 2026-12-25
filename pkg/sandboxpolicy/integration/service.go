@@ -48,9 +48,9 @@ import (
 )
 
 // ServiceOptions deliberately has no inferred host/runtime-helper exemptions.
-// Callers must explicitly enable this service. ImageName is read only by
-// sandbox_shared_qualification builds (the shared candidate image); default
-// builds run the compiled-in product image and ignore it. ControlRoot and
+// Callers must explicitly enable this service. ImageName is a legacy input:
+// the agent runs the compiled-in product image and only reports a set
+// ImageName as ignored (OnWarning). ControlRoot and
 // MaxOwners are legacy inputs that nothing reads (a set ControlRoot or a
 // non-default MaxOwners is reported once on OnWarning).
 type ServiceOptions struct {
@@ -121,11 +121,13 @@ type serviceBackend interface {
 }
 
 type Service struct {
-	Controller    *sandboxpolicy.Controller
-	backend       serviceBackend
-	exporter      *sandboxpolicy.VerdictExporter
-	closeRuntime  func() error
-	options       ServiceOptions
+	Controller   *sandboxpolicy.Controller
+	backend      serviceBackend
+	exporter     *sandboxpolicy.VerdictExporter
+	closeRuntime func() error
+	options      ServiceOptions
+	// gatewayPins replaces the redirect's pin root and removal (tests); nil: the host's.
+	gatewayPins   *gatewayPins
 	mu            sync.RWMutex
 	bindings      map[string]sandboxpolicy.Binding
 	snapshot      func(context.Context) ([]sandboxpolicy.Binding, error)
@@ -295,15 +297,16 @@ type Service struct {
 	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.
 	gatewayInputsOnce sync.Once
 	gatewayInputsVal  *gatewayInputs
-	// settleHeld is the last logged hold of restart survival by the live
+	// settleHeld is the last logged hold of restart survival by the
 	// containers of a partial snapshot (service loop goroutine only).
 	settleHeld settleHold
 }
 
-// settleHold counts the live containers of a partial binding snapshot that
-// hold restart survival back: selected and not yet correlated (pending), and
-// claimed by no pod (unclaimed).
-type settleHold struct{ pending, unclaimed int }
+// settleHold counts the containers of a partial binding snapshot that hold
+// restart survival back: live, selected and not yet correlated (pending), live
+// and claimed by no pod (unclaimed), and Running in the API but missing from
+// runtime discovery (missing).
+type settleHold struct{ pending, unclaimed, missing int }
 
 // logSettleHold logs that restart survival is held back: as a warning, or
 // else as information (replaced in tests).
@@ -354,7 +357,6 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err = r.Init(nil); err != nil {
 		return nil, fmt.Errorf("sandbox native runtime: %w", err)
 	}
-	options.Receivers = withVerdictLog(options.Receivers)
 	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID, nodeRuntime: node.Status.NodeInfo.ContainerRuntimeVersion, nodeStartGateLabel: node.Labels[StartGateNodeLabel]}
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
@@ -540,8 +542,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
+	// A pending exec cleanup of an exited container is dropped, also with
+	// the start gate off (SetCgroupGone needs it).
+	sections.SetExecCleanupGone(execCleanupGone(filepath.Join(host.HostRoot, "sys/fs/cgroup"), fdStat, walkCgroupIDs))
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -1160,7 +1165,7 @@ func (s *Service) refresh(ctx context.Context) {
 	// snapshot is the binding snapshot of this refresh, when it was complete.
 	var snapshot []sandboxpolicy.Binding
 	snapshotComplete := false
-	// held counts the pending and unclaimed live containers of a partial
+	// held counts the pending, unclaimed and missing containers of a partial
 	// snapshot; it is known only when the snapshot was read (snapshotRead).
 	held, snapshotRead := settleHold{}, false
 	err := s.Controller.Refresh(ctx, func(ctx context.Context, selected func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
@@ -1197,7 +1202,7 @@ func (s *Service) refresh(ctx context.Context) {
 		var pending *sandboxpolicy.BindingPendingError
 		if errors.As(err, &pending) && bindings != nil {
 			err = fmt.Errorf("sandbox binding snapshot partial: %w", err)
-			held = settleHold{pending: pending.Containers, unclaimed: len(pending.Unclaimed)}
+			held = settleHold{pending: pending.Containers, unclaimed: len(pending.Unclaimed), missing: len(pending.Missing)}
 		} else if err != nil {
 			return nil, fmt.Errorf("sandbox binding snapshot retained: %w", err)
 		}
@@ -1212,11 +1217,13 @@ func (s *Service) refresh(ctx context.Context) {
 			next[b.ContainerID] = b
 		}
 		if pending != nil {
-			// The controller keeps the binding of a pending or unclaimed
-			// container of the same runtime identity: keep correlating its
-			// verdicts too.
+			// The controller keeps the binding of a pending, unclaimed or
+			// missing container: keep correlating its verdicts too.
 			for id, b := range s.bindings {
-				if _, ok := next[id]; !ok && pending.Keeps(b) {
+				if _, ok := next[id]; ok {
+					continue
+				}
+				if b, keep := pending.Keep(b); keep {
 					next[id] = b
 				}
 			}
@@ -1266,7 +1273,7 @@ func (s *Service) refresh(ctx context.Context) {
 	// Past the settle deadline, a binding whose policies are all gone from
 	// a complete listing is dropped without waiting for convergence.
 	s.listPolicies()
-	// While any pending or unclaimed container is live the snapshot is not
+	// While any container is pending, unclaimed or missing the snapshot is not
 	// complete: restart survival is held back node-wide, even with every
 	// policy Ready. The hold is logged when it starts or a count changes: a
 	// warning when an unclaimed container holds it, else information (a
@@ -1275,17 +1282,17 @@ func (s *Service) refresh(ctx context.Context) {
 	// repeated when such an error flaps. It says adopted kernel bindings are
 	// kept only while a section has some not yet settled.
 	if snapshotRead {
-		if held != s.settleHeld && (held.pending > 0 || held.unclaimed > 0) {
-			details := []helpers.IDetails{helpers.Int("pendingContainers", held.pending), helpers.Int("unclaimedContainers", held.unclaimed)}
+		if held != s.settleHeld && held != (settleHold{}) {
+			details := []helpers.IDetails{helpers.Int("pendingContainers", held.pending), helpers.Int("unclaimedContainers", held.unclaimed), helpers.Int("missingContainers", held.missing)}
 			adopted := 0
 			if reporter, ok := s.backend.(sandboxpolicy.AdoptionReporter); ok {
 				adopted = len(reporter.Adopted())
 			}
 			if adopted > 0 {
-				logSettleHold(held.unclaimed > 0, "sandbox restart survival: not settling while the binding snapshot is incomplete (live containers not yet bound or claimed by no pod); adopted kernel bindings of sections not yet settled are kept",
+				logSettleHold(held.unclaimed > 0, "sandbox restart survival: not settling while the binding snapshot is incomplete (containers not yet bound, claimed by no pod or missing from runtime discovery); adopted kernel bindings of sections not yet settled are kept",
 					append(details, helpers.Int("adoptedSlots", adopted))...)
 			} else {
-				logSettleHold(held.unclaimed > 0, "sandbox binding snapshot incomplete (live containers not yet bound or claimed by no pod); no adopted kernel binding waits for restart survival to settle",
+				logSettleHold(held.unclaimed > 0, "sandbox binding snapshot incomplete (containers not yet bound, claimed by no pod or missing from runtime discovery); no adopted kernel binding waits for restart survival to settle",
 					details...)
 			}
 		}
@@ -1999,6 +2006,11 @@ func underPod(containerPaths []string, podPath string) bool {
 // ContainerCallback is deliberately nonblocking: event delivery must never hold
 // discovery locks while a gadget is loading or Kubernetes is unavailable.
 func (s *Service) ContainerCallback(ev containercollection.PubSubEvent) {
+	// An execve inside a container (the host included) changes no input,
+	// and busy nodes publish one every few hundred milliseconds.
+	if ev.Type == containercollection.EventTypeExecContainer {
+		return
+	}
 	s.skipMeshProxy(ev)
 	s.invalidateInputs()
 }

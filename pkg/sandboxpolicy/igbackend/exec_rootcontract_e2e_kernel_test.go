@@ -56,7 +56,8 @@ import (
 // node-agent's lease, which pins the init's mount namespace: expect
 // error:init mount namespace changed. A chroot
 // after the last lease Check is refused by IG (AdoptionRootNotNamespaceRoot):
-// expect refused:ExecContainerRootMoved. See
+// expect refused:ExecContainerRootMoved. After the execs, enforce also runs
+// barrierSyscallNumbers. See
 // docs/features/sandbox-policy-kernel-e2e.md for a guest run.
 func TestExecRootContractE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" {
@@ -79,10 +80,10 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
 	var profile *fullruntime.SharedProfile
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
-			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not IG's pin")
+			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not the layout manifest")
 		}
 	}
 	require.NotNil(t, profile, "IG pins no such image")
@@ -216,6 +217,7 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	}
 	root, _ = backend.ExecRootStatus("uid-e2e")
 	t.Logf("RESULT root status after exec %+v", root)
+	barrierSyscallNumbers(ctx, t, cg, mode)
 }
 
 type e2eReceiver struct {
@@ -251,6 +253,16 @@ func (r *e2eReceiver) since(from int) []sandboxpolicy.Verdict {
 	defer r.mu.Unlock()
 	return append([]sandboxpolicy.Verdict(nil), r.verdicts[from:]...)
 }
+
+// reset drops the collected verdicts. A long soak needs it: growing a list of
+// hundreds of MB froze the whole test process for about a second on amd64, and
+// allowed forks were refused meanwhile.
+func (r *e2eReceiver) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.verdicts = nil
+}
+
 func (r *e2eReceiver) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

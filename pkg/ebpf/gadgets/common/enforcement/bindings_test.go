@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
-	execpolicy "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/policy"
+	execpolicy "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"golang.org/x/sys/unix"
 )
 

@@ -1,6 +1,7 @@
 package igbackend
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -47,8 +48,22 @@ type fullRecord struct {
 	revision, pendingRevision string
 	pending                   uint64
 	retiring                  bool
-	protocolFault             bool
-	pendingPolicies           []types.UID
+	// retryAt, retryDelay: when RetryRetired may next retry the stop of a
+	// retiring record, and the backoff after its last failure. Guarded by
+	// b.mu.
+	retryAt         time.Time
+	retryDelay      time.Duration
+	protocolFault   bool
+	pendingPolicies []types.UID
+	// pendingAudit: the pending plan is Audit only (the exec class it
+	// commits on the route).
+	pendingAudit bool
+	// committedAudit: the committed plan (r.revision) is Audit only.
+	committedAudit bool
+	// pendingClassChange: the pending publication asked IG for the class
+	// change (AllowClassChange). A resume is guarded by it, not by the
+	// current plan's intent (R2).
+	pendingClassChange bool
 	// committed is the committed plan's policies and instance, for
 	// ExecRootStatus without r.mu (set at commit, under r.mu).
 	committed atomic.Pointer[fullCommitted]
@@ -57,6 +72,10 @@ type fullRecord struct {
 type fullCommitted struct {
 	policies []types.UID
 	instance FullInstance
+	// audit: the committed plan is Audit only (its exec class on the route).
+	// The own-limit of an Audit-class binding is Ready=False, a Strict-class
+	// one is Degraded (ExecRootStatus reads this without r.mu).
+	audit bool
 }
 
 func planPolicies(plan sandboxpolicy.Plan) []types.UID {
@@ -71,6 +90,7 @@ func planPolicies(plan sandboxpolicy.Plan) []types.UID {
 // anchor (the shared engine).
 type fullRootReporter interface {
 	RootStatus() (mismatches uint64, anchored bool)
+	ExecLimitLeak() sandboxpolicy.ExecLimitLeak
 }
 
 // ExecRootStatus reports the root anchor state of uid's committed bindings
@@ -82,6 +102,11 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 		records = append(records, r)
 	}
 	b.mu.Unlock()
+	// Stable order so the own-limit lead container is deterministic (the map
+	// order is not). binding is immutable, so this needs no lock.
+	slices.SortFunc(records, func(a, b *fullRecord) int {
+		return cmp.Compare(bindingDisplayName(a.binding), bindingDisplayName(b.binding))
+	})
 	var report sandboxpolicy.ExecRootReport
 	for _, r := range records {
 		c := r.committed.Load()
@@ -98,8 +123,60 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 		if !anchored {
 			report.Unanchored++
 		}
+		ll := reporter.ExecLimitLeak()
+		name := bindingDisplayName(r.binding)
+		if ll.Stalled && (ll.TaskLimited || ll.WorkLimited) {
+			// Refused while the node reaper was stalled: the stall may be the
+			// cause, so never reported as the container's own limit.
+			agg := &report.StalledStrict
+			if c.audit {
+				agg = &report.StalledAudit
+			}
+			agg.Add(ll.TaskUsed, ll.TaskLimit, 0, name)
+			// A held count stays reported under the stall reason.
+			agg.AddHeld(ll)
+			ll.TaskLimited, ll.WorkLimited = false, false
+		}
+		if ll.TaskLimited {
+			agg := &report.TaskStrict
+			if c.audit {
+				agg = &report.TaskAudit
+			}
+			agg.Add(ll.TaskUsed, ll.TaskLimit, ll.Unreaped, name)
+			agg.AddHeld(ll)
+		}
+		if ll.WorkLimited {
+			agg := &report.WorkStrict
+			if c.audit {
+				agg = &report.WorkAudit
+			}
+			agg.Add(ll.WorkUsed, ll.WorkLimit, 0, name)
+		}
+		if ll.SuspectedLeaks > 0 {
+			report.SuspectedCharges += ll.SuspectedLeaks
+			report.SuspectedLeak.Add(0, 0, 0, name)
+		}
+		if ll.LeakUnreadable {
+			report.UnreadableLeak.Add(0, 0, 0, name)
+		}
 	}
 	return report, report.Bindings > 0
+}
+
+// bindingDisplayName names a binding's container for a status message:
+// namespace/pod/container when known, else the runtime container reference,
+// else "" (a host binding has empty Kubernetes names).
+func bindingDisplayName(b sandboxpolicy.Binding) string {
+	if b.ContainerName != "" {
+		if b.Namespace != "" {
+			return b.Namespace + "/" + b.PodName + "/" + b.ContainerName
+		}
+		return b.PodName + "/" + b.ContainerName
+	}
+	if b.ContainerID != "" {
+		return b.Runtime + "://" + b.ContainerID
+	}
+	return ""
 }
 
 // FullBackendMaxBindings includes owners awaiting cleanup.
@@ -116,11 +193,42 @@ type NativeChangeGuard interface {
 	BeforeNativeChange(context.Context, sandboxpolicy.Binding) error
 }
 
+// NativeUpdateGuard is a NativeChangeGuard with an update-specific check
+// (R1, "Live switch invariants"): before an update of a live route it
+// refuses, with no refence, while the route may already be Audit over a
+// Strict child; otherwise it refences as BeforeNativeChange. A teardown
+// (stop) still uses BeforeNativeChange.
+type NativeUpdateGuard interface {
+	BeforeNativeUpdate(ctx context.Context, binding sandboxpolicy.Binding) error
+}
+
+// NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
+// class change without the refence BeforeNativeChange does (kept): toward
+// Audit the fence child keeps its Strict handover until the fence weakens
+// it after the commit; toward Strict the fence strengthens the child in
+// place, handover kept. For any other change it refences as
+// BeforeNativeChange (kept false).
+type NativeClassChangeGuard interface {
+	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) (kept bool, err error)
+}
+
 // NativeBindingRetainer is implemented by guards whose teardown evidence must
 // survive discovery loss. The returned callback does only local bookkeeping;
 // both calls run with the exact native record locked, never under b.mu.
 type NativeBindingRetainer interface {
 	RetainNativeBinding(context.Context, sandboxpolicy.Binding, string) (release func(), err error)
+}
+
+// NativeClassRecorder is implemented by guards that follow the exec class of
+// the native route. NativeCommitted runs with the exact native record locked,
+// never under b.mu, at each committed publication (a Strict to Audit switch
+// included), before any fence step after it can fail: audit is whether the
+// committed plan is Audit only. NativeOutcomeUnknown runs the same way
+// when an Audit-only publication's outcome is unknown (kept pending): the
+// route may already run Audit.
+type NativeClassRecorder interface {
+	NativeCommitted(binding sandboxpolicy.Binding, audit bool)
+	NativeOutcomeUnknown(binding sandboxpolicy.Binding)
 }
 
 // FullBackend publishes into one persistent native owner per exact binding.
@@ -142,6 +250,8 @@ type FullBackend struct {
 	sequence           uint64
 	closed             bool
 	operationTimeout   time.Duration
+	// now is RetryRetired's clock; nil: time.Now.
+	now func() time.Time
 }
 
 var _ sandboxpolicy.Backend = (*FullBackend)(nil)
@@ -166,6 +276,10 @@ func (b *FullBackend) SetNativeChangeGuard(guard NativeChangeGuard) error {
 	return nil
 }
 
+// errClassChangeHandoverDropped refuses to resume a class-change
+// publication whose guard refenced the child.
+var errClassChangeHandoverDropped = errors.New("exec class-change publication not resumed: the exec restart fence did not keep the Strict handover")
+
 func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) error {
 	b.mu.Lock()
 	guard := b.nativeChangeGuard
@@ -174,6 +288,35 @@ func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) err
 		return nil
 	}
 	return guard.BeforeNativeChange(ctx, r.binding)
+}
+
+// beforeNativeUpdate is beforeNativeChange for a publication of plan on the
+// live route: a class-change publication (Plan.ExecClassChange) asks a
+// NativeClassChangeGuard, which keeps the handover only for a binding the
+// fence prepared for the switch. dropped: the guard refenced the child (its
+// handover is gone until a commit's VerifyAndMove hands it back), so a
+// publication that does not commit leaves the binding unconfirmed.
+func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) (dropped bool, err error) {
+	b.mu.Lock()
+	guard := b.nativeChangeGuard
+	b.mu.Unlock()
+	if guard == nil {
+		return false, nil
+	}
+	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
+		kept, err := classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+		return !kept && err == nil, err
+	}
+	if updateGuard, ok := guard.(NativeUpdateGuard); ok {
+		return true, updateGuard.BeforeNativeUpdate(ctx, r.binding)
+	}
+	return true, b.beforeNativeChange(ctx, r)
+}
+
+// ExecModeSwitchSupported is the engine's (sandboxpolicy.ExecModeSwitcher).
+func (b *FullBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := b.engine.(sandboxpolicy.ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
 }
 
 func (b *FullBackend) retainNativeBinding(ctx context.Context, r *fullRecord, revision string) error {
@@ -247,6 +390,46 @@ func (b *FullBackend) attest(ctx context.Context, binding sandboxpolicy.Binding,
 	return 0, r.instance.Check(ctx)
 }
 
+// AttestCommittedAuditGeneration attests the binding's committed exec route,
+// whatever its revision, and returns its native generation: only when that
+// route is Audit only and nothing is pending. The fence's rollback of a
+// refused Audit to Strict switch binds its strengthened child back to it
+// (restartfence CommitClassWeaken). A failure on a route that IG withdrew
+// also carries ExecBindingTerminalError: IG's route inspection names no
+// withdrawal, so nothing else tells it can never attest again.
+func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, binding sandboxpolicy.Binding) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
+	defer cancel()
+	r, _, err := b.lockRecord(ctx, binding, false)
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, fmt.Errorf("binding has no attestable enforcement owner")
+	}
+	revision, audit := r.revision, r.committedAudit
+	instance, _ := r.instance.(*sharedInstance)
+	b.unlockRecord(key(binding), r)
+	if revision == "" || !audit {
+		return 0, fmt.Errorf("binding's committed exec route is not Audit")
+	}
+	// attest checks the revision again under the record lock.
+	generation, err := b.attest(ctx, binding, revision, true)
+	if err != nil && instance != nil {
+		// Under the record lock, which waits no longer than ctx: a native
+		// update holds the instance's and the session's locks for its whole
+		// publication. Not locked in time: the next attempt reads it.
+		if r, _, lockErr := b.lockRecord(ctx, binding, false); lockErr == nil && r != nil {
+			withdrawn := instance.withdrawn(ctx)
+			b.unlockRecord(key(binding), r)
+			if withdrawn != nil {
+				err = errors.Join(err, terminalBindingError(withdrawn))
+			}
+		}
+	}
+	return generation, err
+}
+
 // fullExecMapReporter is a FullInstance that reports whether its committed
 // publication runs without the executable-mapping gate (sharedInstance).
 type fullExecMapReporter interface {
@@ -255,6 +438,7 @@ type fullExecMapReporter interface {
 
 func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) (result sandboxpolicy.ReplaceResult, resultErr error) {
 	k := key(binding)
+	caller := ctx // without the bounds below
 	// The startup bound also bounds queueing; established owners get the shorter
 	// native-operation bound after acquiring their own record.
 	ctx, cancel := context.WithTimeout(ctx, FullStartupTimeout)
@@ -264,6 +448,17 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 	}
 	defer func() { b.unlockRecord(k, r) }()
+	// The publication table (sharedengine.go, publishLocked): a guard that
+	// refenced the child for a publication that then did not commit
+	// (refused, unknown or pending) leaves the child without its handover,
+	// so the fence denies every exec until a commit's VerifyAndMove hands it
+	// back: the binding is unconfirmed, never "last-good enforced".
+	dropped := false
+	defer func() {
+		if dropped && !result.Committed {
+			result.ProtectionUnconfirmed = true
+		}
+	}()
 	// The executable-mapping gate's state of the committed publication
 	// (shared engine): read under the record lock.
 	defer func() {
@@ -318,7 +513,26 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault
 				return
 			}
-			health := r.instance.Check(ctx)
+			checkCtx := ctx
+			if r.pending == 0 && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
+				// The backend's own bound on ctx may be what stopped the
+				// revision: a check on it would fail without looking at the
+				// previous route, which IG proved still in force. Only that
+				// bound is renewed: the caller's cancel and deadline still
+				// end the check.
+				var cancel context.CancelFunc
+				checkCtx, cancel = context.WithTimeout(caller, b.operationTimeout)
+				defer cancel()
+				// So do Withdraw and Close, also one that drained the
+				// record before this check.
+				b.mu.Lock()
+				r.cancel = cancel
+				if r.draining {
+					cancel()
+				}
+				b.mu.Unlock()
+			}
+			health := r.instance.Check(checkCtx)
 			result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault || health != nil
 			resultErr = errors.Join(resultErr, health)
 		} else if terminal != nil {
@@ -355,7 +569,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		// IG never publishes this binding again: publish nothing, and drop
 		// any candidate the instance has already discarded.
 		if r.pending != 0 && r.instance.PendingGeneration() == 0 {
-			if err := r.catalog.Abort(r.pending); err != nil {
+			if err := r.dropPending(); err != nil {
 				r.protocolFault = true
 				return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(terminalBindingError(terminal), err)
 			}
@@ -364,6 +578,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		}
 		return result, errors.Join(terminalBindingError(terminal), pendingError(r))
 	}
+	if r.protocolFault && r.revision == "" && r.pending != 0 {
+		// A first publication IG committed with a protocol fault: neither
+		// resumed (IG has nothing pending) nor superseded, and the record
+		// is not stopped (R6): unconfirmed until the container restarts.
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errFirstPublicationFault
+	}
 	if r.pending != 0 && r.pendingRevision != plan.Revision && r.instance.Generation() != r.pending {
 		// An uncommitted candidate is not authority to publish a now-superseded
 		// revision. Abort its staging before considering the current request.
@@ -371,8 +591,13 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if !ok {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, fmt.Errorf("superseded pending publication cannot be safely aborted")
 		}
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// A switch plan (Plan.ExecClassChange) keeps the Strict handover
+		// (beforeNativeUpdate): the aborted publication's outcome is
+		// unknown, and a refence would deny every exec until the weaken.
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else {
+			dropped = dropped || d
 		}
 		if err := aborter.AbortPending(ctx); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
@@ -380,7 +605,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if r.instance.PendingGeneration() != 0 {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, fmt.Errorf("superseded publication remains pending after abort")
 		}
-		if err := r.catalog.Abort(r.pending); err != nil {
+		if err := r.dropPending(); err != nil {
 			r.protocolFault = true
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
@@ -388,8 +613,18 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pendingRevision = ""
 	}
 	if r.pending != 0 {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// The pending publication is plan's (the superseded one was
+		// aborted above): resuming a switch keeps the Strict handover. The
+		// guard follows the pending publication's intent, which a
+		// same-revision plan may not carry.
+		plan.ExecClassChange = r.pendingClassChange
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else if dropped = dropped || d; d && plan.ExecClassChange {
+			// The guard refenced the child: the pending publication
+			// carries the intent, and IG could switch the route to Audit
+			// next to a child bound to no route. Refused, not resumed.
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errClassChangeHandoverDropped
 		}
 		publication, err := r.instance.Resume(ctx)
 		if e := b.publication(r, publication); e != nil {
@@ -451,6 +686,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			return result, err
 		}
 		r.lease, r.catalog, r.pending, r.pendingRevision, r.pendingPolicies = lease, catalog, generation, plan.Revision, planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		// Acquisition is synchronous during Start. Ownership transfers exactly once;
 		// a failure before Acquire leaves the lease here for ordered cleanup.
 		acquire := func(ctx context.Context) (fullruntime.BindingLease, error) {
@@ -489,8 +725,13 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		publication, e := r.instance.Activate(ctx)
 		err = errors.Join(e, b.publication(r, publication))
 	} else {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else if dropped = dropped || d; d {
+			// The guard refenced the child: never ask IG for the class
+			// change next to a child bound to no route. Without the
+			// intent IG refuses Strict to Audit and the route stays.
+			plan.ExecClassChange = false
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {
 			return result, err
@@ -498,6 +739,8 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pending = generation
 		r.pendingRevision = plan.Revision
 		r.pendingPolicies = planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
+		r.pendingClassChange = plan.ExecClassChange
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {
@@ -527,31 +770,103 @@ func fullTerminal(instance FullInstance) (bool, error) {
 	return false, nil
 }
 
+// fullLatchedReporter is an instance that reports the backend generation of
+// a revision IG could not decide and then latched (sharedInstance): the
+// kernel may run it for the binding's life.
+type fullLatchedReporter interface {
+	LatchedGeneration() uint64
+}
+
+// dropPending ends r.pending in the catalog: Abort, or Retain when the
+// instance reports it latched, so the route's late verdicts still decode.
+func (r *fullRecord) dropPending() error {
+	if l, ok := r.instance.(fullLatchedReporter); ok && r.pending != 0 && l.LatchedGeneration() == r.pending {
+		return r.catalog.Retain(r.pending)
+	}
+	return r.catalog.Abort(r.pending)
+}
+
 func pendingError(r *fullRecord) error {
 	if r.pending != 0 {
-		return fmt.Errorf("full publication %d requires finalization", r.pending)
+		if l, ok := r.instance.(fullLatchedReporter); ok && l.LatchedGeneration() == r.pending {
+			// Never finalized: no "finalized at the next refresh" text.
+			return &sandboxpolicy.PublicationLatchedError{Generation: r.pending}
+		}
+		return fmt.Errorf("full publication %d requires finalization: %w", r.pending, sandboxpolicy.ErrPublicationPending)
 	}
 	return nil
 }
+
+// errFirstPublicationFault: IG committed a binding's first publication and
+// node-agent saw a protocol fault. The route IG runs is kept (stopping the
+// record would withdraw it, and IG refuses the cgroup's rebind), its
+// publication stays pending, and the binding is unconfirmed for the
+// record's life: nothing is resumed or published until the container
+// restarts.
+var errFirstPublicationFault = errors.New("the binding's first publication committed in IG with a protocol fault: it stays unconfirmed until the container restarts")
+
+// settleCatalog, after IG committed an update with a protocol fault, leaves
+// nothing pending, so the next publication can stage. known: IG committed
+// r.pending's plan, so its provenance is committed (never Abort a committed
+// publication); after a generation mismatch which plan IG committed is
+// unknown, so nothing is committed. Any generation still pending is
+// dropped. A first publication is never settled (errFirstPublicationFault).
+func (r *fullRecord) settleCatalog(known bool) error {
+	var err error
+	if known {
+		err = r.catalog.Commit(r.pending)
+	}
+	if g := r.catalog.Pending(); g != 0 {
+		err = errors.Join(err, r.catalog.Abort(g))
+	}
+	r.pending, r.pendingRevision = 0, ""
+	return err
+}
+
 func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult) (err error) {
 	defer func() {
 		if err != nil {
 			r.protocolFault = true
 		}
 	}()
+	b.mu.Lock()
+	recorder, _ := b.nativeChangeGuard.(NativeClassRecorder)
+	b.mu.Unlock()
 	if p.Committed {
+		// IG committed: the fence learns the route's class before any
+		// protocol-fault return below, or it would refence a Strict child
+		// next to a route that may run Audit (R1). A fault latches
+		// protocolFault (unconfirmed for the record's life); nothing stays
+		// pending for a Resume that IG would refuse ("nothing pending").
 		if p.Generation != r.pending || r.instance.Generation() != r.pending {
-			return fmt.Errorf("native publication generation mismatch")
-		}
-		if err := r.catalog.Commit(r.pending); err != nil {
+			// Which plan IG committed is unknown.
+			if recorder != nil && r.pendingAudit {
+				recorder.NativeOutcomeUnknown(r.binding)
+			}
+			err := fmt.Errorf("native publication generation mismatch")
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
+			if r.instance.PendingGeneration() == 0 {
+				err = errors.Join(err, r.settleCatalog(false))
+			}
 			return err
 		}
-		r.revision = r.pendingRevision
-		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
+		if recorder != nil {
+			recorder.NativeCommitted(r.binding, r.pendingAudit)
+		}
+		if err := r.catalog.Commit(r.pending); err != nil {
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
+			return errors.Join(err, r.settleCatalog(true))
+		}
+		r.revision, r.committedAudit = r.pendingRevision, r.pendingAudit
+		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance, audit: r.pendingAudit})
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {
-			if err := r.catalog.Abort(r.pending); err != nil {
+			if err := r.dropPending(); err != nil {
 				return err
 			}
 		}
@@ -559,12 +874,19 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		r.pendingRevision = ""
 	} else if r.instance.PendingGeneration() != r.pending {
 		return fmt.Errorf("native pending generation mismatch")
+	} else if r.pendingAudit && recorder != nil {
+		recorder.NativeOutcomeUnknown(r.binding)
 	}
 	return nil
 }
-func (b *FullBackend) stop(ctx context.Context, _ identity, r *fullRecord) error {
+func (b *FullBackend) stop(ctx context.Context, _ identity, r *fullRecord) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
 	defer cancel()
+	defer func() {
+		if err != nil {
+			b.backoffRetired(r)
+		}
+	}()
 	if r.instance != nil || r.lease != nil {
 		if err := b.beforeNativeChange(ctx, r); err != nil {
 			return err
@@ -724,6 +1046,86 @@ func (b *FullBackend) Withdraw(ctx context.Context, binding sandboxpolicy.Bindin
 	return sandboxpolicy.WithdrawResult{Committed: true}, nil
 }
 
+// Backoff of RetryRetired: the first retry after a failed stop waits
+// retiredRetryMin, each further failure doubles it up to retiredRetryMax.
+const (
+	retiredRetryMin = 10 * time.Second
+	retiredRetryMax = 5 * time.Minute
+)
+
+// backoffRetired delays RetryRetired's next stop of r after a failed stop
+// (by any caller, so a Withdraw and RetryRetired do not both stop it in one
+// reconcile). Runs with r.mu held, never under b.mu.
+func (b *FullBackend) backoffRetired(r *fullRecord) {
+	now := time.Now
+	if b.now != nil {
+		now = b.now
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.retryDelay = min(max(2*r.retryDelay, retiredRetryMin), retiredRetryMax)
+	r.retryAt = now().Add(r.retryDelay)
+}
+
+// RetryRetired retries the stop of every retiring record with no attached
+// route left that still holds something: a lease whose Close failed (after
+// the instance stopped, or after a failed Prepare or Start in a Replace
+// that never committed), or an instance that reports it is detached. Such
+// a record keeps its reservation (FullBackendMaxBindings) until the stop
+// succeeds. The backend owns these records: they are retried also after
+// the caller forgot the binding (its container exited), with backoff per
+// record after any failed stop (backoffRetired). A retirement whose
+// instance is still attached (the stop failed before the route detached)
+// is never stopped here: the route is still live and its caller keeps it
+// as last-good, also while exec is held, so only the caller's next call
+// retries it. A record locked by another operation is skipped (that
+// operation stops it), and so is one whose binding's exec is held (held,
+// the caller's census check): its stop runs the native change guard,
+// which refences. Failures go to onError. Each stop is bounded by the
+// operation timeout.
+func (b *FullBackend) RetryRetired(ctx context.Context, held func(sandboxpolicy.Binding) bool) {
+	now := time.Now
+	if b.now != nil {
+		now = b.now
+	}
+	type due struct {
+		k identity
+		r *fullRecord
+	}
+	var list []due
+	// retiring and instance are guarded by r.mu: checked once it is held.
+	b.mu.Lock()
+	if !b.closed {
+		at := now()
+		for k, r := range b.records {
+			if !at.Before(r.retryAt) {
+				list = append(list, due{k, r})
+			}
+		}
+	}
+	b.mu.Unlock()
+	for _, d := range list {
+		if !d.r.mu.TryLock() {
+			continue
+		}
+		b.mu.Lock()
+		current := !b.closed && b.records[d.k] == d.r
+		b.mu.Unlock()
+		// No attached route left: a lease only (the instance stopped, or
+		// never started), or an instance that reports it is detached.
+		attached := d.r.instance != nil && !d.r.instance.Detached()
+		if !current || !d.r.retiring || attached || (d.r.instance == nil && d.r.lease == nil) || (held != nil && held(d.r.binding)) {
+			d.r.mu.Unlock()
+			continue
+		}
+		err := b.stop(ctx, d.k, d.r)
+		b.unlockRecord(d.k, d.r)
+		if err != nil && b.onError != nil {
+			b.onError(fmt.Errorf("exec binding %s: stop of the withdrawn route: %w", d.r.binding.ContainerID, err))
+		}
+	}
+}
+
 func (b *FullBackend) Close(ctx context.Context) error {
 	if err := lockFullMutex(ctx, &b.closeMu); err != nil {
 		return err
@@ -750,18 +1152,20 @@ func (b *FullBackend) Close(ctx context.Context) error {
 		errs = append(errs, b.stop(ctx, k, r))
 		b.unlockRecord(k, r)
 	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
 	if !b.engineClosed {
+		var err error
+		// Also after a failed stop: the engine itself refuses to close while
+		// it owns a binding, so a route that may still be bound stays enforced.
 		if closer, ok := b.engine.(FullEngineCloser); ok {
-			if err := closer.Close(ctx); err != nil {
-				return err
-			}
+			err = closer.Close(ctx)
 		}
-		b.engineClosed = true
+		if err != nil {
+			errs = append(errs, fmt.Errorf("close exec engine: %w", err))
+		} else {
+			b.engineClosed = true
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func addKernelCounters(total *KernelEventTotals, counters fullruntime.KernelEventCounters) {

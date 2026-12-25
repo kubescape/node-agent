@@ -782,6 +782,15 @@ func TestStatusRestartSurvival(t *testing.T) {
 	if rs := find(c.report(noExec, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionTrue || rs.Reason != "Pinned" || !strings.Contains(rs.Message, "privilege") {
 		t.Fatalf("every used section pinned: %+v", rs)
 	}
+	// A sources policy without an exec section publishes its imported exec
+	// rules (carriesExec): exec is used, and it is never pinned (SUB-10631
+	// review at bda13d0e).
+	r.restart = []SectionRestart{{Section: SectionPrivilege, Pinned: true}, {Section: "exec", Err: errExecNotPinned}}
+	sourced := noExec
+	sourced.spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	if rs := find(c.report(sourced, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionFalse || rs.Reason != "PartlyPinned" {
+		t.Fatalf("sources policy with a pinned section: %+v", rs)
+	}
 	r.restart = []SectionRestart{{Section: SectionPrivilege, Pinned: true}, {Section: "exec", Err: errExecNotPinned}}
 	r.restart[0] = SectionRestart{Section: SectionPrivilege, Err: errors.New("bpffs full")}
 	if rs := find(c.report(p, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionFalse || rs.Reason != "PinFailed" {
@@ -1192,7 +1201,10 @@ func TestExecMappingsNotEnforceableIsReported(t *testing.T) {
 	c, _, _, _ := setup(t)
 	p := parseTypedPolicy(t, policy("policy", "ns"))
 	b := binding()
-	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}}}}
+	// The flag is the exec route's: the policy is on it (an exec section).
+	compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}
+	compiled.Exec.Default = "allow"
+	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{compiled}}}
 	r := c.report(p, nil)
 	found := false
 	for _, cond := range r.Status.Conditions {
@@ -1253,9 +1265,17 @@ type execRootBackend struct {
 	fakeBackend
 	report ExecRootReport
 	ok     bool
+	// byUID, when non-nil, reports per policy (an absent UID has no bindings).
+	byUID map[types.UID]ExecRootReport
 }
 
-func (r *execRootBackend) ExecRootStatus(types.UID) (ExecRootReport, bool) { return r.report, r.ok }
+func (r *execRootBackend) ExecRootStatus(uid types.UID) (ExecRootReport, bool) {
+	if r.byUID != nil {
+		rep, ok := r.byUID[uid]
+		return rep, ok
+	}
+	return r.report, r.ok
+}
 
 // The exec root anchor is reported in its own condition, never as a fault:
 // Ready and Degraded are unchanged.
@@ -1296,5 +1316,299 @@ func TestStatusReportsExecRootMismatch(t *testing.T) {
 		case tc.reason == "RootMismatch" && !strings.Contains(got.Message, "3 exec pass(es)"):
 			t.Errorf("%s: message %q", name, got.Message)
 		}
+	}
+}
+
+// The own-limit and account-leak reports drive the per-policy Ready and
+// Degraded: a Strict-class limit stays Ready with an ExecTaskLimit/ExecWorkLimit
+// Degraded reason, an Audit-class limit is Ready False with the same reason, a
+// leak is Ready False (ExecSlotLeak) in either class, and a leak wins over a
+// limit. The class is the binding's (the report), not the policy's mode.
+func TestStatusExecOwnLimitAndLeak(t *testing.T) {
+	find := func(conds []metav1.Condition, typ string) *metav1.Condition {
+		for i := range conds {
+			if conds[i].Type == typ {
+				return &conds[i]
+			}
+		}
+		return nil
+	}
+	for _, tc := range []struct {
+		name         string
+		report       ExecRootReport
+		wantReady    metav1.ConditionStatus
+		wantReadyWhy string
+		readyMsg     string
+		degradedWhy  string // "" means no True Degraded condition expected
+		degradedMsg  string
+	}{
+		{"strict task", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "TASK own-limit (128 of 128) on ns/p/c"},
+		{"strict task unreaped", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Unreaped: 3}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "3 of the used slots belong to exited processes that the container's own parent did not reap"},
+		{"strict work", ExecRootReport{Bindings: 1, WorkStrict: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecWorkLimit", "WORK own-limit (64 of 64)"},
+		{"audit task", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 90, Limit: 128}},
+			metav1.ConditionFalse, "ExecTaskLimit", "new processes and threads run without being checked", "", ""},
+		{"audit work", ExecRootReport{Bindings: 1, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionFalse, "ExecWorkLimit", "WORK own-limit (64 of 64)", "", ""},
+		{"slot leak", ExecRootReport{Bindings: 1, SuspectedCharges: 2, SuspectedLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "2 exec account charge(s) have no live owner on ns/p/c", "", ""},
+		{"leak unreadable", ExecRootReport{Bindings: 1, UnreadableLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "could not be checked on ns/p/c", "", ""},
+		{"leak wins over audit limit", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 1, Limit: 128}, SuspectedCharges: 1, SuspectedLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "no live owner", "", ""},
+		{"mixed strict task and audit work", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionFalse, "ExecWorkLimit", "", "ExecTaskLimit", "TASK own-limit"},
+		{"strict stalled", ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecReaperStalled", "exec slot reaper was stalled on ns/p/c: the stall may be the cause, so this is not reported as the container's own limit"},
+		{"audit stalled", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecReaperStalled", "not reported as the container's own limit; new processes and threads run without being checked", "", ""},
+		{"strict stalled next to a strict own limit", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, StalledStrict: ExecLimitAgg{Count: 1}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit,ExecReaperStalled", "the stall may be the cause"},
+		{"audit task held, count known", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, Running: 13}},
+			metav1.ConditionFalse, "ExecTaskLimit", "13 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) at the TASK own-limit (40 of 128); new processes", "", ""},
+		{"audit task held, count unknown", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecTaskLimit", "tasks still running whose exec checks could not be verified (count unknown); 1 exec binding(s) at the TASK own-limit", "", ""},
+		{"audit task held, count partly unknown", ExecRootReport{Bindings: 2, TaskAudit: ExecLimitAgg{Count: 2, More: 1, Held: 2, Running: 5, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecTaskLimit", "at least 5 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))", "", ""},
+		{"audit stalled and held on the same binding", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/p/c", Held: 1, Running: 7}},
+			metav1.ConditionFalse, "ExecReaperStalled", "7 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) refused new processes", "", ""},
+		{"audit stalled and held, count unknown", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Held: 1, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecReaperStalled", "tasks still running whose exec checks could not be verified (count unknown); 1 exec binding(s) refused new processes", "", ""},
+		{"audit stalled next to another held binding", ExecRootReport{Bindings: 2, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/a/c"}, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Lead: "ns/b/c", Held: 1, Running: 4}},
+			metav1.ConditionFalse, "ExecReaperStalled", "4 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) refused new processes", "", ""},
+		{"audit stalled next to a held binding, count unknown", ExecRootReport{Bindings: 2, StalledAudit: ExecLimitAgg{Count: 1, Held: 1, Running: 2}, TaskAudit: ExecLimitAgg{Count: 1, Held: 1, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecReaperStalled", "at least 2 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))", "", ""},
+		{"strict task with held fields unchanged", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Held: 1, Running: 13, RunningUnknown: 1}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "TASK own-limit (128 of 128); a container's own share is full"},
+		{"clean", ExecRootReport{Bindings: 1}, metav1.ConditionTrue, "Reconciled", "", "", ""},
+	} {
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: tc.report, ok: true}
+		conds := c.report(p, nil).Status.Conditions
+		ready := conds[0]
+		if ready.Status != tc.wantReady || ready.Reason != tc.wantReadyWhy {
+			t.Fatalf("%s: Ready %s/%s, want %s/%s", tc.name, ready.Status, ready.Reason, tc.wantReady, tc.wantReadyWhy)
+		}
+		if tc.readyMsg != "" && !strings.Contains(ready.Message, tc.readyMsg) {
+			t.Fatalf("%s: Ready message %q, want %q", tc.name, ready.Message, tc.readyMsg)
+		}
+		deg := find(conds, "Degraded")
+		switch {
+		case tc.degradedWhy == "":
+			if deg != nil && deg.Status == metav1.ConditionTrue {
+				t.Fatalf("%s: unexpected Degraded %+v", tc.name, *deg)
+			}
+		default:
+			if deg == nil || deg.Status != metav1.ConditionTrue || deg.Reason != tc.degradedWhy {
+				t.Fatalf("%s: Degraded %+v, want reason %s", tc.name, deg, tc.degradedWhy)
+			}
+			if tc.degradedMsg != "" && !strings.Contains(deg.Message, tc.degradedMsg) {
+				t.Fatalf("%s: Degraded message %q, want %q", tc.name, deg.Message, tc.degradedMsg)
+			}
+		}
+		// An unknown count is never shown as 0, and Strict never names the
+		// tasks whose checks could not be verified.
+		if strings.Contains(ready.Message, " 0 tasks") || (deg != nil && strings.Contains(deg.Message, "could not be verified")) {
+			t.Fatalf("%s: Ready %q Degraded %+v", tc.name, ready.Message, deg)
+		}
+		// No own-limit/leak case ever adds a legacy new condition type.
+		for _, typ := range []string{"ExecTaskLimit", "ExecWorkLimit", "ExecSlotLeak", "TaskOwnLimit", "WorkOwnLimit"} {
+			if find(conds, typ) != nil {
+				t.Fatalf("%s: own-limit must not add a %q condition type (reason only)", tc.name, typ)
+			}
+		}
+	}
+
+	// A Strict binding refused during a stall, with free slots again inside
+	// the 60 s window (the reaper resumed): the note reports the past
+	// refusals and the processes refused then, never an ongoing block.
+	{
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 3, Limit: 128, Lead: "ns/p/c"}}, ok: true}
+		deg := find(c.report(p, nil).Status.Conditions, "Degraded")
+		if deg == nil || deg.Reason != "ExecReaperStalled" {
+			t.Fatalf("recovered stall: Degraded %+v, want ExecReaperStalled", deg)
+		}
+		for _, claim := range []string{"until the reaper resumes", "refused further", "is refused"} {
+			if strings.Contains(deg.Message, claim) {
+				t.Fatalf("recovered stall: Degraded message %q claims an ongoing block (%q)", deg.Message, claim)
+			}
+		}
+		if !strings.Contains(deg.Message, "within the last 60 s") || !strings.Contains(deg.Message, "a process refused then stays refused until it exits") {
+			t.Fatalf("recovered stall: Degraded message %q, want the past refusals and the processes refused then", deg.Message)
+		}
+	}
+
+	// Non-interference: a protection failure (Ready not True) is never masked by
+	// a leak report; the fence, start gate and a Fault reach the Ready decision
+	// the same way (all set Ready != True before the override). A leak report
+	// must also leave every other condition (what those subsystems produce)
+	// exactly as it is: it only ever changes Ready and the Degraded condition.
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	back := &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}
+	c.backend = back
+	failure := &protectionError{errors.Join(ErrWitnessUnknown, errProtectionUnconfirmed)}
+	back.report, back.ok = ExecRootReport{}, false
+	without := c.report(p, failure).Status.Conditions
+	back.report, back.ok = ExecRootReport{Bindings: 1, SuspectedCharges: 5, SuspectedLeak: ExecLimitAgg{Count: 1}}, true
+	with := c.report(p, failure).Status.Conditions
+	ready := with[0]
+	if ready.Status == metav1.ConditionTrue || ready.Reason == "ExecSlotLeak" {
+		t.Fatalf("a leak must not override a non-Ready protection status: %s/%s", ready.Status, ready.Reason)
+	}
+	withOther, withoutOther := without[1:], with[1:]
+	if len(withOther) != len(withoutOther) {
+		t.Fatalf("a leak report changed the other conditions: %d vs %d", len(withoutOther), len(withOther))
+	}
+	for i := range withOther {
+		if withOther[i].Type != withoutOther[i].Type || withOther[i].Reason != withoutOther[i].Reason || withOther[i].Message != withoutOther[i].Message {
+			t.Fatalf("a leak report changed condition %q", withOther[i].Type)
+		}
+	}
+
+	// A second policy with no bindings of its own stays Ready while the first
+	// has a leak (the report is read per policy UID).
+	c2, _, _, _ := setup(t)
+	pA := parseTypedPolicy(t, policy("a", "ns"))
+	pB := parseTypedPolicy(t, policy("b", "ns"))
+	c2.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, byUID: map[types.UID]ExecRootReport{pA.identity.UID: {Bindings: 1, SuspectedCharges: 1, SuspectedLeak: ExecLimitAgg{Count: 1}}}}
+	if ra := c2.report(pA, nil).Status.Conditions[0]; ra.Status != metav1.ConditionFalse || ra.Reason != "ExecSlotLeak" {
+		t.Fatalf("policy A should be ExecSlotLeak: %s/%s", ra.Status, ra.Reason)
+	}
+	if rb := c2.report(pB, nil).Status.Conditions[0]; rb.Status != metav1.ConditionTrue {
+		t.Fatalf("policy B should stay Ready: %s/%s", rb.Status, rb.Reason)
+	}
+}
+
+// The held count survives the stored message bound (BoundCondition, as the
+// status writer applies it) with the longest Kubernetes names in the lead
+// container (namespace 63, pod 253, container 63 characters).
+func TestStatusExecHeldCountSurvivesBound(t *testing.T) {
+	lead := strings.Repeat("n", 63) + "/" + strings.Repeat("p", 253) + "/" + strings.Repeat("c", 63)
+	for _, tc := range []struct {
+		name, reason, want string
+		report             ExecRootReport
+	}{
+		{"stalled and held", "ExecReaperStalled", "7 tasks still running whose exec checks could not be verified (each thread counts)",
+			ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: lead, Held: 1, Running: 7}}},
+		{"own limit held, partly unknown, with unreaped and WORK", "ExecTaskLimit", "at least 7 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))",
+			ExecRootReport{Bindings: 3,
+				TaskAudit: ExecLimitAgg{Count: 2, More: 1, Used: 40, Limit: 128, Unreaped: 9, Lead: lead, Held: 2, Running: 7, RunningUnknown: 1},
+				WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64, Lead: lead}}},
+	} {
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: tc.report, ok: true}
+		ready := c.report(p, nil).Status.Conditions[0]
+		BoundCondition(&ready)
+		if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || !strings.Contains(ready.Message, tc.want) {
+			t.Fatalf("%s: stored Ready %s/%s %q, want %q", tc.name, ready.Status, ready.Reason, ready.Message, tc.want)
+		}
+	}
+}
+
+// A binding that ended while its switch's outcome was unknown replaces only
+// the generic "retaining existing last-good bindings" claim (its route may
+// be Audit), whatever reason was chosen first, and keeps every other fact
+// of the message.
+//   - keeps-Audit: another binding's kept Audit route under a Strict edit
+//     sets ExecModeSwitchRestartRequired before the switch parts; the
+//     retaining claim must still go.
+//   - applied in part, pending counts: facts about other bindings, kept.
+func TestExecEndedUnknownReplacesOnlyRetainingClause(t *testing.T) {
+	ended := &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown}
+	terminal := &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+	for _, tc := range []struct {
+		name    string
+		stale   bool
+		failed  int
+		failure error
+		reason  string
+		keep    string
+	}{
+		{"keeps-Audit refusal", true, 0, errors.Join(terminal, ended, &ExecKeepsAuditError{}), ExecModeSwitchRestartRequired, "Desired revision rejected; "},
+		{"stale, NotReady", true, 0, errors.Join(terminal, ended), ExecModeSwitchRestartRequired, "new bindings may be unprotected"},
+		{"applied in part", false, 1, errors.Join(terminal, ended), ExecModeSwitchRestartRequired, "Desired revision applied in part: applied on 1 binding(s), failed on 1"},
+		{"pending count", true, 0, errors.Join(terminal, ended, &BindingPendingError{Containers: 2}), ExecModeSwitchRestartRequired, "2 live container(s) selected by policies on this node are not yet bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _, _ := setup(t)
+			p := parseTypedPolicy(t, policy("policy", "ns"))
+			generation := p.identity.Generation
+			if tc.stale {
+				generation--
+			}
+			b := binding()
+			c.active[bindingKey(b)] = installed{binding: b, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: generation}, Revision: "r"}}}}
+			if tc.failed > 0 {
+				c.failedBindings = map[string]int{string(p.identity.UID): tc.failed}
+			}
+			ready := c.report(p, tc.failure).Status.Conditions[0]
+			if ready.Status == metav1.ConditionTrue || ready.Reason != tc.reason || strings.Contains(ready.Message, retainingLastGoodClause) ||
+				!strings.Contains(ready.Message, execEndedMayBeAuditPhrase) || !strings.Contains(ready.Message, tc.keep) {
+				t.Fatalf("ready %s %s %q: want reason %s, no %q, keep %q and the may-be-Audit part", ready.Status, ready.Reason, ready.Message, tc.reason, retainingLastGoodClause, tc.keep)
+			}
+		})
+	}
+}
+
+type execRootRateBackend struct {
+	execRootBackend
+	rates RateReport
+}
+
+func (r *execRootRateBackend) SampleRates(time.Time) {}
+func (r *execRootRateBackend) PolicyRates(types.UID, time.Time) (RateReport, bool) {
+	return r.rates, true
+}
+
+// A Strict own-limit next to another True Degraded cause keeps both reasons:
+// a consumer filtering on ExecTaskLimit still finds it.
+func TestStatusExecLimitReasonBesideOtherDegraded(t *testing.T) {
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	c.backend = &execRootRateBackend{
+		execRootBackend: execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, ok: true,
+			report: ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}}},
+		rates: RateReport{Suppressed: 2, SuppressedNote: "privilege 2"},
+	}
+	var deg *metav1.Condition
+	for _, cond := range c.report(p, nil).Status.Conditions {
+		if cond.Type == "Degraded" {
+			deg = &cond
+		}
+	}
+	if deg == nil || deg.Status != metav1.ConditionTrue {
+		t.Fatalf("Degraded %+v, want True", deg)
+	}
+	reasons := strings.Split(deg.Reason, ",")
+	if !slices.Contains(reasons, "VerdictsSuppressed") || !slices.Contains(reasons, "ExecTaskLimit") {
+		t.Fatalf("Degraded reason %q, want both VerdictsSuppressed and ExecTaskLimit", deg.Reason)
+	}
+	if !strings.Contains(deg.Message, "privilege 2") || !strings.Contains(deg.Message, "TASK own-limit") {
+		t.Fatalf("Degraded message %q, want both causes", deg.Message)
+	}
+}
+
+// With several bindings at the limit, the usage names the binding it belongs
+// to and the unreaped count is the total across them, not the lead's share.
+func TestStatusExecLimitUnreapedAcrossBindings(t *testing.T) {
+	note := execLimitStrictNote(ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 2, Used: 0, Limit: 128, Unreaped: 6, Lead: "ns/a/c", More: 1}})
+	for _, want := range []string{"ns/a/c uses 0 of 128", "6 used slots across these 2 bindings"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("note %q, want %q", note, want)
+		}
+	}
+	if strings.Contains(note, "6 of the used slots") {
+		t.Fatalf("note %q reads the total as the lead's share", note)
+	}
+	one := execLimitStrictNote(ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Unreaped: 3, Lead: "ns/p/c"}})
+	if !strings.Contains(one, "(128 of 128) on ns/p/c") || !strings.Contains(one, "3 of the used slots") {
+		t.Fatalf("single-binding note %q changed", one)
 	}
 }

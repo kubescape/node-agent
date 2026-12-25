@@ -38,6 +38,7 @@ func TestSharedHealthStatusFitsSchema(t *testing.T) {
 		fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded),
 		fmt.Errorf("lost: %w", fullruntime.ErrSharedVerdictEventLoss),
 		fmt.Errorf("ledger: %w", fullruntime.ErrSharedImageLedger),
+		fmt.Errorf("misses: %w", fullruntime.ErrSharedSetnsStashMissed),
 		fmt.Errorf("degraded: adoption refused: %w", igError),
 	)
 	base := igbackend.SharedNodeHealth{
@@ -48,13 +49,10 @@ func TestSharedHealthStatusFitsSchema(t *testing.T) {
 	notReady := base
 	notReady.Ready = fmt.Errorf("%w: %w", fullruntime.ErrSharedNodeNotReady, igError)
 	notReady.FailClosedErr = fmt.Errorf("witness: %w", igError)
-	qualification := notReady
-	qualification.Qualification = true
 	sectionDegraded := metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "FailClosedRecent,WitnessUnknown,SettleDeadlinePassed", Message: strings.Repeat("file section degraded ", 40)}
 	for name, health := range map[string]igbackend.SharedNodeHealth{
 		"product ready":  base,
 		"product":        notReady,
-		"qualification":  qualification,
 		"start failed":   {StartErr: igError},
 		"unavailable":    {Unavailable: fmt.Errorf("%w: %w", fullruntime.ErrSharedNativeUnavailable, igError)},
 		"node not ready": {Started: true, Ready: fmt.Errorf("%w: %w", fullruntime.ErrSharedNodeNotReady, igError)},

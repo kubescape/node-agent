@@ -35,6 +35,10 @@ type StartingResult struct {
 	// bound and nothing is to bind: it is not a refusal. Any doubt (a policy
 	// in scope that does not compile or validate) is an error instead.
 	NotSelected bool
+	// ExecAudit: the confirmed exec route is Audit only. The start gate
+	// refuses the start when the classification moved toward Strict since
+	// (DESIGN 5, Q8): no class change runs inside the NRI handler.
+	ExecAudit bool
 }
 
 // unhashableSeq makes each unhashable value in effectiveConfigDigest
@@ -238,6 +242,7 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, class Po
 		return res, fmt.Errorf("the work deadline passed: %w", ctx.Err())
 	}
 	res.Confirmed = true
+	res.ExecAudit = ExecPlanAuditOnly(c.execPlan(prepared.plan))
 	return res, nil
 }
 
@@ -339,7 +344,7 @@ func (c *Controller) attestExec(ctx context.Context, owned installed) error {
 		return nil
 	}
 	owned.protectionUnconfirmed = true
-	owned.execKeepsAudit = false
+	owned.execKeepsAudit, owned.execKeepsStrict = false, false
 	c.active[bindingKey(owned.binding)] = owned
 	if c.options.ExecFence != nil {
 		if refErr := c.options.ExecFence.Refence(ctx, owned.binding); refErr != nil {

@@ -75,7 +75,9 @@ type Reconciler struct {
 	unsettled map[string]bool
 	// owners is who owns each bound cgroup.
 	owners map[uint64]Workload
-	states []PodState
+	// applied: an Apply has set owners.
+	applied bool
+	states  []PodState
 	// lingering are pods no longer bound by decision whose unbind failed: their bindings remain.
 	lingering []Pod
 }
@@ -318,6 +320,7 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 	r.mu.Lock()
 	r.unsettled = unsettled
 	r.byPod, r.owners, r.states, r.lingering = byPod, owners, states, lingering
+	r.applied = true
 	r.mu.Unlock()
 	return slices.Clone(states), errors.Join(errs...)
 }
@@ -334,6 +337,13 @@ func (r *Reconciler) States() []PodState {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return slices.Clone(r.states)
+}
+
+// Ready reports whether an Apply has set the owners Owner answers from.
+func (r *Reconciler) Ready() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.applied
 }
 
 // Owner returns who owns a bound cgroup, as of the last Apply.

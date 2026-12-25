@@ -92,12 +92,12 @@ func (c *Controller) now() time.Time {
 	return time.Now()
 }
 
-// execPolicies returns the policies of plan that carry an exec section (the
-// test SectionBackend.split uses).
+// execPolicies returns the policies of plan that reach exec (carriesExec,
+// the test SectionBackend.split uses).
 func execPolicies(plan Plan) []CompiledPolicy {
 	var out []CompiledPolicy
 	for _, p := range plan.Policies {
-		if p.Exec.Default != "" {
+		if p.carriesExec() {
 			out = append(out, p)
 		}
 	}
@@ -117,14 +117,14 @@ func nativeOf(p CompiledPolicy) types.UID {
 func withoutExec(plan Plan) Plan {
 	var policies []CompiledPolicy
 	for _, p := range plan.Policies {
-		if p.Exec.Default == "" {
+		if !p.carriesExec() {
 			policies = append(policies, p)
 			continue
 		}
 		if p.Privilege == nil && p.Network == nil && p.File == nil {
 			continue
 		}
-		p.Exec, p.NativeID, p.Revision = api.ExecSection{}, "", ""
+		p.Exec, p.importsExec, p.NativeID, p.Revision = api.ExecSection{}, false, "", ""
 		p.Revision = digest(p)
 		policies = append(policies, p)
 	}
@@ -179,11 +179,11 @@ func withHeld(key string, b preparedExecBinding, h execHold) preparedExecBinding
 // route without ever classifying or publishing that policy's exec
 // (holdWithdraw), and from then on exec is terminal for the binding
 // (execTerminal). Callers hold c.mu.
-func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) preparedExecBinding {
+func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBinding, now time.Time) preparedExecBinding {
 	h, has := c.execHolds[key]
 	newExec := execPolicies(b.plan)
 	if has && h.end != execHoldActive {
-		if !h.withdrawn && (!b.hasOld || len(execPolicies(b.old.plan)) == 0) {
+		if !h.withdrawn && (!b.hasOld || len(b.old.committedExec()) == 0) {
 			h.withdrawn = true // nothing of the held route is left
 			c.execHolds[key] = h
 		}
@@ -205,19 +205,87 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	}
 	binding := c.bindings[key]
 	if has {
+		if sw := c.execSwitches[key]; len(newExec) > 0 && sw.toStrict && sw.unknown && !sw.ended && auditToStrict(!h.strict, h.rootRole, b.plan) {
+			// The held Audit route's switch to Strict has an unknown
+			// outcome: resume it with the Strict plan (markClassChange),
+			// with no census (IG has no committed route to read while it
+			// is pending), also past the deadline (the publication is in
+			// flight; its outcome decides), for at most one more grace.
+			// The hold ends when it commits.
+			if now.Before(h.until.Add(c.options.ExecHoldGrace)) {
+				b.held, b.holdRestore = &h, true
+				return b
+			}
+			// Still unknown one grace past the deadline: the switch ends
+			// unknown (RestartRequired, no claim either way, never
+			// resumed), and the hold expires below and is withdrawn, as
+			// any other hold past its deadline.
+			sw.ended = true
+			c.execSwitches[key] = sw
+			logger.L().Warning("sandbox policy: exec switch to Strict of a held binding still has an unknown outcome one grace past the hold's deadline; ending it, exec coverage is confirmed again when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName))
+		}
 		if len(newExec) > 0 {
 			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {
 				// Published on the live route; the hold ends when it commits.
 				b.held, b.holdRestore = &h, true
 				return b
 			}
+			if now.Before(h.until) && strictToAudit(h.strict, h.rootRole, b.plan) && c.execModeSwitchSupported() {
+				if b.err != nil || !b.hasOld {
+					// markClassChange sets no intent while a selected
+					// policy failed (it may be Strict) or without the
+					// live route: keep the held allow-all route and wait
+					// for it within the hold, instead of a publication
+					// the fence refuses until the hold ends withdrawn.
+					b.plan = withoutExec(b.plan)
+					b = withHeld(key, b, h)
+					b.holdRefusal = errExecHoldSwitchWaits(binding, h)
+					return b
+				}
+				// A held Strict route with an Audit policy back: switched
+				// in place (markClassChange sets the intent); the hold
+				// ends when its exec section commits, as above.
+				b.held, b.holdRestore = &h, true
+				return b
+			}
+			if now.Before(h.until) && auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported() {
+				// A held Audit route with a Strict policy back (DESIGN 6.2,
+				// Q12): switched in place when IG's census reads it
+				// eligible (markClassChange sets the intent); otherwise the
+				// allow-all Audit hold stays and the switch is retried at
+				// each refresh until the hold's deadline, then the
+				// ExecHoldExpired path.
+				census, err := c.strictCensus(ctx, key, newExec[0].Identity.UID)
+				if b.err == nil && b.hasOld && err == nil && census.Eligible() {
+					b.held, b.holdRestore = &h, true
+					return b
+				}
+				b.plan = withoutExec(b.plan)
+				b = withHeld(key, b, h)
+				if b.err == nil && b.hasOld {
+					// The hold's plan has no switch to count later.
+					c.reportCensusRefusal(key, census, err)
+				}
+				if b.err == nil && b.hasOld && censusUnread(census, err) {
+					// No history read: not eligible this refresh only.
+					b.holdRefusal = execHistoryUnreadState(routeHeld)
+				} else if b.err == nil && b.hasOld {
+					b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
+				} else {
+					b.holdRefusal = errExecHoldSwitchWaits(binding, h)
+				}
+				return b
+			}
 			h.end = execHoldExpired
-			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict {
+			// A Strict policy back over a held Audit route that this node
+			// could switch ends at the deadline as expired (Q12): the class
+			// was not what stopped it.
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict && !(auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported()) {
 				h.end = execHoldModeChanged
 			}
 			c.execHolds[key] = h
 			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
-			return c.holdExec(key, b, now)
+			return c.holdExec(ctx, key, b, now)
 		}
 		if !now.Before(h.until) {
 			h.end = execHoldExpired
@@ -230,7 +298,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	if c.options.ExecHoldGrace <= 0 || !b.hasOld || b.err != nil || len(newExec) > 0 || b.old.protectionUnconfirmed || b.old.cleanupPending {
 		return b
 	}
-	oldExec := execPolicies(b.old.plan)
+	oldExec := b.old.committedExec()
 	if len(oldExec) != 1 {
 		// The shared engine binds one exec policy; a route with several
 		// has no single native ID to keep.
@@ -252,7 +320,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedExecBinding {
 	id, known := c.nativeIDs[key]
 	if !known && b.hasOld {
-		if oldExec := execPolicies(b.old.plan); len(oldExec) == 1 {
+		if oldExec := b.old.committedExec(); len(oldExec) == 1 {
 			id, known = nativeOf(oldExec[0]), true
 			if c.nativeIDs == nil {
 				c.nativeIDs = map[string]types.UID{}
@@ -265,7 +333,7 @@ func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedEx
 	}
 	idx := -1
 	for i, p := range b.plan.Policies {
-		if p.Exec.Default != "" {
+		if p.carriesExec() {
 			if idx >= 0 {
 				return b
 			}
@@ -334,6 +402,11 @@ func (c *Controller) pruneExecHolds() {
 			delete(c.nativeIDs, key)
 		}
 	}
+	for key := range c.execSwitches {
+		if _, ok := c.bindings[key]; !ok {
+			delete(c.execSwitches, key)
+		}
+	}
 }
 
 // holdKeeper returns the test discovery applies, besides the policy
@@ -341,7 +414,12 @@ func (c *Controller) pruneExecHolds() {
 // (Refresh): it owns a committed exec route that a removal would hold, or it
 // has a hold record. An ended hold keeps the container too, for its
 // lifetime, so its exec stays classified Off (execTerminal) and a policy
-// selecting it later is never classified over the withdrawn route.
+// selecting it later is never classified over the withdrawn route. A
+// container with a pending fence Off step (execWithdrawPending, or a
+// tombstone's fenceWithdrawPending, or a step skipped for a replacement that
+// has not committed, supersededOff) is kept until the step completes:
+// withdrawSealed drops the step of a container gone from c.bindings as
+// exited, so a running one must stay there.
 //
 // Discovery may test a container before it knows its runtime identity (the
 // API metadata of a running container: integration snapshotBindings without
@@ -368,9 +446,22 @@ func (c *Controller) holdKeeper() func(Binding) bool {
 			full[key] = true
 		}
 	}
+	for key, old := range c.active {
+		if old.execWithdrawPending {
+			add(key, old.binding)
+		}
+	}
+	for key, old := range c.withdrawals {
+		if old.fenceWithdrawPending {
+			add(key, old.binding)
+		}
+	}
+	for key, b := range c.supersededOff {
+		add(key, b)
+	}
 	if c.options.ExecHoldGrace > 0 {
 		for key, old := range c.active {
-			if !old.protectionUnconfirmed && !old.cleanupPending && len(execPolicies(old.plan)) == 1 {
+			if !old.protectionUnconfirmed && !old.cleanupPending && len(old.committedExec()) == 1 {
 				add(key, old.binding)
 			}
 		}
@@ -400,6 +491,13 @@ func errExecHoldEnded(b Binding, h execHold) error {
 		Detail: fmt.Sprintf("the exec binding of %s/%s container %s was held allow-all after its exec policy was removed and withdrawn when the hold ended at %s: restart the workload to apply exec policy to it", b.Namespace, b.PodName, b.ContainerName, h.until.UTC().Format(time.RFC3339))}
 }
 
+// errExecHoldSwitchWaits is reported on the exec policies of a held Strict
+// container whose Audit policy is back while a policy selecting it fails:
+// the switch waits for that policy, within the hold.
+func errExecHoldSwitchWaits(b Binding, h execHold) error {
+	return fmt.Errorf("the exec binding of %s/%s container %s is held allow-all; its Audit exec policy is switched in once every policy selecting the container is valid, if before the hold ends at %s", b.Namespace, b.PodName, b.ContainerName, h.until.UTC().Format(time.RFC3339))
+}
+
 // withdrawHeldExec withdraws the held exec route of a binding whose hold
 // ended with an exec policy present: only its exec section (with sections),
 // with the fence sealed first (its census candidate is Off: holdCandidate)
@@ -425,7 +523,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -436,15 +534,18 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	c.markHeldWithdrawn(key)
 	// Its exec part is gone; the other sections keep their plan until the
 	// next replace, which publishes the plan without exec. An exec-only
-	// binding has nothing left (the SectionBackend dropped it too): it is
-	// no longer owned, so it is neither withdrawn again nor keeps its pod
-	// from being deactivated (the hold carries a pending fence step).
+	// binding has no plan left: the controller no longer owns it, so it
+	// does not withdraw it again nor keep its pod from being deactivated
+	// (the hold carries a pending fence step). A cleanup error stays
+	// pending in the SectionBackend, which retries it (RetryExecCleanups).
 	old.plan = withoutExec(old.plan)
+	old.execSplit, old.execPolicies = false, nil
+	old.execRoute, old.execRevision = 0, ""
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
 	} else {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		old.execMappingsNotEnforceable = false
 		c.active[key] = old
 	}

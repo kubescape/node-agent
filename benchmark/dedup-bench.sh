@@ -24,9 +24,10 @@ CLUSTER_NAME="dedup-bench"
 KUBESCAPE_NS="kubescape"
 MONITORING_NS="monitoring"
 HELM_MODE="${HELM_MODE:-kubescape}"  # "kubescape" (default) or "armo" (private chart)
-LOAD_DURATION=600          # 10 minutes
 WARMUP_SECONDS=120         # 2 minutes
-METRICS_DURATION=10        # minutes (matches LOAD_DURATION, excludes warmup)
+METRICS_DURATION=10        # minutes of load after warmup
+LOAD_DURATION=$((METRICS_DURATION * 60))
+HTTP_RATE=100              # requests per second per simulator
 PROM_LOCAL_PORT=9090
 PPROF_LOCAL_PORT=6061
 PPROF_CPU_SECONDS=20       # on-CPU sampling window for the cpu.pprof capture
@@ -35,6 +36,8 @@ LOAD_SIM_IMAGE="quay.io/armosec/load-simulator:v2"
 OUTPUT_BASE="${OUTPUT_DIR:-${SCRIPT_DIR}/dedup-bench-output}"
 
 PORT_FORWARD_PID=""
+PHASE_OUTPUT=""
+SIMULATOR_CONTAINERS=""
 
 # ---------------------------------------------------------------
 #  Helpers
@@ -59,7 +62,7 @@ split_image() {
 check_prerequisites() {
     log "Checking prerequisites..."
     local missing=()
-    for cmd in kind helm kubectl docker python3; do
+    for cmd in kind helm kubectl docker python3 jq; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
     done
     [[ ${#missing[@]} -eq 0 ]] || die "Missing required tools: ${missing[*]}"
@@ -260,8 +263,9 @@ install_kubescape() {
 }
 
 swap_image() {
-    log "Swapping node-agent image to $1:$2..."
-    _helm_install_kubescape "$1" "$2"
+    local repo="$1" tag="$2" previous_image="$3"
+    log "Swapping node-agent image to $repo:$tag..."
+    _helm_install_kubescape "$repo" "$tag"
     
     # Wait for the operator to reconcile and create/update the daemonsets
     local ds_names=""
@@ -279,6 +283,10 @@ swap_image() {
     fi
 
     for ds in $ds_names; do
+        if [[ "$previous_image" == "$repo:$tag" ]]; then
+            # Helm leaves the old process running for a same-image comparison.
+            kubectl rollout restart daemonset/"$ds" -n "$KUBESCAPE_NS"
+        fi
         kubectl rollout status daemonset/"$ds" -n "$KUBESCAPE_NS" --timeout=600s
     done
     log "Node-agent rollout complete."
@@ -304,13 +312,13 @@ deploy_load_simulator() {
     log "Deploying load simulator..."
     kubectl create namespace load-simulator --dry-run=client -o yaml | kubectl apply -f -
 
-    cat <<'EOF' > /tmp/load-sim-config.yaml
+    cat <<EOF > /tmp/load-sim-config.yaml
 cpuLoadMs: 500
 numberParallelCPUs: 2
 dnsRate: 2
 execRate: 10
 hardlinkRate: 10
-httpRate: 100
+httpRate: $HTTP_RATE
 networkRate: 10
 openRate: 1000
 symlinkRate: 10
@@ -321,6 +329,63 @@ EOF
     kubectl apply -f "$SCRIPT_DIR/load-simulator/daemonset.yaml" -n load-simulator
     kubectl rollout status daemonset/load-simulator -n load-simulator --timeout=300s
     log "Load simulator running."
+}
+
+simulator_containers() {
+    kubectl get pods -n load-simulator -l app=load-simulator \
+        -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.metadata.name}{" "}{.status.containerStatuses[?(@.name=="load-simulator")].containerID}{"\n"}{end}' | sort
+}
+
+workload_failed() {
+    echo "$*" > "$PHASE_OUTPUT/workload-error.txt"
+    die "$*"
+}
+
+check_simulator_identity() {
+    local current
+    current=$(simulator_containers)
+    [[ -n "$current" && "$current" == "$SIMULATOR_CONTAINERS" ]] \
+        || workload_failed "The load simulator was replaced or restarted during the benchmark."
+}
+
+verify_simulator_tracking() {
+    local checkpoint="$1" node pod runtime_id agent agent_id observer output
+    local observers=()
+    check_simulator_identity
+    while read -r node pod runtime_id; do
+        [[ "$runtime_id" == *://?* ]] || workload_failed "Missing runtime container ID for $pod."
+        observer=$(kubectl get pods -n "$KUBESCAPE_NS" -l app.kubernetes.io/component=node-agent \
+            --field-selector "spec.nodeName=$node,status.phase=Running" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[?(@.name=="node-agent")].containerID}{"\n"}{end}')
+        read -r agent agent_id <<< "$observer"
+        [[ "$observer" != *$'\n'* && "$agent_id" == *://?* ]] || workload_failed "Expected one running node-agent on $node."
+        observers+=("$observer")
+        output="$PHASE_OUTPUT/$agent-$checkpoint.log"
+        kubectl logs -n "$KUBESCAPE_NS" "$agent" -c node-agent > "$output"
+        # A rotated log could hide a removal during sampling. Require the initial
+        # snapshot to be a prefix of the end log before using it as evidence.
+        if [[ "$checkpoint" == end ]]; then
+            local startup="$PHASE_OUTPUT/$agent-startup.log"
+            [[ -f "$startup" ]] || workload_failed "Node-agent changed on $node during measurement."
+            cmp -s -n "$(wc -c < "$startup")" "$startup" "$output" \
+                || workload_failed "Incomplete node-agent log for $pod during measurement."
+        fi
+        jq -Rne --arg id "${runtime_id#*://}" '
+            reduce (inputs | fromjson? | objects | select(.containerID == $id) | .msg) as $msg
+                ({added:false, removed:false};
+                 if $msg == "ContainerProcessTree.ContainerCallback - added container" then .added = true
+                 elif $msg == "ContainerProcessTree.ContainerCallback - removed container" then .removed = true
+                 else . end)
+            | .added and (.removed | not)
+        ' "$output" >/dev/null || workload_failed "$agent did not track $pod ($runtime_id) on $node at $checkpoint."
+    done <<< "$SIMULATOR_CONTAINERS"
+
+    if [[ "$checkpoint" == startup ]]; then
+        printf '%s\n' "${observers[@]}" > "$PHASE_OUTPUT/agent-containers.txt"
+        printf '%s\n' "$SIMULATOR_CONTAINERS" > "$PHASE_OUTPUT/tracked-simulators.txt"
+    elif ! cmp -s "$PHASE_OUTPUT/agent-containers.txt" <(printf '%s\n' "${observers[@]}"); then
+        workload_failed "Node-agent restarted during the measurement."
+    fi
 }
 
 remove_load_simulator() {
@@ -431,47 +496,44 @@ collect_metrics() {
 
     log "Collecting Prometheus metrics into $output_dir..."
 
-    # Collect CPU/memory via existing PrometheusMetricsCollector
-    OUTPUT_DIR="$output_dir" DURATION_TIME="$METRICS_DURATION" python3 -c "
-import sys; sys.path.insert(0, '${SCRIPT_DIR}')
-from get_data_from_prometheus import PrometheusMetricsCollector, PrometheusConfig
-config = PrometheusConfig()
-config.url = 'http://localhost:${PROM_LOCAL_PORT}'
-config.rate_window = '1m'
-collector = PrometheusMetricsCollector(config=config)
+    # Evaluate all queries over the same window, including the event counters.
+    local simulators
+    simulators=$(kubectl get daemonset/load-simulator -n load-simulator -o jsonpath='{.status.desiredNumberScheduled}')
+    [[ "$simulators" =~ ^[1-9][0-9]*$ ]] || die "No scheduled load simulator"
+    echo "$((simulators * HTTP_RATE * LOAD_DURATION))" > "$output_dir/expected_http_requests"
+
+    OUTPUT_DIR="$output_dir" DURATION_TIME="$METRICS_DURATION" PYTHONPATH="$SCRIPT_DIR" python3 - "$PROM_LOCAL_PORT" <<'PYTHON'
+import sys
+from get_data_from_prometheus import PrometheusConfig, PrometheusMetricsCollector
+
+config = PrometheusConfig(url=f"http://localhost:{sys.argv[1]}", rate_window="1m")
+collector = PrometheusMetricsCollector(config)
+collector.collect_event_counters()
 collector.run()
-"
-
-    # Collect dedup-specific and event counter metrics
-    python3 -c "
-import requests, json, os
-from datetime import datetime, timedelta, timezone
-
-url = 'http://localhost:${PROM_LOCAL_PORT}'
-end = datetime.now(timezone.utc)
-start = end - timedelta(minutes=${METRICS_DURATION})
-queries = {
-    'dedup_total': 'sum by (event_type, result) (increase(node_agent_dedup_events_total[${METRICS_DURATION}m]))',
-    'events_total': '{__name__=~\"node_agent_(exec|open|dns|network|syscall|capability)_counter\"}',
-    'rule_total': 'sum by (rule_id) (increase(node_agent_rule_counter[${METRICS_DURATION}m]))',
-}
-output_dir = '${output_dir}'
-os.makedirs(output_dir, exist_ok=True)
-for name, query in queries.items():
-    try:
-        resp = requests.get(f'{url}/api/v1/query', params={'query': query, 'time': end.isoformat()}, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get('status') != 'success':
-            print(f'Warning: {name}: Prometheus returned status={data.get("status")}')
-        with open(os.path.join(output_dir, f'{name}.json'), 'w') as f:
-            json.dump(data, f, indent=2)
-        print(f'Collected {name}')
-    except Exception as e:
-        print(f'Warning: {name}: {e}')
-"
+PYTHON
 
     log "Metrics collection complete."
+}
+
+collect_node_agent_log() {
+    kubectl logs -n "$KUBESCAPE_NS" -l app.kubernetes.io/component=node-agent -c node-agent \
+        --prefix --timestamps --tail=-1 > "$PHASE_OUTPUT/node-agent.log" \
+        || log "WARNING: could not collect the node-agent log for $PHASE_OUTPUT"
+}
+
+measure_phase() {
+    log "Warming up (${WARMUP_SECONDS}s)..."
+    sleep "$WARMUP_SECONDS"
+    verify_simulator_tracking startup
+    log "Load running for ${LOAD_DURATION}s..."
+    sleep "$LOAD_DURATION"
+
+    start_port_forward
+    collect_metrics "$PHASE_OUTPUT"
+    verify_simulator_tracking end
+    collect_pprof_profiles "$PHASE_OUTPUT"
+    stop_port_forward
+    PHASE_OUTPUT=""
 }
 
 # ---------------------------------------------------------------
@@ -479,6 +541,9 @@ for name, query in queries.items():
 # ---------------------------------------------------------------
 cleanup() {
     log "Cleaning up..."
+    if [[ -n "$PHASE_OUTPUT" ]]; then
+        collect_node_agent_log
+    fi
     stop_port_forward
     remove_load_simulator
     kind delete cluster --name "$CLUSTER_NAME" 2>/dev/null || true
@@ -512,6 +577,7 @@ main() {
 
     rm -rf "$OUTPUT_BASE"
     mkdir -p "$OUTPUT_BASE/before" "$OUTPUT_BASE/after"
+    uname -r | tee "$OUTPUT_BASE/kernel-release.txt"
 
     # --- Cluster & infrastructure ---
     create_kind_cluster
@@ -525,47 +591,32 @@ main() {
 
     install_prometheus
 
+    # Both agents discover the same running simulator during their startup scan.
+    deploy_load_simulator
+    SIMULATOR_CONTAINERS=$(simulator_containers)
+
     # --- BEFORE run ---
     log "===== BEFORE run: $before_image ====="
+    PHASE_OUTPUT="$OUTPUT_BASE/before"
     load_image "$before_image"
     install_kubescape "$before_repo" "$before_tag"
-    deploy_load_simulator
-
-    log "Warming up (${WARMUP_SECONDS}s)..."
-    sleep "$WARMUP_SECONDS"
-
-    log "Load running for ${LOAD_DURATION}s..."
-    sleep "$LOAD_DURATION"
-
-    start_port_forward
-    collect_metrics "$OUTPUT_BASE/before"
-    collect_pprof_profiles "$OUTPUT_BASE/before"
-    stop_port_forward
-    remove_load_simulator
+    measure_phase
 
     # --- AFTER run ---
     log "===== AFTER run: $after_image ====="
+    PHASE_OUTPUT="$OUTPUT_BASE/after"
     load_image "$after_image"
-    swap_image "$after_repo" "$after_tag"
-    deploy_load_simulator
-
-    log "Warming up (${WARMUP_SECONDS}s)..."
-    sleep "$WARMUP_SECONDS"
-
-    log "Load running for ${LOAD_DURATION}s..."
-    sleep "$LOAD_DURATION"
-
-    start_port_forward
-    collect_metrics "$OUTPUT_BASE/after"
-    collect_pprof_profiles "$OUTPUT_BASE/after"
-    stop_port_forward
+    swap_image "$after_repo" "$after_tag" "$before_repo:$before_tag"
+    measure_phase
 
     # --- Compare ---
     log "===== Comparison ====="
-    python3 "$SCRIPT_DIR/compare-metrics.py" "$OUTPUT_BASE/before" "$OUTPUT_BASE/after"
+    python3 "$SCRIPT_DIR/compare-metrics.py" --check "$OUTPUT_BASE/before" "$OUTPUT_BASE/after"
 
     log "Results saved in $OUTPUT_BASE/"
     # cleanup via trap EXIT
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

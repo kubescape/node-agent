@@ -1,3 +1,5 @@
+//go:build !windows
+
 package exporters
 
 import (
@@ -20,6 +22,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 
 	"github.com/crewjam/rfc5424"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -82,7 +85,7 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		Priority:  rfc5424.Error,
 		Timestamp: failedRule.GetBaseRuntimeAlert().Timestamp,
 		Hostname:  failedRule.GetRuntimeAlertK8sDetails().PodName,
-		AppName:   failedRule.GetRuntimeAlertK8sDetails().ContainerName,
+		AppName:   syslogAppName(failedRule.GetRuntimeAlertK8sDetails().ContainerName),
 		ProcessID: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PID),
 		StructuredData: []rfc5424.StructuredData{
 			{
@@ -110,11 +113,11 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 					},
 					{
 						Name:  "uid",
-						Value: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Uid),
+						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Uid, 0)),
 					},
 					{
 						Name:  "gid",
-						Value: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Gid),
+						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
 					},
 					{
 						Name:  "namespace",
@@ -150,7 +153,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 		Priority:  rfc5424.Error,
 		Timestamp: time.Now(),
 		Hostname:  malwareResult.GetTriggerEvent().GetPod(),
-		AppName:   malwareResult.GetTriggerEvent().GetContainer(),
+		AppName:   syslogAppName(malwareResult.GetTriggerEvent().GetContainer()),
 		ProcessID: fmt.Sprintf("%d", os.Getpid()), // TODO: is this correct?
 		StructuredData: []rfc5424.StructuredData{
 			{
@@ -257,7 +260,7 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			Priority:  rfc5424.Warning,
 			Timestamp: ts,
 			Hostname:  hostName,
-			AppName:   appName,
+			AppName:   syslogAppName(appName),
 			ProcessID: fmt.Sprintf("%d", event.GetProcessPid()),
 			StructuredData: []rfc5424.StructuredData{
 				{
@@ -359,6 +362,18 @@ func encodeSyslogValue(s string) (string, string) {
 		return s, "utf-8"
 	}
 	return base64.StdEncoding.EncodeToString([]byte(s)), "base64"
+}
+
+// syslogAppName makes s valid as an RFC 5424 APP-NAME: at most 48 printable ASCII
+// characters without spaces. The full name is in the structured data.
+func syslogAppName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < '!' || r > '~' {
+			return '_'
+		}
+		return r
+	}, s)
+	return s[:min(len(s), 48)]
 }
 
 func (se *SyslogExporter) hasRawConn() bool {

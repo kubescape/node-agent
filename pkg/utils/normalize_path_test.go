@@ -70,6 +70,17 @@ func TestNormalizePath(t *testing.T) {
 			input:    "/usr/./bin/../lib",
 			expected: "/usr/lib",
 		},
+		// Inputs that look like Windows paths are Linux file names here:
+		// they gain a leading slash and are cleaned like any other path.
+		{name: "drive prefix does not stop cleaning", input: `C:\/../../../etc/shadow`, expected: "/etc/shadow"},
+		{name: "UNC prefix does not stop cleaning", input: `\\host\share/../../etc/passwd`, expected: "/etc/passwd"},
+		{name: "drive path gains a slash", input: `C:\logs\app.log`, expected: `/C:\logs\app.log`},
+		{name: "relative with dot-dot", input: "a/../b", expected: "/b"},
+		{name: "drive without backslash", input: "C:", expected: "/C:"},
+		{name: "drive-relative path", input: "C:foo", expected: "/C:foo"},
+		{name: "drive with forward slash", input: "C:/x", expected: "/C:/x"},
+		{name: "digit before colon", input: `1:\x`, expected: `/1:\x`},
+		{name: "single backslash", input: `\x`, expected: `/\x`},
 	}
 
 	for _, tt := range tests {

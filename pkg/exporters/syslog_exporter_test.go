@@ -1,3 +1,5 @@
+//go:build !windows
+
 package exporters
 
 import (
@@ -22,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/mcuadros/go-syslog.v2"
+	"k8s.io/utils/ptr"
 )
 
 func setupServer() *syslog.Server {
@@ -178,56 +181,130 @@ func TestSyslogExporter_SendFimAlerts(t *testing.T) {
 	}
 }
 
-func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
-	serveFrames := func(ln net.Listener, out chan<- string) func() {
-		var mu sync.Mutex
-		var conns []net.Conn
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				mu.Lock()
-				conns = append(conns, conn)
-				mu.Unlock()
-				go func(c net.Conn) {
-					defer c.Close()
-					r := bufio.NewReader(c)
-					for {
-						lenPrefix, err := r.ReadString(' ')
-						if err != nil {
-							return
-						}
-						n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
-						if err != nil {
-							return
-						}
-						buf := make([]byte, n)
-						if _, err := io.ReadFull(r, buf); err != nil {
-							return
-						}
-						out <- string(buf)
-					}
-				}(conn)
+// serveSyslogFrames owns the listener and every accepted connection. A nil out
+// simulates a receiver that accepts connections without reading from them.
+func serveSyslogFrames(t *testing.T, ln net.Listener, out chan<- string) func() {
+	t.Helper()
+	var conns []net.Conn
+	var readers sync.WaitGroup
+	acceptDone := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
 			}
-		}()
-		return func() {
+			conns = append(conns, conn)
+			if out == nil {
+				continue
+			}
+			readers.Add(1)
+			go func(c net.Conn) {
+				defer readers.Done()
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					lenPrefix, err := r.ReadString(' ')
+					if err != nil {
+						return
+					}
+					n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
+					if err != nil {
+						return
+					}
+					buf := make([]byte, n)
+					if _, err := io.ReadFull(r, buf); err != nil {
+						return
+					}
+					select {
+					case out <- string(buf):
+					case <-done:
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(done)
 			_ = ln.Close()
-			mu.Lock()
+			// Accept may have returned just before Close. Join registration before
+			// reading conns or waiting for the reader goroutines.
+			<-acceptDone
 			for _, c := range conns {
 				_ = c.Close()
 			}
-			mu.Unlock()
-		}
+			readers.Wait()
+		})
 	}
+	t.Cleanup(stop)
+	return stop
+}
 
+func TestSyslogExporter_NamesThatAreNoValidAppName(t *testing.T) {
+	receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer receiver.Close()
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(receiver.LocalAddr().String())
+	require.NotNil(t, exporter)
+
+	// Kubernetes allows 63 characters in a container name, APP-NAME only 48.
+	longName := strings.Repeat("a", 63)
+	for _, tc := range []struct {
+		name string
+		send func()
+		want []string
+	}{
+		{
+			name: "rule alert, long container name",
+			send: func() {
+				exporter.SendRuleAlert(&types.GenericRuleFailure{
+					RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{ContainerName: longName},
+				})
+			},
+			want: []string{" " + longName[:48] + " ", `container_name="` + longName + `"`},
+		},
+		{
+			name: "malware alert, long container name",
+			send: func() {
+				exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{Container: longName}})
+			},
+			want: []string{" " + longName[:48] + " ", `container_name="` + longName + `"`},
+		},
+		{
+			name: "file alert, space in the process name",
+			send: func() {
+				exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd", ProcessName: "tmux: server"}})
+			},
+			want: []string{" tmux:_server ", `process_name="tmux: server"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.send()
+
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err, "alert was not sent")
+			for _, want := range tc.want {
+				assert.Contains(t, string(buf[:n]), want)
+			}
+		})
+	}
+}
+
+func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
 	ln1, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := ln1.Addr().String()
 
 	frames1 := make(chan string, 4)
-	stop1 := serveFrames(ln1, frames1)
+	stop1 := serveSyslogFrames(t, ln1, frames1)
 
 	t.Setenv("SYSLOG_HOST", addr)
 	t.Setenv("SYSLOG_PROTOCOL", "tcp")
@@ -257,8 +334,7 @@ func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
 	require.NoError(t, err)
 
 	frames2 := make(chan string, 4)
-	stop2 := serveFrames(ln2, frames2)
-	defer stop2()
+	serveSyslogFrames(t, ln2, frames2)
 
 	require.Eventually(t, func() bool {
 		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
@@ -272,9 +348,10 @@ func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
 }
 
 func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
-	// 1. Synchronous unbuffered pipe verifies SetWriteDeadline bounds a stalled write immediately.
+	// 1. An unread pipe verifies SetWriteDeadline bounds a stalled write.
 	clientConn, serverConn := net.Pipe()
 	defer serverConn.Close()
+	defer clientConn.Close()
 
 	pipeExp := &SyslogExporter{
 		conn:         clientConn,
@@ -288,10 +365,23 @@ func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
 		HostName:  "worker-1",
 	}
 
-	start := time.Now()
-	pipeExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
-	elapsed := time.Since(start)
-	assert.Less(t, elapsed, 500*time.Millisecond, "stalled write should abort at write deadline")
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		pipeExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
+	}()
+	select {
+	case <-sendDone:
+	case <-time.After(500 * time.Millisecond):
+		// Release and join the sender even if the exporter loses its deadline.
+		_ = serverConn.Close()
+		select {
+		case <-sendDone:
+		case <-time.After(time.Second):
+			t.Fatal("stalled sender did not exit after closing the pipe peer")
+		}
+		t.Fatal("stalled write did not abort within 500ms")
+	}
 	assert.False(t, pipeExp.hasRawConn(), "failed connection should be closed and cleared")
 
 	// 2. Real TCP listener that stops reading: bounded write + recovery once receiver returns.
@@ -299,20 +389,7 @@ func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
 	require.NoError(t, err)
 	addr := ln1.Addr().String()
 
-	var stalledMu sync.Mutex
-	var stalledConns []net.Conn
-	go func() {
-		for {
-			c, err := ln1.Accept()
-			if err != nil {
-				return
-			}
-			stalledMu.Lock()
-			stalledConns = append(stalledConns, c)
-			stalledMu.Unlock()
-			// Intentionally never read from c so the TCP send buffer fills.
-		}
-	}()
+	stopStalled := serveSyslogFrames(t, ln1, nil)
 
 	t.Setenv("SYSLOG_HOST", addr)
 	t.Setenv("SYSLOG_PROTOCOL", "tcp")
@@ -333,45 +410,12 @@ func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
 		assert.Less(t, time.Since(callStart), 500*time.Millisecond, "TCP write + retry must be bounded by writeTimeout")
 	}
 
-	_ = ln1.Close()
-	stalledMu.Lock()
-	for _, c := range stalledConns {
-		_ = c.Close()
-	}
-	stalledMu.Unlock()
+	stopStalled()
 
 	ln2, err := net.Listen("tcp", addr)
 	require.NoError(t, err)
-	defer ln2.Close()
-
 	frames := make(chan string, 4)
-	go func() {
-		for {
-			c, err := ln2.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				r := bufio.NewReader(conn)
-				for {
-					lenPrefix, err := r.ReadString(' ')
-					if err != nil {
-						return
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
-					if err != nil {
-						return
-					}
-					buf := make([]byte, n)
-					if _, err := io.ReadFull(r, buf); err != nil {
-						return
-					}
-					frames <- string(buf)
-				}
-			}(c)
-		}
-	}()
+	serveSyslogFrames(t, ln2, frames)
 
 	require.Eventually(t, func() bool {
 		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
@@ -385,55 +429,12 @@ func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
 }
 
 func TestSyslogExporter_ConcurrentReconnectsTCP(t *testing.T) {
-	serveFrames := func(ln net.Listener, out chan<- string) func() {
-		var mu sync.Mutex
-		var conns []net.Conn
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				mu.Lock()
-				conns = append(conns, conn)
-				mu.Unlock()
-				go func(c net.Conn) {
-					defer c.Close()
-					r := bufio.NewReader(c)
-					for {
-						lenPrefix, err := r.ReadString(' ')
-						if err != nil {
-							return
-						}
-						n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
-						if err != nil {
-							return
-						}
-						buf := make([]byte, n)
-						if _, err := io.ReadFull(r, buf); err != nil {
-							return
-						}
-						out <- string(buf)
-					}
-				}(conn)
-			}
-		}()
-		return func() {
-			_ = ln.Close()
-			mu.Lock()
-			for _, c := range conns {
-				_ = c.Close()
-			}
-			mu.Unlock()
-		}
-	}
-
 	ln1, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := ln1.Addr().String()
 
 	frames1 := make(chan string, 64)
-	stop1 := serveFrames(ln1, frames1)
+	stop1 := serveSyslogFrames(t, ln1, frames1)
 
 	t.Setenv("SYSLOG_HOST", addr)
 	t.Setenv("SYSLOG_PROTOCOL", "tcp")
@@ -466,19 +467,26 @@ func TestSyslogExporter_ConcurrentReconnectsTCP(t *testing.T) {
 	ln2, err := net.Listen("tcp", addr)
 	require.NoError(t, err)
 	frames2 := make(chan string, 64)
-	stop2 := serveFrames(ln2, frames2)
-	defer stop2()
+	serveSyslogFrames(t, ln2, frames2)
 
 	wg.Wait()
 
-	// Ensure subsequent sends after concurrent reconnects still deliver cleanly.
+	// Only a fresh probe can prove delivery after all concurrent workers finish.
+	probe := *ev
+	probe.Path = "/tmp/fim-reconnect-probe"
 	require.Eventually(t, func() bool {
-		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
-		select {
-		case frame := <-frames2:
-			return strings.Contains(frame, "FIM 'change' event detected on path '/etc/shadow'")
-		case <-time.After(100 * time.Millisecond):
-			return false
+		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{&probe})
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case frame := <-frames2:
+				if strings.Contains(frame, "FIM 'change' event detected on path '/tmp/fim-reconnect-probe'") {
+					return true
+				}
+			case <-timer.C:
+				return false
+			}
 		}
 	}, 3*time.Second, 50*time.Millisecond)
 }
@@ -517,37 +525,10 @@ func TestSyslogExporter_UnreachableTCPBatchDoesNotBlock(t *testing.T) {
 func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
 	addr := ln.Addr().String()
 
 	frames := make(chan string, 4)
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				r := bufio.NewReader(c)
-				for {
-					lenPrefix, err := r.ReadString(' ')
-					if err != nil {
-						return
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
-					if err != nil {
-						return
-					}
-					buf := make([]byte, n)
-					if _, err := io.ReadFull(r, buf); err != nil {
-						return
-					}
-					frames <- string(buf)
-				}
-			}(conn)
-		}
-	}()
+	serveSyslogFrames(t, ln, frames)
 
 	t.Setenv("SYSLOG_HOST", addr)
 	t.Setenv("SYSLOG_PROTOCOL", "tcp")
@@ -603,4 +584,35 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 
 	assert.Contains(t, received[2], `path="/etc/passwd"`)
 	assert.Contains(t, received[2], `path_encoding="utf-8"`)
+}
+
+func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		uid, gid         *uint32
+		wantUID, wantGID string
+	}{
+		{name: "values", uid: ptr.To(uint32(1000)), gid: ptr.To(uint32(3000)), wantUID: `uid="1000"`, wantGID: `gid="3000"`},
+		{name: "missing", wantUID: `uid="0"`, wantGID: `gid="0"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer receiver.Close()
+			t.Setenv("SYSLOG_PROTOCOL", "udp")
+			exporter := InitSyslogExporter(receiver.LocalAddr().String())
+			require.NotNil(t, exporter)
+
+			exporter.SendRuleAlert(&types.GenericRuleFailure{
+				RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Uid: tc.uid, Gid: tc.gid}},
+			})
+
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantUID)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantGID)
+		})
+	}
 }

@@ -63,9 +63,9 @@ address is the remote peer and the port is the packet's destination port.
 Ingress and egress events can share a dedup key when all listed fields match,
 so direction-sensitive rules may see only the first event within the TTL.
 See the [network gadget](../../pkg/ebpf/gadgets/network/program.bpf.c) and
-[event accessors](../../pkg/utils/datasource_event.go).
+[event accessors](../../pkg/utils/datasourceevent/datasource_event.go).
 
-For syscall events, [`DatasourceEvent.GetPID()`](../../pkg/utils/datasource_event.go)
+For syscall events, [`DatasourceEvent.GetPID()`](../../pkg/utils/datasourceevent/datasource_event.go)
 returns `0` until the syscall gadget provides process enrichment. As a result,
 different processes in the same mount namespace share a dedup key for the same
 syscall name. With deduplication enabled, a later event with that key can skip

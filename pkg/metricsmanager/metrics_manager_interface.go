@@ -122,4 +122,19 @@ type MetricsManager interface {
 	// ReportSandboxPolicyStartGateDisconnects counts the registered NRI
 	// connections the start gate lost.
 	ReportSandboxPolicyStartGateDisconnects(delta uint64)
+	// ReportSandboxPolicyExecModeSwitch counts one live exec mode switch
+	// outcome of a running container (direction strict_to_audit: result
+	// committed, weaken_pending, draining, failed, interrupted, unknown,
+	// unsupported; direction to_strict: committed, tainted, draining,
+	// failed, unknown).
+	ReportSandboxPolicyExecModeSwitch(direction, result string)
+	// ReportSandboxPolicyExecModeSwitchIneligible sets, for the Audit exec
+	// bindings whose policy moved toward Strict at the last reconcile, how
+	// many IG's census read with Audit history (they cannot switch without a
+	// restart) and how many it could not read (unknown, never counted as
+	// eligible).
+	ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int)
+	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
+	// publication took (committed, or refused as draining), in seconds.
+	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)
 }

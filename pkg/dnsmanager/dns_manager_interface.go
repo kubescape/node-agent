@@ -2,7 +2,7 @@ package dnsmanager
 
 import (
 	mapset "github.com/deckarep/golang-set/v2"
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 

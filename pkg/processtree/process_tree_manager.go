@@ -58,6 +58,11 @@ func (ptm *ProcessTreeManagerImpl) Stop() {
 }
 
 func (ptm *ProcessTreeManagerImpl) ReportEvent(eventType utils.EventType, event utils.K8sEvent) error {
+	// A thread starting or ending is not a process event: see IsThreadEvent.
+	if conversion.IsThreadEvent(eventType, event) {
+		return nil
+	}
+
 	var processEvent conversion.ProcessEvent
 	processEvent, err := conversion.ConvertEvent(eventType, event)
 	if err != nil {

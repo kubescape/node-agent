@@ -135,8 +135,11 @@ struct bypass_value {
 struct config {
 	__u32 gateway_ip4;
 	__u16 gateway_port;
-	__u16 pad;
+	__u16 drain_port;
 	__u32 gateway_ip6[4];
+	__u64 lease_until;
+	__u32 recovery_pending;
+	__u32 pad2;
 };
 
 // Shared with the redirect object: the loader passes its maps in.
@@ -145,6 +148,7 @@ struct {
 	__uint(max_entries, 16384);
 	__type(key, __u64);
 	__type(value, struct binding);
+	__uint(map_flags, BPF_F_RDONLY_PROG); // as in redirect.bpf.c
 } bindings SEC(".maps");
 
 struct {
@@ -206,7 +210,8 @@ static __always_inline int left_alone(const __u32 a[4], __u16 dport_net)
 	if (!mapped && (bpf_ntohl(a[0]) & 0xffc00000) == 0xfe800000)
 		return 1;
 	c = bpf_map_lookup_elem(&cfg, &zero);
-	if (c && dport_net == c->gateway_port) {
+	// A connection to the draining listener was redirected before the redirect moved.
+	if (c && (dport_net == c->gateway_port || (c->drain_port && dport_net == c->drain_port))) {
 		if (mapped && a[3] == c->gateway_ip4)
 			return 1;
 		if (!mapped && a[0] == c->gateway_ip6[0] && a[1] == c->gateway_ip6[1] &&

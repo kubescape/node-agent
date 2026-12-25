@@ -70,6 +70,36 @@ func TestSendRuleAlertIdentityLabels(t *testing.T) {
 	}
 }
 
+func TestAlertManagerExporterInvalidURL(t *testing.T) {
+	for _, url := range []string{"", "http://", "tcp://alertmanager:9093", "http://alertmanager:port", "http://alertmanager:9093/team%25ops",
+		"http://alertmanager:9093/team%3Fops", "http://alertmanager:9093/team%23ops", "http://alertmanager:9093/team%2fops", "http://user:s3cret@alertmanager:9093"} {
+		assert.Nil(t, InitAlertManagerExporter(url), "url %q", url)
+	}
+}
+
+func TestAlertManagerTransportConfigErrorHidesPassword(t *testing.T) {
+	for _, url := range []string{"http://user:s3cret@alertmanager:port", "http://user:s3cret/x@alertmanager:9093", "http://user:s3cret@alertmanager:9093"} {
+		_, err := alertManagerTransportConfig(url)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "s3cret")
+	}
+}
+
+func TestAlertManagerTransportConfigIPv6Zone(t *testing.T) {
+	for address, host := range map[string]string{
+		"[fe80::1%eth0]:9093":          "[fe80::1%eth0]:9093",
+		"[fe80::1%25]:9093":            "[fe80::1%25]:9093", // the zone is interface index 25
+		"[fe80::1%251]:9093":           "[fe80::1%251]:9093",
+		"http://[fe80::1%25eth0]:9093": "[fe80::1%eth0]:9093",
+		"http://[fe80::1%2525]:9093":   "[fe80::1%25]:9093",
+	} {
+		cfg, err := alertManagerTransportConfig(address)
+		if assert.NoError(t, err, address) {
+			assert.Equal(t, host, cfg.Host, address)
+		}
+	}
+}
+
 func TestSendAlert(t *testing.T) {
 	// Set up a mock Alertmanager server
 	receivedData := make(chan []byte, 1)

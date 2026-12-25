@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	typesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +62,7 @@ type ttyDSFields struct {
 	ttyMinor *uint32
 }
 
-func newDatasourceExecEvent(t *testing.T, eventType utils.EventType, f ttyDSFields) *utils.DatasourceEvent {
+func newDatasourceExecEvent(t *testing.T, eventType utils.EventType, f ttyDSFields) *datasourceevent.DatasourceEvent {
 	t.Helper()
 
 	ds, err := datasource.New(datasource.TypeSingle, "exec")
@@ -99,7 +100,7 @@ func newDatasourceExecEvent(t *testing.T, eventType utils.EventType, f ttyDSFiel
 		require.NoError(t, minorAcc.PutUint32(data, *f.ttyMinor))
 	}
 
-	return &utils.DatasourceEvent{
+	return &datasourceevent.DatasourceEvent{
 		Data:       data,
 		Datasource: ds,
 		EventType:  eventType,
@@ -156,7 +157,7 @@ func ptrUint32(v uint32) *uint32 { return new(v) }
 // The tests above all build *utils.StructEvent, so presenceOf() is only ever
 // exercised against StructEvent.FieldPresent's simple switch — never against
 // DatasourceEvent.FieldPresent, which is what runs in production. The tests
-// below evaluate the same CEL expressions against a *utils.DatasourceEvent
+// below evaluate the same CEL expressions against a *datasourceevent.DatasourceEvent
 // built over a synthetic datasource, so a regression in the datasource
 // presence path would be caught here.
 

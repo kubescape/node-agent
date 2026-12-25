@@ -118,3 +118,25 @@ func TestHTTPPolicies(t *testing.T) {
 		t.Errorf("identity %+v", got[0].Identity)
 	}
 }
+
+// The agent decodes the spec with unknown fields refused, so a policy whose http rules use method, path or headers
+// must decode with this storage; an older one refuses the whole object.
+func TestParsePolicyHTTPRequestTargets(t *testing.T) {
+	u := mustUnstructured(t, execPolicy("http-request", api.ModeAudit))
+	u.Object["spec"].(map[string]any)["http"] = map[string]any{
+		"default": map[string]any{"llm": "allow", "mcp": "allow", "other": "allow"},
+		"rules": []any{map[string]any{
+			"name": "block-login", "action": "deny",
+			"target": map[string]any{"method": []any{"POST"}, "path": []any{"/login"}},
+			"except": []any{map[string]any{"target": map[string]any{"headers": []any{
+				map[string]any{"name": "x-ci", "value": []any{"release-*"}}}}}},
+		}},
+	}
+	p := parsePolicy(u)
+	if p.err != nil {
+		t.Fatalf("policy with method, path and headers refused: %v", p.err)
+	}
+	if p.spec.HTTP == nil || len(p.spec.HTTP.Rules) != 1 || !reflect.DeepEqual(p.spec.HTTP.Rules[0].Target.Path, []string{"/login"}) {
+		t.Fatalf("http section = %+v", p.spec.HTTP)
+	}
+}

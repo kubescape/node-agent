@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -36,7 +39,11 @@ type AlertManagerExporter struct {
 
 func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 	// Create a new alertManager client
-	cfg := client.DefaultTransportConfig().WithHost(alertManagerURL)
+	cfg, err := alertManagerTransportConfig(alertManagerURL)
+	if err != nil {
+		logger.L().Error("InitAlertManagerExporter - alertmanager exporter disabled", helpers.Error(err))
+		return nil
+	}
 	amClient := client.NewHTTPClientWithConfig(nil, cfg)
 	hostName, err := os.Hostname()
 	if err != nil {
@@ -48,6 +55,42 @@ func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 		Host:     hostName,
 		NodeName: os.Getenv("NODE_NAME"),
 	}
+}
+
+// alertManagerTransportConfig accepts "host:port" and "http(s)://host:port[/prefix]".
+// The client takes the host, the path and the scheme separately.
+func alertManagerTransportConfig(alertManagerURL string) (*client.TransportConfig, error) {
+	if !strings.Contains(alertManagerURL, "://") {
+		if strings.HasPrefix(alertManagerURL, "[") {
+			// The IPv6 zone of a host:port is raw, "[fe80::1%eth0]:9093" or "[fe80::1%25]:9093".
+			// A URL must escape its percent sign.
+			alertManagerURL = strings.Replace(alertManagerURL, "%", "%25", 1)
+		}
+		alertManagerURL = "http://" + alertManagerURL
+	}
+	u, err := url.Parse(alertManagerURL)
+	if err != nil {
+		// The parse error repeats the value, which can hold a password.
+		return nil, errors.New("alertmanager URL must be host:port or http(s)://host:port[/prefix]")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("alertmanager URL scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("alertmanager URL must contain a host")
+	}
+	if u.User != nil {
+		// The client would drop it, so every request would arrive without credentials.
+		return nil, errors.New("alertmanager URL must not contain a user or a password")
+	}
+	if strings.ContainsAny(u.Path, "%?#") || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		// The client parses the decoded path a second time, so requests would fail or go to another path.
+		return nil, errors.New("alertmanager URL path must not contain an encoded %, ?, # or /")
+	}
+	return client.DefaultTransportConfig().
+		WithHost(u.Host).
+		WithBasePath(path.Join("/", u.Path, client.DefaultBasePath)).
+		WithSchemes([]string{u.Scheme}), nil
 }
 
 func (ame *AlertManagerExporter) SendRuleAlert(failedRule types.RuleFailure) {

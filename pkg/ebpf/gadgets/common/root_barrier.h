@@ -59,16 +59,19 @@
 //   other operations below need. Linux 6.1 or later.
 // - clone and clone3 with CLONE_NEWNS (task_alloc). The hook reads the clone3
 //   flags, which seccomp cannot. Thread creation never sets CLONE_NEWNS, so
-//   threads are not affected.
-// - unshare(CLONE_NEWNS), and setns into a mount or user namespace (capable,
-//   CAP_SYS_ADMIN, with the syscall number and arguments). setns with type 0
-//   accepts any namespace type, so it is denied too. setns into another
-//   namespace type stays allowed: "docker exec" and "kubectl exec" join the
-//   cgroup namespace after the mount namespace, inside the container cgroup,
-//   before they exec the command.
+//   threads are not affected. clone3(CLONE_EMPTY_MNTNS) (Linux 7.1) is
+//   covered: the kernel adds CLONE_NEWNS before the hook.
+// - unshare with CLONE_NEWNS or UNSHARE_EMPTY_MNTNS (Linux 7.1), and setns
+//   into a mount or user namespace (capable, CAP_SYS_ADMIN, with the syscall
+//   number and arguments). setns with type 0 accepts any namespace type, so it
+//   is denied too. setns into another namespace type stays allowed: "docker
+//   exec" and "kubectl exec" join the cgroup namespace after the mount
+//   namespace, inside the container cgroup, before they exec the command.
 // - Changes to the mount tree under the root: mount (sb_mount), move_mount
 //   (move_mount), umount (sb_umount), and the CAP_SYS_ADMIN check of
 //   open_tree (clone), fsopen, fsconfig, fsmount, fspick and mount_setattr.
+//   open_tree(OPEN_TREE_NAMESPACE) (Linux 7.0) and fsmount(FSMOUNT_NAMESPACE)
+//   (Linux 7.1), which create a mount namespace, make the same check.
 //   fsconfig matters for a superblock fd received from another process
 //   (reconfigure checks only CAP_SYS_ADMIN). They can put
 //   other content at a path under the root, or show content that a mount hid.
@@ -143,6 +146,12 @@
 #define ROOT_BARRIER_CAP_SYS_ADMIN 21
 #define ROOT_BARRIER_CLONE_NEWNS 0x00020000ULL
 #define ROOT_BARRIER_CLONE_NEWUSER 0x10000000ULL
+// An empty mount namespace (Linux 7.1). Only unshare reads this value so: in
+// clone and clone3 it is CLONE_PARENT_SETTID, which is harmless. Their own
+// flag, CLONE_EMPTY_MNTNS, needs no check: the kernel turns it into
+// CLONE_NEWNS before task_alloc. unshare does the same, but only in its copy
+// of the flags, not in the syscall argument that the capable hook reads.
+#define ROOT_BARRIER_UNSHARE_EMPTY_MNTNS 0x00100000ULL
 
 // Operation ids: the counter slots and the op of ROOT_BARRIER_ON_DENY. The
 // values are part of the map ABI.
@@ -302,7 +311,8 @@ static __always_inline long root_barrier_syscall_nr(void)
 #if defined(__TARGET_ARCH_arm64)
 	return BPF_CORE_READ(regs, syscallno);
 #elif defined(__TARGET_ARCH_x86)
-	return BPF_CORE_READ(regs, orig_ax);
+	// The kernel dispatches on the low 32 bits only (syscall_get_nr).
+	return (int)BPF_CORE_READ(regs, orig_ax);
 #else
 #error "unsupported architecture"
 #endif
@@ -385,7 +395,9 @@ static __always_inline int root_barrier_capable(void *ctx, int cap)
 	nr = root_barrier_syscall_nr();
 	switch (nr) {
 	case ROOT_BARRIER_NR_UNSHARE:
-		if (root_barrier_syscall_arg(0) & ROOT_BARRIER_CLONE_NEWNS)
+		if (root_barrier_syscall_arg(0) &
+		    (ROOT_BARRIER_CLONE_NEWNS |
+		     ROOT_BARRIER_UNSHARE_EMPTY_MNTNS))
 			return root_barrier_judge(ctx, ROOT_BARRIER_UNSHARE_NS,
 						  ROOT_BARRIER_CLONE_NEWNS);
 		return 0;
