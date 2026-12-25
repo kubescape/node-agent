@@ -522,14 +522,17 @@ carries an `http` block on a node that runs the redirect:
 | `nodeControllerDegraded` | The gateway's certificate probe is not answering |
 | `bypass` | Covered bound pods with a `sandbox.kubescape.io/gateway-bypass` annotation and their counts (`entries`, `invalid`, `names`, `namesResolved`, `destinations`, `destinationsDropped`, `forgedAnswers`, `namesOff`), sorted by namespace and pod, at most 64. Omitted when no pod has the annotation |
 | `bypassDropped` | Annotated pods left out of `bypass` past the cap. It does not set `truncated`. Omitted when zero |
-| `failOpenWindows` | The node's latest fail-open windows, oldest first, at most 8, when a bound pod has posture `allow`. `openedAt` is when the gate left `redirecting`; `closedAt` is when it published `redirecting` again, after the window's direct connections were closed. The open window has no `closedAt`. Omitted when there is none |
+| `failOpenWindows` | The node's latest fail-open windows, oldest first, at most 8, when a bound pod has posture `allow`. `openedAt` is when the gate left `redirecting`; `closedAt` is when it published `redirecting` again. That comes after the recovery's socket kills ran; a kill that could not run (an old kernel, a pod sharing the node's network) is not a failure, so such a pod may keep direct connections after `closedAt`, and `preAttachBypass` counts it. The open window has no `closedAt`. Omitted when there is none |
 
-A change in `bypass`, `bypassDropped` or `failOpenWindows` alone does not write
-the status: the list goes out with the next write, at most `StatusHeartbeat`
-(5 minutes) later. A window opens and closes with a change of `gate`, which
-writes at once. An API server with an older CRD prunes `failOpenWindows`; the
-stored report then differs from the next one only in the windows, so it does
-not write on every refresh.
+A change in `bypass` or `bypassDropped` alone does not write the status: the
+list goes out with the next write, at most `StatusHeartbeat` (5 minutes) later.
+A change in `failOpenWindows` writes at once when the stored report has a list,
+compared to the second. One window can close and the next open with `gate`
+`failing_open` in both reports, so the gate alone would not show it. A stored
+report with no list does not count: an API server with an older CRD prunes the
+list, and that must not make every refresh write. The first window comes with a
+change of `gate`, which writes; one that opened and closed between two writes
+goes out with the heartbeat.
 
 The windows exist because the synchronizer sends only the latest state of an
 object. A window that opens and closes between two sends shows in no `gate`

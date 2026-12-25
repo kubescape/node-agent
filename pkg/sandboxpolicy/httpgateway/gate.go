@@ -334,7 +334,8 @@ type GateStatus struct {
 }
 
 // GateWindow is one time the gate left GateRedirecting: from when it opened
-// to when it published GateRedirecting again (zero while open).
+// to when it published GateRedirecting again (zero while open), after the
+// recovery's kills. A kill that could not run is counted in PreAttachBypass.
 type GateWindow struct {
 	OpenedAt, ClosedAt time.Time
 }
