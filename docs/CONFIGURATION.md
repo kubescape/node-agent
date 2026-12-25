@@ -380,6 +380,20 @@ change does not configure other Kubescape components or modify the Helm chart.
 
 #### HTTP Exporter
 
+**Upgrade check for alert delivery.** When the configured URL is empty, the alert
+exporter can now use `HTTP_ENDPOINT_URL` even if other HTTP settings were loaded.
+Check the environment of the deployed agent before upgrading. Remove an unused
+variable or verify the receiver, scheme and TLS certificate before sending alert
+data. Restrict who can change the destination. This fallback applies to alerts,
+including FIM, and does not set the node profile or network stream destination.
+
+If you set `tokenFile`, any `headers` or any `queryParams`, configure the trusted
+HTTPS URL explicitly in the same HTTP exporter configuration. An explicit URL
+takes precedence over `HTTP_ENDPOINT_URL`. When only the fallback supplies the
+destination, the agent logs an error and disables that HTTP exporter because
+these settings can carry credentials, including values resolved from `<env>`.
+Other exporters continue to run.
+
 ```json
 {
   "exporters": {

@@ -38,5 +38,9 @@ To enable the CSV exporter, set the following environment variables:
 The HTTP endpoint exporter is used to send the alerts to an HTTP endpoint. This exporter is disabled by default.
 To enable the HTTP endpoint exporter, set the following environment variables:
 - `HTTP_ENDPOINT_URL`: The URL of the HTTP endpoint. Example: `http://localhost:8080/alerts`
-This will send a POST request to the specified URL with the alerts as the body.
+
+The alert exporter uses this fallback only if its configured URL is empty and
+no token file, headers or query parameters are configured. Set the destination
+explicitly when supplying those settings. Check the [upgrade guidance](../../docs/CONFIGURATION.md#http-exporter)
+before enabling the fallback. The default method is POST.
 The alerts are limited to 10000 per minute. If the limit is reached, the exporter will stop sending alerts for the rest of the minute and will send a system alert to the configured HTTP endpoint.
