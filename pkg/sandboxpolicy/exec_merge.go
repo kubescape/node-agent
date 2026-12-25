@@ -254,20 +254,28 @@ func imageOnlyAllows(exec api.ExecSection) bool {
 // keptAuditPolicies names the policies a refused Audit to Strict switch of a
 // merged plan leaves enforced as written: a Strict policy joined a running
 // Audit route, the switch waits or was refused, and the last-good Audit
-// route still runs. Each exec policy of that route, at the identity
-// (generation) it runs, keeps its own status; the Strict policy (not on the
-// route) carries the refusal. Only when backendErr is nothing but the
-// switch's refusal with the Audit route kept (keptAuditOnly): any other
-// failure, a pending rollback (the child Strict) or an unknown outcome
-// fails every policy as before.
-func keptAuditPolicies(old installed, hasOld bool, backendErr error) map[PolicyIdentity]bool {
+// route still runs. Each exec policy of that route that plan (the desired
+// plan) has at the same identity (generation) and compiled revision keeps
+// its own status; the Strict policy (not on the route) and a policy whose
+// revision changed (a profile regeneration, a class edit) carry the
+// refusal. Only when backendErr is nothing but the switch's refusal with
+// the Audit route kept (keptAuditOnly): any other failure, a pending
+// rollback (the child Strict) or an unknown outcome fails every policy as
+// before.
+func keptAuditPolicies(old installed, hasOld bool, plan Plan, backendErr error) map[PolicyIdentity]bool {
 	exec := old.committedExec()
 	if !hasOld || len(exec) == 0 || !ExecPlanAuditOnly(Plan{Policies: exec}) || !keptAuditOnly(backendErr) {
 		return nil
 	}
-	kept := make(map[PolicyIdentity]bool, len(exec))
+	committed := make(map[PolicyIdentity]string, len(exec))
 	for _, p := range exec {
-		kept[p.Identity] = true
+		committed[p.Identity] = p.Revision
+	}
+	kept := map[PolicyIdentity]bool{}
+	for _, p := range execPolicies(plan) {
+		if revision, ok := committed[p.Identity]; ok && revision == p.Revision {
+			kept[p.Identity] = true
+		}
 	}
 	return kept
 }

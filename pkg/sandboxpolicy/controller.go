@@ -1825,7 +1825,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
-			kept := keptAuditPolicies(old, hasOld, backendErr)
+			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
 			for _, p := range selected {
 				uid := string(p.identity.UID)
 				if kept[p.identity] {

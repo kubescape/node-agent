@@ -278,3 +278,22 @@ func TestStrictToAuditStaysSingle(t *testing.T) {
 		t.Fatal("a merged Strict plan does not take the live raise")
 	}
 }
+
+// A kept Audit route spares only a policy the desired plan has at the
+// committed revision: a policy whose compiled revision changed under the
+// same generation (a profile regeneration) is not enforced as written and
+// carries the refusal. Before the fix the match was on identity only.
+func TestKeptAuditPoliciesComparesRevision(t *testing.T) {
+	audit := CompiledPolicy{Identity: PolicyIdentity{UID: "exec", Generation: 1}, Revision: "r1", Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}}
+	strict := CompiledPolicy{Identity: PolicyIdentity{UID: "add", Generation: 1}, Revision: "s1", Mode: api.ModeEnforce, Exec: api.ExecSection{Default: api.ActionDeny}}
+	old := installed{plan: Plan{Policies: []CompiledPolicy{audit}}}
+	refusal := errors.Join(&ExecKeepsAuditError{Err: errors.New("class change on a live route refused")})
+	if kept := keptAuditPolicies(old, true, Plan{Policies: []CompiledPolicy{audit, strict}}, refusal); !kept[audit.Identity] || kept[strict.Identity] {
+		t.Fatalf("unchanged Audit policy: kept %v", kept)
+	}
+	regenerated := audit
+	regenerated.Revision = "r2"
+	if kept := keptAuditPolicies(old, true, Plan{Policies: []CompiledPolicy{regenerated, strict}}, refusal); kept[audit.Identity] {
+		t.Fatalf("a policy at a new revision is reported as enforced by the old one: kept %v", kept)
+	}
+}
