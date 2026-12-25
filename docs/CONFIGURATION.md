@@ -480,9 +480,12 @@ Prevents alert fatigue by limiting how often the same rule fires:
 | `fim::periodicConfig::includeHidden` | bool | `false` | Include hidden files |
 | `fim::periodicConfig::followSymlinks` | bool | `false` | Follow symlinks |
 
-`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples. It can report a changed file as a chmod or a move, and a new file as a rename or a move, so set all these options: the events of an option that is not set are dropped. The [FIM guide](../pkg/fimmanager/FIM_CONFIGURATION.md#directory-configuration-options) shows which difference gives which event.
+`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`, or node-agent stops at the start. The events of an option that is not set for a directory are dropped.
 
-The `periodic` backend does not see every change, also with all options set. It compares two scans, so a file that is created and removed between them gives no event. By default it also leaves out hidden files and directories, symlinks, files over 100 MiB and entries more than 10 levels below the `path`. See [all limits](../pkg/fimmanager/FIM_CONFIGURATION.md#limits-of-the-periodic-backend) before you rely on it.
+- `fanotify` sees a change at once, with the ID of the process that made it. It sees only the files directly in each `path`, not the subdirectories.
+- `periodic` also scans the subdirectories, but it compares two scans, so a file that is created and removed between them gives no event. By default it also leaves out hidden files and directories, symlinks, files over 100 MiB and entries more than 10 levels below the `path`.
+
+The FIM guide shows [which change gives which event](../pkg/fimmanager/FIM_CONFIGURATION.md#events-of-the-two-backends) and [what each backend does not report](../pkg/fimmanager/FIM_CONFIGURATION.md#limits-of-the-fanotify-backend).
 
 **Example FIM configuration:**
 ```json
@@ -504,12 +507,11 @@ The `periodic` backend does not see every change, also with all options set. It 
         "onChange": true,
         "onCreate": true,
         "onRename": true,
-        "onChmod": true,
         "onMove": true
       }
     ],
     "backendConfig": {
-      "backendType": "periodic"
+      "backendType": "fanotify"
     },
     "batchConfig": {
       "maxBatchSize": 500,
@@ -733,9 +735,6 @@ These flags disable specific tracers (useful for debugging):
     "stdoutExporter": true
   },
   "fim": {
-    "backendConfig": {
-      "backendType": "periodic"
-    },
     "directories": [
       {
         "path": "/etc",

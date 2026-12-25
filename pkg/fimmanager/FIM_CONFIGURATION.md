@@ -31,9 +31,6 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
 {
   "fimEnabled": true,
   "fim": {
-    "backendConfig": {
-      "backendType": "periodic"
-    },
     "directories": [
       {
         "path": "/etc",
@@ -53,7 +50,16 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
 ```
 
 - **`fimEnabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it. It needs at least one directory and one exporter, or node-agent stops at the start.
-- **`backendConfig.backendType`** (string): `fanotify` (default) or `periodic`. The `fanotify` backend does not start at present, and node-agent then stops with "error starting FIM manager", so set `periodic`. It scans the directories every 5 minutes, or at the interval in `periodicConfig.scanInterval`.
+- **`backendConfig.backendType`** (string): `fanotify` (default) or `periodic`.
+
+| | `fanotify` | `periodic` |
+|---|---|---|
+| Sees a change | at once | at the next scan, every 5 minutes by default (`periodicConfig.scanInterval`) |
+| Subdirectories of a `path` | not monitored | monitored, 10 levels by default |
+| Event contains | the ID of the process that made the change, no file hash | the file hash, no process |
+| Needs | `CAP_SYS_ADMIN` and Linux 5.9 | read access to everything in the `path` |
+
+Use `fanotify` to see short-lived changes, and list each important subdirectory as its own `path`. Use `periodic` to monitor a whole directory tree. When fanotify cannot be used, or cannot watch one of the paths, node-agent logs a warning and uses `periodic` for all paths.
 
 ### 2. Directory Monitoring
 
@@ -78,7 +84,7 @@ Configure which directories to monitor and what events to track:
         "onChange": true,
         "onRemove": true,
         "onRename": true,
-        "onChmod": true,
+        "onChmod": false,
         "onMove": true
       }
     ]
@@ -96,32 +102,48 @@ Configure which directories to monitor and what events to track:
 - **`onChmod`** (boolean): Monitor file permission/attribute change events
 - **`onMove`** (boolean): Monitor file move events
 
-The `periodic` backend compares two scans, and gives each difference one event type. An option that is not `true` drops the events of its type. Set all six options to get every event in this table:
+#### Events of the two backends
 
-| Difference between two scans | Event |
-|------------------------------|-------|
-| A new file or directory | create |
-| A removed file or directory | remove |
-| A file with another size, or with a modification time that differs by more than 1 second. New permissions or a new owner do not matter | change |
-| A file with new permissions, but the same inode and device, the same size, the same owner and group, and a modification time that differs by at most 1 second. The content can be new too | chmod |
-| Any other difference of a file with the same size and a modification time that differs by at most 1 second: new content, a new owner, or a replaced file | move |
-| A file with another name in the same directory. It must have the same inode and device, the same size, and a modification time that differs by at most 1 second, or it is a remove and a create. If the new name had a file before, it is a remove, and the event of this table for the difference in that file | rename |
-| The same in another directory below the same `path` | move |
-| A removed directory and a new directory in one interval, also if they have nothing in common | rename in the same parent directory, move in another one |
-| A file in the place of a directory, or a directory in the place of a file | change |
-| New permissions or a new owner of a directory | no event |
+An option that is not `true` drops the events of its type. `fanotify` has no `rename` event: `onRename` and `onMove` do the same there, and both give `move`. Set both, because a file that is moved into a directory or over another file can give no other event.
+
+| Change | `fanotify` | `periodic` |
+|--------|------------|------------|
+| File created | create, and change if it is written | create |
+| File written | change | change |
+| New permissions, owner or group of a file | chmod | chmod |
+| File written, and new permissions, owner or group | change and chmod | change and chmod |
+| New modification time only (`touch`) | chmod | change |
+| File removed | remove | remove |
+| File renamed in the same directory | move, for the old and the new name | rename, for the new name |
+| File moved to a subdirectory of the same `path` | move, for the old name | move, for the new name |
+| File moved from one `path` to another | move, for the old and the new name | remove and create |
+| File moved in from, or out to, a directory that is not monitored | move | create or remove |
+| File renamed over an existing file | move, for both names | remove for the old name, change for the other |
+| Directory created, removed, renamed or moved, or its permissions, owner or group changed | no event | create, remove, rename, move or chmod. The entries of the directory get their own events |
+| Directory replaced by a file | create | change, and chmod if the permissions differ |
+| Any of these in a subdirectory of the `path` | no event | as above |
+
+With `periodic`, a renamed or moved file also gives a chmod if its permissions or owner changed. If its size changed, or its modification time by more than 1 second, it is a remove and a create.
+
+#### Limits of the fanotify backend
+
+- **Only files directly in the `path`**: changes in subdirectories, and changes of the subdirectories themselves, give no event.
+- **Paths are opened at the start**: a `path` that does not exist then is skipped with a warning, also if it is created later. If a `path` is renamed or replaced, node-agent keeps watching the old directory and not the new one. Both last until node-agent restarts.
+- **Changes in quick succession**: the kernel can join events of the same file, and only one type of a joined event is reported: the first of create, change, remove, move and chmod. For example, a file that is written and removed at once can give no remove, and a chmod directly after a write can be missing.
+- **Process name and arguments**: they are read after the event, so they are empty if the process has already exited.
+- **Other ways to the file**: a file that is changed through `mmap`, or through a hard link in another directory, gives no event.
+- **Too many events**: when the queue of the kernel is full (`fs.fanotify.max_queued_events`), it drops events, and node-agent logs a warning.
+- **Repeated events**: a second event with the same path and type within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. This includes a file that is removed and created again.
 
 #### Limits of the periodic backend
 
-The backend does not report every change, also with all six options set:
-
-- **Between two scans**: only the difference between the two scans counts. A file that is created and removed between them gives no event, and several changes of one file give one event.
+- **Between two scans**: only the difference between the two scans counts. A file that is created and removed between them gives no event, and several writes to one file give one event.
 - **Before the first scan**: the first scan after a start is only the starting point. Changes from the time when node-agent did not run are not reported.
 - **Same metadata**: the backend does not compare the content of a file, only its type, size, modification time, permissions, owner, group, inode and device. New content of the same size in the same file gives no event if the old modification time is set again.
-- **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). The options are in `fim.periodicConfig`.
-- **Not readable**: the entries of a directory that node-agent cannot read are left out without a message.
-- **Too many entries**: if a `path` has more entries than `maxSnapshotNodes` (100000), node-agent stops at the start. If this happens later, the scan of this `path` fails with an error in the log, and the changes between the last good scan and the next good scan are not reported.
-- **Repeated events**: a second event with the same path and type within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`.
+- **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). Names that match `excludePatterns` are left out too, there are none by default. The options are in `fim.periodicConfig`.
+- **Not readable**: if a part of a `path` cannot be read at the start, node-agent stops. Later, that part keeps its last known state and a warning is logged. Its changes are reported when it can be read again.
+- **Too many entries**: if a `path` reaches `maxSnapshotNodes` (100000) at the start, node-agent stops. Later, an error is logged and the scan is not used. The next good scan is compared with the last good one.
+- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time.
 
 ### 3. Batch Configuration
 
@@ -214,9 +236,6 @@ Here's a complete example configuration:
   },
   "fimEnabled": true,
   "fim": {
-    "backendConfig": {
-      "backendType": "periodic"
-    },
     "directories": [
       {
         "path": "/etc",
@@ -233,7 +252,7 @@ Here's a complete example configuration:
         "onChange": true,
         "onRemove": true,
         "onRename": true,
-        "onChmod": true,
+        "onChmod": false,
         "onMove": true
       },
       {
@@ -406,7 +425,7 @@ Send FIM events to syslog for centralized logging:
 
 If upgrading from a version without FIM support:
 
-1. Set `fimEnabled` to `true` and add the `fim` section with the `periodic` backend to your configuration
+1. Set `fimEnabled` to `true` and add the `fim` section to your configuration
 2. Start with conservative settings
 3. Monitor performance and adjust as needed
 4. Gradually expand monitoring scope

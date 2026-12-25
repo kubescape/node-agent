@@ -9,9 +9,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/config"
-	"github.com/kubescape/node-agent/pkg/exporters"
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
@@ -51,7 +51,8 @@ func TestDocumentedHTTPExporterHeaders(t *testing.T) {
 	assert.Equal(t, []exporterconfig.HTTPKeyValues{{Key: "Authorization", Value: "Bearer <token>"}}, cfg.Exporters.HTTPExporterConfig.Headers)
 }
 
-func TestDocumentedFIMExamplesStart(t *testing.T) {
+// The examples use the default backend, or the periodic one where fanotify cannot be used.
+func TestDocumentedFIMExamplesReportChanges(t *testing.T) {
 	for _, example := range []struct{ document, line string }{
 		{configurationGuide, "**Example FIM configuration:**"},
 		{configurationGuide, "### Full Security Suite"},
@@ -63,21 +64,37 @@ func TestDocumentedFIMExamplesStart(t *testing.T) {
 			require.True(t, cfg.EnableFIM)
 			require.NotNil(t, cfg.FIM.Exporters.StdoutExporter)
 			assert.True(t, *cfg.FIM.Exporters.StdoutExporter, "FIM needs an exporter")
+			cfg.FIM.BatchConfig.MaxBatchSize = 1
+			cfg.FIM.PeriodicConfig.ScanInterval = 50 * time.Millisecond
 
 			hostRoot := t.TempDir()
 			t.Setenv("HOST_ROOT", hostRoot)
+			var want []string
 			for _, directory := range cfg.FIM.Directories {
-				// the periodic backend can report a modification as a chmod or a move,
-				// and a new file as a rename or a move
-				assert.Equal(t, directory.OnChange, directory.OnChmod, directory.Path)
+				// a file that is moved into the directory can give only this event
 				assert.True(t, directory.OnRename && directory.OnMove, directory.Path)
 				require.NoError(t, os.MkdirAll(filepath.Join(hostRoot, directory.Path), 0o755))
+				want = append(want, "create "+filepath.Join(directory.Path, "new"))
 			}
-			manager, err := NewFIMManager(cfg, "test-cluster", &exporters.ExporterMock{}, nil)
+			exporter := &recordingExporter{events: make(chan string, 100)}
+			manager, err := NewFIMManager(cfg, "test-cluster", exporter, nil)
 			require.NoError(t, err)
 			require.NoError(t, manager.Start(t.Context()))
 			defer manager.Stop()
-			assert.True(t, manager.IsRunning())
+
+			var got []string
+			for _, directory := range cfg.FIM.Directories {
+				require.NoError(t, os.WriteFile(filepath.Join(hostRoot, directory.Path, "new"), nil, 0o644))
+			}
+			for range want {
+				select {
+				case event := <-exporter.events:
+					got = append(got, event)
+				case <-time.After(10 * time.Second):
+					t.Fatalf("got the events %q, want %q", got, want)
+				}
+			}
+			assert.ElementsMatch(t, want, got)
 		})
 	}
 }
