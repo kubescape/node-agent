@@ -357,15 +357,18 @@ func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
 // terminating gateway pods too: one that is already gone is skipped, so it
 // does not hold back the release of stale links.
 func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) error {
-	_, err := r.replaceProxyCgroups(paths, nil, terminating)
+	_, _, err := r.replaceProxyCgroups(paths, nil, terminating)
 	return err
 }
 
 // replaceProxyCgroups is ReplaceProxyCgroupsTerminating with the paths of starting gateway pods (a subset of paths):
-// one whose cgroup does not exist yet is skipped and returned in waiting.
-func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (waiting []string, _ error) {
+// one whose cgroup does not exist yet is skipped and returned in waiting. gen names this replacement for
+// attachAppeared.
+func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (waiting []string, gen uint64, _ error) {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
+	r.proxyGen++
+	gen = r.proxyGen
 	var errs []error
 	want := map[uint64]bool{}
 	for i, p := range append(slices.Clone(paths), terminating...) {
@@ -384,7 +387,7 @@ func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (w
 	}
 	if len(errs) > 0 {
 		// A wanted cgroup that failed to open may still hold its links.
-		return nil, errors.Join(errs...)
+		return nil, gen, errors.Join(errs...)
 	}
 	for id, links := range r.proxyLinks {
 		if want[id] {
@@ -407,7 +410,7 @@ func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (w
 			r.proxyLinks[id] = left
 		}
 	}
-	return waiting, errors.Join(errs...)
+	return waiting, gen, errors.Join(errs...)
 }
 
 // ProxyCgroups returns the ids of the cgroups the gateway pod programs are attached to.
@@ -564,10 +567,15 @@ func (r *Redirect) ProxyStats() (ProxyStats, error) {
 	return out, nil
 }
 
-// attachAppeared attaches the gateway pod programs to each path that exists now, and returns those paths.
-func (r *Redirect) attachAppeared(paths []string) ([]string, error) {
+// attachAppeared attaches the gateway pod programs to each path that exists now, and returns those paths. It does
+// nothing when gen is not the latest replacement: a later refresh may have dropped a path (a pod that no longer
+// matches the selector), and its programs must not come back.
+func (r *Redirect) attachAppeared(paths []string, gen uint64) ([]string, error) {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
+	if gen != r.proxyGen {
+		return nil, nil
+	}
 	var out []string
 	for _, p := range paths {
 		if _, err := r.attachProxy(p); errors.Is(err, errCgroupMissing) {
@@ -608,7 +616,9 @@ type proxyState struct {
 	terminating []string
 	// waiting are the cgroups of starting gateway pods that did not exist yet: each probe limits one that appeared.
 	waiting []string
-	ready   bool
+	// gen is the replacement that found waiting.
+	gen   uint64
+	ready bool
 	// connector are the connector cgroups that must stay guarded (nil: none wanted), past ConnectorGrace.
 	connector []string
 }
@@ -625,12 +635,12 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
-	waiting, err := m.redirect.replaceProxyCgroups(spec.Cgroups, spec.Starting, spec.Terminating)
+	waiting, gen, err := m.redirect.replaceProxyCgroups(spec.Cgroups, spec.Starting, spec.Terminating)
 	if err != nil {
 		return err
 	}
 	state.cgroups = slices.DeleteFunc(slices.Clone(spec.Cgroups), func(p string) bool { return slices.Contains(waiting, p) })
-	state.waiting = waiting
+	state.waiting, state.gen = waiting, gen
 	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)
 	if spec.ConnectorWanted {
 		// Checked on every probe; within the grace a missing guard only fails netns connections closed.
@@ -667,7 +677,7 @@ func (m *Manager) proxyAttached(state *proxyState) bool {
 	if state == nil || !state.ready || m.redirect.LimitFailed() {
 		return false
 	}
-	appeared, err := m.redirect.attachAppeared(state.waiting)
+	appeared, err := m.redirect.attachAppeared(state.waiting, state.gen)
 	if err != nil {
 		return false
 	}

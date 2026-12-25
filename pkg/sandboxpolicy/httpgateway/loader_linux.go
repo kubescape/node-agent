@@ -88,6 +88,9 @@ type Redirect struct {
 	proxyMu       sync.Mutex
 	proxyLinks    map[uint64][]link.Link
 	proxyUnpinned map[uint64]map[string]link.Link
+	// proxyGen counts the replacements of the gateway pod cgroups, under proxyMu: a probe attaches a starting
+	// pod's cgroup only for the latest one.
+	proxyGen uint64
 	// connectorLinks and connectorUnpinned are the same for the netns connector's guard.
 	connectorLinks    map[uint64][]link.Link
 	connectorUnpinned map[uint64]map[string]link.Link

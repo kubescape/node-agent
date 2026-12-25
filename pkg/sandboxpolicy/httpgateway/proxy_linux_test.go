@@ -1063,6 +1063,43 @@ func TestProxyStartingPodCgroupNotYetMade(t *testing.T) {
 	}
 }
 
+// TestProxyStaleProbeDoesNotAttachDroppedPod: a probe that loaded a snapshot with a starting pod, then resumes after
+// a refresh dropped that pod (it no longer matches the selector), does not attach the gateway programs to its cgroup.
+func TestProxyStaleProbeDoesNotAttachDroppedPod(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(nil)
+	dropped := rel(p.cgroup) + "/proxy-dropped"
+	listed := true
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		spec := ProxySpec{Cgroups: []string{rel(p.proxy)}, Pods: map[string]string{"old-uid": rel(p.proxy)}, Deny: deny}
+		if listed {
+			spec.Cgroups = append(spec.Cgroups, dropped)
+			spec.Pods["dropped-uid"] = dropped
+			spec.Starting = []string{dropped}
+		}
+		return spec, nil
+	}}}
+	ctx := context.Background()
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := m.proxyState.Load() // the probe loads this snapshot, then pauses
+	_, id := p.mkcgroup("proxy-dropped")
+	listed = false
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !m.proxyAttached(stale) {
+		t.Error("the stale snapshot's own gateway pod is not limited")
+	}
+	if slices.Contains(p.redirect.ProxyCgroups(), id) {
+		t.Error("a stale probe attached the gateway programs to a pod the last refresh dropped")
+	}
+	if !m.proxyReady(ctx) {
+		t.Error("the current snapshot is not ready")
+	}
+}
+
 // TestProxyLimitsTheStandbyPod: a gateway pod counts as limited for the handoff only once a refresh has seen it and
 // its limit is attached; a snapshot from before it started does not count.
 func TestProxyLimitsTheStandbyPod(t *testing.T) {
