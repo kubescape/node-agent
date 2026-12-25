@@ -255,7 +255,8 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 				// allow-all Audit hold stays and the switch is retried at
 				// each refresh until the hold's deadline, then the
 				// ExecHoldExpired path.
-				census, err := c.strictCensus(ctx, key, newExec[0].Identity.UID)
+				target, _ := strictExecTarget(b.plan)
+				census, err := c.strictCensus(ctx, key, target.Identity.UID)
 				if b.err == nil && b.hasOld && err == nil && census.Eligible() {
 					b.held, b.holdRestore = &h, true
 					return b

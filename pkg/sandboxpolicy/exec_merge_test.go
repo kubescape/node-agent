@@ -10,6 +10,7 @@ import (
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 // Two exec policies on one container publish one route under one policy ID
@@ -314,5 +315,21 @@ func TestKeptAuditPoliciesThroughSectionWrapper(t *testing.T) {
 	other := errors.Join(wrapped, fmt.Errorf("network section: %w", errors.New("map full")))
 	if kept := keptAuditPolicies(old, true, plan, other); len(kept) != 0 {
 		t.Fatalf("another section's failure spared the policy: kept %v", kept)
+	}
+}
+
+// A held Audit route whose policies come back as a merged plan (an Audit
+// policy that sorts first, and a Strict one) reads IG's census for the
+// Strict policy, the one the binding moves to, as markStrictward does.
+// Before the fix the hold read it for the first exec policy (the Audit one).
+func TestHeldAuditMergedStrictBackCensusNamesStrictPolicy(t *testing.T) {
+	c, _, _, _, _, b := heldAuditSetup(t)
+	key := bindingKey(b)
+	createPolicy(t, c.client.(*fake.FakeDynamicClient), execPolicy("audit-back", api.ModeAudit), "a-back")
+	_ = c.Refresh(t.Context(), discover(b))
+	_ = c.Refresh(t.Context(), discover(b))
+	entry, ok := c.censusCache[key]
+	if !ok || entry.want.policy != "exec-2" {
+		t.Fatalf("census read for %q (cached %v), want the Strict policy exec-2", entry.want.policy, ok)
 	}
 }
