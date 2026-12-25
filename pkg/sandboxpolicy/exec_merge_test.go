@@ -3,6 +3,7 @@ package sandboxpolicy
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func TestMergedExecStatusNamesDroppedAuditRules(t *testing.T) {
 	if r.Status.Conditions[0].Status != metav1.ConditionTrue || degraded == nil || degraded.Reason != ExecPolicyMerged || !strings.Contains(degraded.Message, "flag-curl") || !strings.Contains(degraded.Message, "ns/trial") {
 		t.Fatalf("trial: %+v", r.Status.Conditions)
 	}
-	if len(r.Status.Degraded) != 1 || r.Status.Degraded[0].Rule != "ns/trial/flag-curl,node-agent-loader-deny" || r.Status.Degraded[0].Reason != ExecPolicyMerged || r.Status.Degraded[0].Effective != "notReported" {
+	if len(r.Status.Degraded) != 1 || r.Status.Degraded[0].Rule != "ns/trial/flag-curl,node-agent-loader-deny" || r.Status.Degraded[0].Reason != ExecPolicyMerged || r.Status.Degraded[0].Effective != "enforce" {
 		t.Fatalf("trial degraded rules: %+v", r.Status.Degraded)
 	}
 	if s := writer.reports["strict"]; condition(s, "Degraded") != nil || len(s.Status.Degraded) != 0 {
@@ -331,5 +332,70 @@ func TestHeldAuditMergedStrictBackCensusNamesStrictPolicy(t *testing.T) {
 	entry, ok := c.censusCache[key]
 	if !ok || entry.want.policy != "exec-2" {
 		t.Fatalf("census read for %q (cached %v), want the Strict policy exec-2", entry.want.policy, ok)
+	}
+}
+
+// A merged policy's Degraded entries fit the status CRD: the rule key at
+// most api.MaxRuleNameLength runes, the effective value a CRD enum value.
+// Before the fix 16 long rule names made a key past the bound and the
+// effective value was "notReported", so every status write was refused.
+func TestExecMergeStatusFitsStatusCRD(t *testing.T) {
+	strict := func(uid string, rules ...api.ExecRule) CompiledPolicy {
+		return CompiledPolicy{Identity: PolicyIdentity{Namespace: "ns", Name: uid, UID: types.UID(uid)}, Revision: "r", Mode: api.ModeEnforce, RootRole: "agent", Exec: api.ExecSection{Default: api.ActionDeny, Rules: rules}}
+	}
+	var many []api.ExecRule
+	for i := 0; i < execMergeRuleCap+2; i++ {
+		name := fmt.Sprintf("%02d-%s", i, strings.Repeat("n", 40))
+		many = append(many, api.ExecRule{Rule: api.Rule{Name: name, Action: api.ActionDeny, Mode: api.RuleAudit}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/x"}}}})
+	}
+	_, entries := execMergeStatus([]CompiledPolicy{strict("x", many...), strict("y")}, "x")
+	if len(entries) != 1 {
+		t.Fatalf("entries %+v", entries)
+	}
+	e := entries[0]
+	if n := len([]rune(e.Rule)); n > api.MaxRuleNameLength || !strings.HasPrefix(e.Rule, "ns/x/00-") || !strings.Contains(e.Rule, "more") {
+		t.Fatalf("rule key (%d runes) %q", n, e.Rule)
+	}
+	if !slices.Contains([]string{"audit", "enforce", "tripwire"}, e.Effective) {
+		t.Fatalf("effective %q is not a status CRD value", e.Effective)
+	}
+}
+
+// P merged with Q on one container and with R on another names the same
+// left-out rules on both routes: one Degraded entry, since the status CRD
+// keys the list by rule and refuses a duplicate. The two routes' notes
+// differ (only P+R over-blocks), so the note dedup does not catch it. Before the
+// fix the entry was written twice.
+func TestMergedExecDegradedOneEntryPerRule(t *testing.T) {
+	p := execPolicy("p", api.ModeEnforce)
+	p.Spec.Exec = &api.ExecSection{Default: api.ActionDeny, Rules: []api.ExecRule{{Rule: api.Rule{Name: "trial", Action: api.ActionAllow, Mode: api.RuleAudit}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/trial"}}}}}}
+	q := execPolicy("q", api.ModeEnforce)
+	q.Spec.Containers = []string{"app"}
+	r := execPolicy("r", api.ModeEnforce)
+	r.Spec.Containers = []string{"other"}
+	// R also has an audit rule next to its enforce default deny: P+R
+	// over-blocks, so its note differs from P+Q's.
+	r.Spec.Exec = &api.ExecSection{Default: api.ActionDeny, Rules: []api.ExecRule{{Rule: api.Rule{Name: "probe", Action: api.ActionAllow, Mode: api.RuleAudit}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/probe"}}}}}}
+	c, _, writer, _, _ := holdSetup(t, 0, p, q, r)
+	one, two := binding(), binding()
+	two.ContainerID, two.ContainerName, two.CgroupID = "c2", "other", 13
+	if err := c.Refresh(t.Context(), discover(one, two)); err != nil {
+		t.Fatal(err)
+	}
+	report := writer.reports["p"]
+	if d := condition(report, "Degraded"); d == nil || !strings.Contains(d.Message, "blocks more than written") {
+		t.Fatalf("P+R note missing: %+v", report.Status.Conditions)
+	}
+	rules := map[string]int{}
+	for _, d := range report.Status.Degraded {
+		rules[d.Rule]++
+	}
+	if len(rules) == 0 {
+		t.Fatalf("no degraded entry: %+v", report.Status)
+	}
+	for rule, n := range rules {
+		if n != 1 {
+			t.Fatalf("degraded rule %q written %d times: %+v", rule, n, report.Status.Degraded)
+		}
 	}
 }

@@ -108,7 +108,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 		if onExecRoute && !installed.protectionUnconfirmed {
 			if note, entries := execMergeStatus(installed.committedExec(), p.identity.UID); note != "" && !slices.Contains(mergeNotes, note) {
-				mergeNotes, mergeDegraded = append(mergeNotes, note), append(mergeDegraded, entries...)
+				mergeNotes = append(mergeNotes, note)
+				for _, e := range entries {
+					// The status CRD keys degraded entries by rule: two
+					// routes (P+Q, P+R) can name the same left-out rules.
+					if !slices.ContainsFunc(mergeDegraded, func(d api.DegradedRule) bool { return d.Rule == e.Rule }) {
+						mergeDegraded = append(mergeDegraded, e)
+					}
+				}
 			}
 		}
 		for _, compiled := range installed.plan.Policies {

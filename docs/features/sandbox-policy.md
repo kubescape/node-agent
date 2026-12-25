@@ -1634,8 +1634,12 @@ published unchanged.
 - Status: a policy whose exec section is merged exactly stays Ready. A policy
   whose audit rules are left out, or whose reports change, is Degraded with
   reason `ExecPolicyMerged`; the message names the policy and rules, and
-  `status.degraded` has one entry per policy (`namespace/name/rule,...`, at most
-  16 names, `effective: notReported`). The fail-closed case above says "blocks
+  `status.degraded` has one entry per policy and set of left-out rules
+  (`namespace/name/rule,...`, at most 16 names and 256 characters, the rest
+  counted as "and N more"; `requested: audit`, `effective: enforce`, since the
+  other policy's enforce default deny decides those execs). Two routes that
+  leave out the same rules of a policy write one entry (the status CRD keys
+  the list by rule). The fail-closed case above says "blocks
   more than written" and names the policies and their audit rules.
 - Refused (`ExecPolicyMergeUnsupported`, not Ready, the container runs without
   exec enforcement from these policies): different root roles, more than one

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
@@ -202,7 +203,10 @@ func execMergeStatus(committed []CompiledPolicy, uid types.UID) (string, []api.D
 			if len(list) > execMergeRuleCap {
 				list = append(slices.Clone(list[:execMergeRuleCap]), fmt.Sprintf("and %d more", len(names)-execMergeRuleCap))
 			}
-			entries = append(entries, api.DegradedRule{Rule: policyName(p) + "/" + strings.Join(list, ","), Requested: api.RuleAudit, Effective: "notReported", Reason: ExecPolicyMerged})
+			// Effective enforce: the other policy's enforce default deny
+			// decides those execs (a status CRD value; any other makes every
+			// status write of the policy fail).
+			entries = append(entries, api.DegradedRule{Rule: mergeDegradedKey(policyName(p), names), Requested: api.RuleAudit, Effective: string(api.RuleEnforce), Reason: ExecPolicyMerged})
 			notes = append(notes, fmt.Sprintf("exec merged with another policy's enforce default deny on one container: audit rules %s of %s are left out, so their matches are not reported (the default deny still decides those execs)", strings.Join(list, ", "), policyName(p)))
 		}
 	}
@@ -234,6 +238,27 @@ func execMergeStatus(committed []CompiledPolicy, uid types.UID) (string, []api.D
 
 // execMergeRuleCap bounds the rule names one Degraded entry lists.
 const execMergeRuleCap = 16
+
+// mergeDegradedKey is the rule key of a policy's Degraded entry,
+// "<policy>/<rule>,<rule>,...": at most execMergeRuleCap names and at most
+// api.MaxRuleNameLength runes (the status CRD's bound on the key), the rest
+// counted as "and N more". A policy name too long for any rule name is cut.
+func mergeDegradedKey(policy string, names []string) string {
+	fits := func(n int) string {
+		list := slices.Clone(names[:n])
+		if n < len(names) {
+			list = append(list, fmt.Sprintf("and %d more", len(names)-n))
+		}
+		return policy + "/" + strings.Join(list, ",")
+	}
+	for n := min(len(names), execMergeRuleCap); n > 0; n-- {
+		if key := fits(n); utf8.RuneCountInString(key) <= api.MaxRuleNameLength {
+			return key
+		}
+	}
+	key, _ := boundedText(fits(0), api.MaxRuleNameLength)
+	return key
+}
 
 // imageOnly is the agent's image-only test of one section (igbackend
 // imageOnlyExec): default deny and every allow rule fromImage.
