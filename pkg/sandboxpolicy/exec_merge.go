@@ -225,9 +225,7 @@ func execMergeStatus(committed []CompiledPolicy, uid types.UID) (string, []api.D
 		}
 		notes = append(notes, fmt.Sprintf("blocks more than written: exec policies %s each have an enforce default deny and audit rules on one container; an exec that only audit rules of every one of them match (%s rules %s) is denied, not allowed", strings.Join(others, ", "), policyName(p), strings.Join(keys, ", ")))
 	}
-	if imageOnly(p.Exec) && slices.ContainsFunc(m.Policies, func(o CompiledPolicy) bool {
-		return !imageOnlyAllows(o.Exec) && !o.ExecPlaceholder(o.Exec.Rules[0].Name)
-	}) {
+	if imageOnly(p.Exec) && !m.keptAllowsFromImage() {
 		notes = append(notes, fmt.Sprintf("exec merged on one container with a policy that allows files not from the image: %s's image-only section gets no executable-mapping gate, so mappings are not judged", policyName(p)))
 	}
 	if m.Shadows[i] {
@@ -258,6 +256,25 @@ func mergeDegradedKey(policy string, names []string) string {
 	}
 	key, _ := boundedText(fits(0), api.MaxRuleNameLength)
 	return key
+}
+
+// keptAllowsFromImage reports whether every allow rule the merged policy
+// keeps is fromImage, as igbackend's imageOnlyExec judges the merged policy
+// (with a default deny, which an image-only member gives it): the audit
+// rules a merge leaves out (DropAudit) and source placeholders are not in
+// it, and the merge's own class rule is a deny.
+func (m ExecMerge) keptAllowsFromImage() bool {
+	for i, o := range m.Policies {
+		for _, r := range o.Exec.Rules {
+			if r.Action != api.ActionAllow || o.ExecPlaceholder(r.Name) || m.DropAudit[i] && !execRuleEnforced(o.Mode, r) {
+				continue
+			}
+			if r.Target.FromImage == nil || !*r.Target.FromImage {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // imageOnly is the agent's image-only test of one section (igbackend

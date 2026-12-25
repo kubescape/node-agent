@@ -1654,8 +1654,11 @@ published unchanged.
   policy added or edited next to a running route) the last-good exec route
   stays enforced and the status says it is retained.
 - The executable-mapping gate is on when the merged policy is image-only (its
-  default is `deny` and every allow rule of every policy is `fromImage`). An
-  image-only policy merged with one that allows other files has no gate.
+  default is `deny` and every allow rule it keeps is `fromImage`). Left-out
+  audit rules and source placeholders are not in the merged policy, so they
+  do not count. An image-only policy merged with one whose kept rules allow
+  other files has no gate, and its status says so; the status reads the same
+  kept rules (`ExecMerge.keptAllowsFromImage`).
 
 When an exec section denies by path (a deny rule with paths, or `default: deny`),
 the compiler adds the deny rule `node-agent-loader-deny` (origin `node-agent/loader`,

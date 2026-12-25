@@ -399,3 +399,47 @@ func TestMergedExecDegradedOneEntryPerRule(t *testing.T) {
 		}
 	}
 }
+
+// The mapping-gate warning follows the rules the merged policy keeps. The
+// owner's pair: an enforce deny-all policy and an audit default-allow policy
+// whose allow of /bin/tool has no fromImage. The merge leaves that audit
+// rule out (the enforce default deny decides), so the merged policy is
+// image-only and gets the gate: no "mappings are not judged" note. Before
+// the fix the note read the left-out rule and said the gate was off.
+func TestMergedExecGateNoteFollowsKeptRules(t *testing.T) {
+	strict := execPolicy("strict", api.ModeEnforce)
+	// A deny rule only: the section stays image-only (no allow), and the
+	// fake engine refuses a policy with no rule.
+	strict.Spec.Exec = &api.ExecSection{Default: api.ActionDeny, Rules: []api.ExecRule{{Rule: api.Rule{Name: "no-sh", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}}
+	trial := execPolicy("trial", api.ModeAudit)
+	trial.Spec.Exec = &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "tool", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/tool"}}}}}}
+	c, _, writer, _, _ := holdSetup(t, 0, strict, trial)
+	if err := c.Refresh(t.Context(), discover(binding())); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"strict", "trial"} {
+		r := writer.reports[name]
+		if r == nil {
+			t.Fatalf("no report for %s", name)
+		}
+		for _, cond := range r.Status.Conditions {
+			if strings.Contains(cond.Message, "mappings are not judged") {
+				t.Fatalf("%s: gate reported off although the merged policy is image-only: %+v", name, cond)
+			}
+		}
+	}
+	// The trial rule is left out: its policy says so.
+	if d := condition(writer.reports["trial"], "Degraded"); d == nil || !strings.Contains(d.Message, "tool") {
+		t.Fatalf("trial: %+v", writer.reports["trial"].Status.Conditions)
+	}
+	// A kept non-image allow (enforce, so never left out) still turns the
+	// gate off, and the note says so.
+	deny := CompiledPolicy{Identity: PolicyIdentity{Namespace: "ns", Name: "strict", UID: "strict"}, Revision: "r", Mode: api.ModeEnforce, RootRole: "agent", Exec: api.ExecSection{Default: api.ActionDeny}}
+	tool := deny
+	tool.Identity = PolicyIdentity{Namespace: "ns", Name: "tool", UID: "tool"}
+	tool.Exec.Rules = []api.ExecRule{{Rule: api.Rule{Name: "tool", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/tool"}}}}}
+	note, _ := execMergeStatus([]CompiledPolicy{deny, tool}, "strict")
+	if !strings.Contains(note, "mappings are not judged") {
+		t.Fatalf("kept non-image allow: note %q", note)
+	}
+}
