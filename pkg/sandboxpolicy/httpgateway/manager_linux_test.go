@@ -71,6 +71,9 @@ func newManagerEnv(t *testing.T) *managerEnv {
 	e.env.mu.Unlock()
 	e.mu.Unlock()
 	e.socket = filepath.Join(shortTempDir(t), "lookup.sock")
+	// The first t.TempDir registers its RemoveAll: before the stop below, so it runs after the manager is joined.
+	// Registered later, it raced the running gate round, which republishes a removed active-port file.
+	t.TempDir()
 	// Before the environment's cleanup (cleanups run last first): a test
 	// that fails while the manager runs must not leave its loops running.
 	t.Cleanup(func() {
