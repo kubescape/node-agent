@@ -79,21 +79,42 @@ func TestIdentityDenyDefaultKernel(t *testing.T) {
 	if ok, out := sh("mkdir -p /root/.ssh " + filepath.Dir(token) + " && echo k > /root/.ssh/id_rsa && echo t > " + token); !ok {
 		t.Fatalf("setup: %s", out)
 	}
-	checks := []struct {
+	type check struct {
 		name, cmd string
 		denied    bool
-	}{
-		{"ssh key", "cat /root/.ssh/id_rsa", true},
-		{"imds", "timeout 3 bash -c 'exec 3<>/dev/tcp/169.254.169.254/80'", true},
-		{"environ", "cat /proc/1/environ >/dev/null", true},
-		{"token", "cat " + token, false},
-		{"other file", "cat /etc/hostname", false},
+		// mayFail: the call can fail for another reason when it is not
+		// refused (nothing answers on the IMDS address in the fixture).
+		mayFail bool
 	}
-	// Without a policy none of the reads is refused by the kernel.
-	for _, c := range checks {
-		if _, out := sh(c.cmd); strings.Contains(out, "Operation not permitted") {
-			t.Fatalf("baseline %s: %s", c.name, out)
+	checks := []check{
+		{"ssh key", "cat /root/.ssh/id_rsa", true, false},
+		{"imds", "timeout 3 bash -c 'exec 3<>/dev/tcp/169.254.169.254/80'", true, true},
+		{"environ", "cat /proc/1/environ >/dev/null", true, false},
+		{"token", "cat " + token, false, false},
+		{"other file", "cat /etc/hostname", false, false},
+	}
+	// expect runs c: refused must fail with EPERM; otherwise it must succeed
+	// (or, for mayFail, fail without EPERM).
+	expect := func(t *testing.T, c check, refused bool) {
+		t.Helper()
+		ok, out := sh(c.cmd)
+		eperm := strings.Contains(out, "Operation not permitted")
+		t.Logf("%s: %s -> ok %v %s", c.name, c.cmd, ok, out)
+		switch {
+		case refused && (ok || !eperm):
+			t.Errorf("%s: want EPERM, got ok %v: %s", c.name, ok, out)
+		case !refused && eperm:
+			t.Errorf("%s: refused: %s", c.name, out)
+		case !refused && !ok && !c.mayFail:
+			t.Errorf("%s failed: %s", c.name, out)
 		}
+	}
+	// Without a policy nothing is refused, and every read succeeds.
+	for _, c := range checks {
+		expect(t, c, false)
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 
 	store, err := orasoci.NewFromTar(ctx, os.Getenv("IG_SECTION_IMAGE_ARCHIVE"))
@@ -158,18 +179,8 @@ func TestIdentityDenyDefaultKernel(t *testing.T) {
 				}
 			}
 			for _, c := range checks {
-				if tc.denyToken && c.name == "token" {
-					c.denied = true
-				}
-				ok, out := sh(c.cmd)
-				refused := strings.Contains(out, "Operation not permitted")
-				t.Logf("%s: %s -> ok %v %s", c.name, c.cmd, ok, out)
-				if want := c.denied && mode == api.RuleEnforce; refused != want {
-					t.Errorf("%s: refused %v, want %v (%s)", c.name, refused, want, out)
-				}
-				if !c.denied && !ok && !(tc.denyToken && c.name == "token") {
-					t.Errorf("%s failed: %s", c.name, out)
-				}
+				denied := c.denied || (tc.denyToken && c.name == "token")
+				expect(t, c, denied && mode == api.RuleEnforce)
 			}
 			for name, b := range map[string]sandboxpolicy.Backend{"file": files, "network": network} {
 				if r, err := b.Withdraw(ctx, binding); err != nil || !r.Committed {
