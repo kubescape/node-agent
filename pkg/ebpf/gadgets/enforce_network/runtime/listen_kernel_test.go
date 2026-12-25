@@ -166,8 +166,14 @@ func TestListenKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept = f.acceptLater(t, f.id, "0.0.0.0", 18084)
-	f.expect(t, f.id, "tcp4-listen", "0.0.0.0", 18080, "OK")
+	// Only denies are reported: a bind verdict on 18080 from here on is the
+	// Audit would-deny of the TCP bind.
+	f.mu.Lock()
+	delete(f.ports, 3)
+	f.mu.Unlock()
 	f.expect(t, f.id, "tcp4-bind", "0.0.0.0", 18080, "OK")
+	f.waitPort(t, 3, [2]uint16{0, 18080})
+	f.expect(t, f.id, "tcp4-listen", "0.0.0.0", 18080, "OK")
 	f.expect(t, f.id, "udp4-bind", "0.0.0.0", 5353, "OK")
 	if got := accept(); got != "OK" {
 		t.Errorf("accept under audit = %s, want OK", got)
@@ -188,4 +194,19 @@ func (f *kernelFixture) waitHook(t *testing.T, hook uint32) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Errorf("no verdict event of hook %d", hook)
+}
+
+// waitPort waits for a verdict event of one hook with the [dst, local] ports.
+func (f *kernelFixture) waitPort(t *testing.T, hook uint32, ports [2]uint16) {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		f.mu.Lock()
+		ok := slices.Contains(f.ports[hook], ports)
+		f.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Errorf("no hook %d verdict with ports %v", hook, ports)
 }
