@@ -619,6 +619,9 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		f.expect(t, f.id, "tcp4", "192.0.2.1", 80, kernel[denied[0]])
 	})
 	t.Run("docker run under default deny", func(t *testing.T) {
+		if os.Getenv("NETWORK_LOCAL_CGROUPS") == "1" {
+			t.Skip("docker run needs the Docker fixture, not NETWORK_LOCAL_CGROUPS")
+		}
 		parent, image := os.Getenv("NETWORK_PARENT_CGROUP"), os.Getenv("NETWORK_RUN_IMAGE")
 		if parent == "" || image == "" {
 			t.Skip("NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")
