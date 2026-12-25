@@ -898,7 +898,7 @@ var messageDigits = regexp.MustCompile(`[0-9]+`)
 var identityMessageConditions = map[string]bool{"ActiveRevision": true, "AdoptedLastGood": true}
 
 // statusWriteDue reports whether next must replace the stored status: on any
-// change other than lastReported, condition-message numbers and the http bypass list, when the
+// change other than lastReported, condition-message numbers, the http bypass list and fail-open windows, when the
 // stored report is a heartbeat old, when only message numbers changed and the
 // stored report is StatusCountCoalesce old, or when the stored lastReported is
 // missing or ahead of next (a clock step).
@@ -912,10 +912,13 @@ func statusWriteDue(stored, next *api.NodeStatus) bool {
 	}
 	a, b := stored.DeepCopy(), next.DeepCopy()
 	a.LastReported, b.LastReported = metav1.Time{}, metav1.Time{}
-	// Bypass counts ride on the next write: alone they never cause one.
+	// Bypass counts and fail-open windows ride on the next write: alone they
+	// never cause one. A window changes with the gate, which does; and an API
+	// server with an older definition prunes the windows, which must not make
+	// every refresh write.
 	for _, s := range []*api.NodeStatus{a, b} {
 		if s.HTTP != nil {
-			s.HTTP.Bypass, s.HTTP.BypassDropped = nil, 0
+			s.HTTP.Bypass, s.HTTP.BypassDropped, s.HTTP.FailOpenWindows = nil, 0, nil
 		}
 	}
 	if equality.Semantic.DeepEqual(a, b) {

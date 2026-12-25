@@ -12,9 +12,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // Paths of the gateway's health listener. Each is answered by a different
@@ -324,7 +327,20 @@ type GateStatus struct {
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
 	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
+	// Windows are the latest fail-open windows, oldest first, at most
+	// MaxGateWindows. The last one has no ClosedAt while State is not
+	// GateRedirecting.
+	Windows []GateWindow
 }
+
+// GateWindow is one time the gate left GateRedirecting: from when it opened
+// to when it published GateRedirecting again (zero while open).
+type GateWindow struct {
+	OpenedAt, ClosedAt time.Time
+}
+
+// MaxGateWindows bounds the windows the gate keeps: as many as the status holds.
+const MaxGateWindows = api.MaxStatusFailOpenWindows
 
 // HealthGate turns the gateway's health into the gate value of each binding.
 //
@@ -415,6 +431,8 @@ type HealthGate struct {
 	lapsed bool
 	// renewed: this process has renewed the lease once (and so adopted a pending recovery).
 	renewed bool
+	// windows are the latest fail-open windows, oldest first (setState).
+	windows []GateWindow
 }
 
 // NewHealthGate returns a gate. pods returns the bound pods of the last
@@ -434,7 +452,18 @@ func NewHealthGate(cfg GateConfig, maps GateMaps, kill Killer, pods func() []Pod
 // Call it before the gate runs.
 func (g *HealthGate) SetRowLock(rows *sync.Mutex) { g.rows = rows }
 
+// setState publishes state and records the window it opens or closes, so a
+// window shorter than a status sync is still reported.
 func (g *HealthGate) setState(state Gate) {
+	switch open := len(g.windows) > 0 && g.windows[len(g.windows)-1].ClosedAt.IsZero(); {
+	case state != GateRedirecting && !open:
+		g.windows = append(g.windows, GateWindow{OpenedAt: g.now()})
+		if len(g.windows) > MaxGateWindows {
+			g.windows = slices.Delete(g.windows, 0, len(g.windows)-MaxGateWindows)
+		}
+	case state == GateRedirecting && open:
+		g.windows[len(g.windows)-1].ClosedAt = g.now()
+	}
 	g.state = state
 	g.published.Store(uint32(state))
 }
@@ -483,7 +512,8 @@ func (g *HealthGate) status() GateStatus {
 	for uid, n := range g.bypass {
 		bypass[uid] = n
 	}
-	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PreAttachBypass: bypass}
+	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PreAttachBypass: bypass,
+		Windows: slices.Clone(g.windows)}
 }
 
 // Observe takes one round of probes through the state machine.
@@ -502,7 +532,7 @@ func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) e
 	g.mu.Unlock()
 	if g.OnChange != nil && (before.State != after.State || before.Unhealthy != after.Unhealthy ||
 		before.NodeControllerDegraded != after.NodeControllerDegraded || before.RootFingerprint != after.RootFingerprint ||
-		len(before.PreAttachBypass) != len(after.PreAttachBypass)) {
+		len(before.PreAttachBypass) != len(after.PreAttachBypass) || !slices.Equal(before.Windows, after.Windows)) {
 		g.OnChange()
 	}
 	return err

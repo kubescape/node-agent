@@ -187,6 +187,40 @@ func TestDynamicStatusWriterCarriesBypassOnNextWrite(t *testing.T) {
 	}
 }
 
+// Fail-open windows alone never cause a write: they go out with the gate change
+// that comes with them. A store that prunes them (an older CRD) does not make
+// every refresh write.
+func TestDynamicStatusWriterCarriesWindowsWithTheGate(t *testing.T) {
+	h := newStatusWriteHarness(t)
+	h.report.Status.HTTP = &api.HTTPNodeStatus{BoundPods: 1, Gate: api.HTTPGateRedirecting}
+	if !h.writeAt(0) {
+		t.Fatal("first report not written")
+	}
+	opened := metav1.NewTime(h.start.Add(time.Second))
+	h.report.Status.HTTP.FailOpenWindows = []api.HTTPFailOpenWindow{{OpenedAt: opened}}
+	h.report.Status.HTTP.Gate = api.HTTPGateFailingOpen
+	if !h.writeAt(2 * time.Second) {
+		t.Fatal("gate change not written")
+	}
+	closed := metav1.NewTime(h.start.Add(time.Minute))
+	h.report.Status.HTTP.FailOpenWindows[0].ClosedAt = &closed
+	h.report.Status.HTTP.Gate = api.HTTPGateRedirecting
+	if !h.writeAt(time.Minute + time.Second) {
+		t.Fatal("gate change not written")
+	}
+	if got := h.read().Status.HTTP.FailOpenWindows; len(got) != 1 || got[0].ClosedAt == nil || !got[0].ClosedAt.Equal(&closed) {
+		t.Fatalf("stored windows %+v", got)
+	}
+	// Pruned by the API server: the stored report has none; the report has one.
+	next := h.read().Status.DeepCopy()
+	stored := next.DeepCopy()
+	stored.HTTP.FailOpenWindows = nil
+	next.LastReported = metav1.NewTime(stored.LastReported.Add(5 * time.Second))
+	if statusWriteDue(stored, next) {
+		t.Fatal("windows the store pruned make a write due")
+	}
+}
+
 // A stored lastReported in the future (clock step) does not stop the writes.
 func TestDynamicStatusWriterWritesWhenStoredReportIsAhead(t *testing.T) {
 	h := newStatusWriteHarness(t)
