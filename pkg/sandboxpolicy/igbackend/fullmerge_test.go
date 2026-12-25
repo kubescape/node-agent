@@ -19,7 +19,9 @@ import (
 
 // TestMergeFullMatchesMultiPolicyEvaluator is the merge's proof: for random
 // sets of 2-4 exec policies (random modes, defaults and up to three rules over
-// three paths, plus the generated loader denies), IG's reference evaluator
+// three paths, plus the generated loader denies; about one in six a sources
+// policy with only Compile's placeholder rule, judged by the reference as no
+// rule, also for a file written at its path), IG's reference evaluator
 // judges every path both with the policies as IG's multi-policy merge
 // (fullpolicy.Compile of every policy: merge contract rules 1-5) and with the
 // one merged policy the shared engine binds (mergeFull). The merged policy
@@ -40,10 +42,31 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 	ruleModes := []api.RuleMode{"", api.RuleAudit, api.RuleEnforce}
 	actions := []api.Action{api.ActionAllow, api.ActionDeny}
 	yes := true
-	var checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver int
+	// Sources policies whose profiles resolve no exec rule: Compile gives
+	// them the placeholder allow, which on its own changes no decision.
+	placeholder := map[api.PolicyMode]sandboxpolicy.CompiledPolicy{}
+	for _, m := range modes {
+		spec := api.PolicySpec{Containers: []string{"*"}, Mode: m, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+		p, err := sandboxpolicy.Compile(context.Background(), sandboxpolicy.PolicyIdentity{UID: "placeholder"}, spec, api.PolicyClasses{}, sandboxpolicy.Binding{Namespace: "ns", ContainerName: "app"}, noExecs{})
+		if err != nil || len(p.Exec.Rules) != 1 || !p.ExecPlaceholder(p.Exec.Rules[0].Name) {
+			t.Fatalf("placeholder policy: %+v %v", p.Exec, err)
+		}
+		p.RootRole = "root"
+		placeholder[m] = p
+	}
+	placeholderPath := placeholder[api.ModeAudit].Exec.Rules[0].Target.Path[0]
+	facts = append(facts, placeholderPath)
+	var checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver, placeholders int
 	for iter := 0; iter < 20000; iter++ {
 		var policies []sandboxpolicy.CompiledPolicy
 		for i, n := 0, 2+rng.Intn(3); i < n; i++ {
+			if rng.Intn(6) == 0 {
+				p := placeholder[modes[rng.Intn(2)]]
+				p.Identity.UID, p.Revision = types.UID(fmt.Sprintf("uid-%d", i)), fmt.Sprintf("r-uid-%d", i)
+				policies = append(policies, p)
+				placeholders++
+				continue
+			}
 			var rules []api.ExecRule
 			for j := rng.Intn(4); j > 0; j-- {
 				rules = append(rules, rule5Rule(fmt.Sprintf("r%d", j), actions[rng.Intn(2)], ruleModes[rng.Intn(3)], paths[rng.Intn(3)]))
@@ -61,6 +84,11 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The reference judges the placeholder as what it means: no
+			// rule (the policy has no default either, so no decision). As
+			// an allow of the union it would lift another policy's default
+			// deny for that path, the fail-open the merge must not have.
+			fp.Rules = slices.DeleteFunc(fp.Rules, func(r fullpolicy.Rule) bool { return p.ExecPlaceholder(r.Name) })
 			multi = append(multi, fp)
 		}
 		multiProg, err := fullpolicy.Compile(multi)
@@ -88,8 +116,15 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 			inexact++
 		}
 		over := false
+		no := false
+		cases := make([]fullpolicy.Facts, 0, len(facts)+1)
 		for _, path := range facts {
-			f := fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"}
+			cases = append(cases, fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		}
+		// A file written at the placeholder path (not from the image).
+		cases = append(cases, fullpolicy.Facts{TargetPath: placeholderPath, TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		for _, f := range cases {
+			path := f.TargetPath
 			want, err := multiProg.Evaluate(f)
 			if err != nil {
 				t.Fatal(err)
@@ -121,7 +156,10 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 	if underBlocks != 0 || checked == 0 || inexact == 0 || overBlocks == 0 || flaggedOver == 0 || reachedOver == 0 {
 		t.Fatalf("checked %d, inexact plans %d, under-blocks %d, over-blocks %d (%d flagged plans, %d reached)", checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver)
 	}
-	t.Logf("checked %d decisions, %d inexact plans, %d over-blocks in %d of %d flagged plans", checked, inexact, overBlocks, reachedOver, flaggedOver)
+	if placeholders == 0 {
+		t.Fatal("no placeholder policy generated")
+	}
+	t.Logf("checked %d decisions, %d inexact plans, %d under-blocks, %d over-blocks in %d of %d flagged plans, %d placeholder policies", checked, inexact, underBlocks, overBlocks, reachedOver, flaggedOver, placeholders)
 }
 
 // An over-block report needs every enforce default-deny policy (two or more)
@@ -503,5 +541,53 @@ func TestSharedEngineRefusedMergeKeepsLastGood(t *testing.T) {
 	}
 	if len(f.node.sessions) != 1 || session.withdrawn || len(session.inputs) != inputs || session.route != route || session.inputs[inputs-1].Source.ID != "uid-a" {
 		t.Fatalf("last-good route not kept: sessions %d withdrawn %v inputs %d/%d route %d/%d", len(f.node.sessions), session.withdrawn, len(session.inputs), inputs, session.route, route)
+	}
+}
+
+// A file written at the placeholder path in a container whose merged route
+// has a sources placeholder policy and a default-deny policy: on a Strict
+// route its exec is denied (blocked); on an Audit route it gets a would-deny
+// verdict and runs. Before the fix both ran with an allow of the
+// placeholder rule.
+func TestMergedPlaceholderPathDecision(t *testing.T) {
+	yes, no := true, false
+	for _, mode := range []api.PolicyMode{api.ModeEnforce, api.ModeAudit} {
+		spec := api.PolicySpec{Containers: []string{"*"}, Mode: mode, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+		sources, err := sandboxpolicy.Compile(context.Background(), sandboxpolicy.PolicyIdentity{UID: "uid-s"}, spec, api.PolicyClasses{}, sandboxpolicy.Binding{Namespace: "ns", ContainerName: "app"}, noExecs{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources.RootRole = "root"
+		deny := rule5Policy("uid-a", mode, api.ActionDeny, nil, rule5Rule("tool", "allow", "", "/bin/tool"))
+		plan := sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{deny, sources}}
+		merged, _, err := mergeFull(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		object, err := fullpolicy.CompileSharedPolicy(merged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if class, err := object.ExecutionClass(); err != nil || (class == 2) != (mode == api.ModeEnforce) {
+			t.Fatalf("%s: class %d %v", mode, class, err)
+		}
+		prog, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := prog.Evaluate(fullpolicy.Facts{TargetPath: sources.Exec.Rules[0].Target.Path[0], TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case api.ModeEnforce:
+			if d.Action != fullpolicy.Deny || !d.Block {
+				t.Fatalf("Strict route: %+v, want a blocking deny", d)
+			}
+		case api.ModeAudit:
+			if d.Action != fullpolicy.Deny || d.Mode != fullpolicy.Audit || d.Block {
+				t.Fatalf("Audit route: %+v, want a would-deny that runs", d)
+			}
+		}
 	}
 }
