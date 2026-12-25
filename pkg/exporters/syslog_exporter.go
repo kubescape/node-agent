@@ -369,13 +369,18 @@ func encodeSyslogValue(s string) (string, string) {
 // syslogAppName makes s valid as an RFC 5424 APP-NAME: at most 48 printable ASCII
 // characters without spaces. The full name is in the structured data.
 func syslogAppName(s string) string {
-	s = strings.Map(func(r rune) rune {
+	s = syslogPrintable(s)
+	return s[:min(len(s), 48)]
+}
+
+// syslogPrintable replaces the characters that RFC 5424 does not allow in a header field.
+func syslogPrintable(s string) string {
+	return strings.Map(func(r rune) rune {
 		if r < '!' || r > '~' {
 			return '_'
 		}
 		return r
 	}, s)
-	return s[:min(len(s), 48)]
 }
 
 func (se *SyslogExporter) hasRawConn() bool {
@@ -406,6 +411,7 @@ func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
 		// An alert about the host has no pod. Name the sender, as log/syslog did.
 		message.Hostname, _ = os.Hostname()
 	}
+	message.Hostname = syslogPrintable(message.Hostname)
 	payload, err := se.marshalRFC5424(message)
 	if err != nil {
 		return err

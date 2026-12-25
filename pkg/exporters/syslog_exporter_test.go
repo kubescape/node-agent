@@ -936,3 +936,18 @@ func TestSyslogExporter_AlertWithoutPodHasHostname(t *testing.T) {
 		assert.Equal(t, hostname, got.Hostname, alert)
 	}
 }
+
+// The library refuses a record with an invalid host name, and the alert would be lost.
+func TestSyslogExporter_InvalidHostname(t *testing.T) {
+	address, receive := receiveSyslogRecords(t, "udp")
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(address)
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{PodName: "my node"},
+	})
+	var got rfc5424.Message
+	require.NoError(t, got.UnmarshalBinary(receive()))
+	assert.Equal(t, "my_node", got.Hostname)
+}
