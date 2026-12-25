@@ -37,7 +37,7 @@ func TestBirthTimeStaysWithTheDirectory(t *testing.T) {
 	readBirthTime := func(path string) time.Time {
 		handle, err := os.Open(path)
 		require.NoError(t, err)
-		defer handle.Close()
+		defer func() { assert.NoError(t, handle.Close()) }()
 		return birthTime(handle)
 	}
 	first := readBirthTime(dir)
@@ -62,7 +62,7 @@ func TestBirthTimeStaysWithOpenedSnapshotObject(t *testing.T) {
 	require.NoError(t, os.Mkdir(path, 0700))
 	handle, err := os.OpenFile(path, unix.O_PATH|unix.O_NOFOLLOW, 0)
 	require.NoError(t, err)
-	defer handle.Close()
+	defer func() { assert.NoError(t, handle.Close()) }()
 	first := birthTime(handle)
 	if first.IsZero() {
 		t.Skip("the filesystem of the test directory has no birth time")

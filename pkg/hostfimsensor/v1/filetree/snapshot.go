@@ -130,7 +130,7 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 		sm.keepLast(fmt.Errorf("open %s: %w", path, err), tree, parentNode, lastNode)
 		return nil
 	}
-	defer handle.Close()
+	defer func() { _ = handle.Close() }()
 	info, err := handle.Stat()
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", path, err)
@@ -191,7 +191,7 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 			return nil
 		}
 		entries, err := dir.Readdirnames(-1)
-		dir.Close()
+		_ = dir.Close()
 		if err != nil {
 			var lastChildren []*FileNode
 			if lastNode != nil {

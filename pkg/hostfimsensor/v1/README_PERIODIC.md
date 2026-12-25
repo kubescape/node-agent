@@ -14,7 +14,7 @@ The periodic scanner backend periodically scans directories at configurable inte
 - **Configurable Limits**: Maximum scan depth, file size limits, and snapshot node count limits
 - **Pattern-based Exclusions**: Glob patterns to exclude temporary or system files
 - **Symlink Handling**: Optional symlink following with configurable behavior
-- **Memory Management**: Automatic cleanup when snapshot limits are exceeded
+- The scanner retains the last accepted snapshot when a scan exceeds `MaxSnapshotNodes`.
 
 ## Architecture
 
@@ -96,9 +96,16 @@ loop or a target with a non-directory prefix is skipped; a loop at the
 configured root is an error. If the initial scan cannot inspect a configured
 root, the periodic sensor reports an error when starting.
 
-File hashes use the sampled object identity, size, modification time and
-status-change time. The comparison reduces stale hashes but cannot make a
-file that is being written into an atomic snapshot.
+The scanner holds an open directory descriptor for each level of the active
+path. If the process runs out of descriptors, the scan fails for that root.
+Reduce `MaxScanDepth` or increase the process file descriptor limit if this
+happens repeatedly.
+
+The scanner checks the file identity, size, modification time and status-change
+time before returning a hash. Even a metadata-only change can make that check
+fail. The scanner still generates the event with an empty hash. A later scan
+with no changes does not resend the event. These checks reduce stale hashes
+but cannot guarantee an atomic snapshot during a write.
 
 #### PathConfig
 

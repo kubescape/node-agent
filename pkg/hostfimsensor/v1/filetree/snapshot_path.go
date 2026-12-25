@@ -53,13 +53,13 @@ func openSnapshotPath(path string, flags int, follow bool) (*os.File, error) {
 				err = &os.PathError{Op: "openat", Path: part, Err: os.ErrNotExist}
 			}
 		}
-		parent.Close()
+		_ = parent.Close()
 		if err != nil {
 			return nil, err
 		}
 		parent = next
 	}
-	defer parent.Close()
+	defer func() { _ = parent.Close() }()
 	return openSnapshotAt(int(parent.Fd()), name, flags, false)
 }
 
@@ -96,21 +96,21 @@ func openSnapshotHash(node *FileNode) (*os.File, error) {
 			next, err = openSnapshotPath(expected.Path, flags, expected.followSymlinks)
 		} else {
 			next, err = openSnapshotAt(int(opened.Fd()), expected.Name, flags, expected.followSymlinks)
-			opened.Close()
+			_ = opened.Close()
 		}
 		if err != nil {
 			return nil, err
 		}
 		info, err := next.Stat()
 		if err != nil {
-			next.Close()
+			_ = next.Close()
 			return nil, err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || stat.Ino != expected.Inode || uint64(stat.Dev) != expected.Device ||
 			(i == len(ancestors)-1 && (!info.Mode().IsRegular() || info.Size() != expected.Size ||
 				!info.ModTime().Equal(expected.Mtime) || !time.Unix(stat.Ctim.Unix()).Equal(expected.hashCtime))) {
-			next.Close()
+			_ = next.Close()
 			return nil, fmt.Errorf("snapshot changed at %s", expected.Path)
 		}
 		opened = next

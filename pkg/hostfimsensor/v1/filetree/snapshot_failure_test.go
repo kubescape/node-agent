@@ -187,3 +187,31 @@ func TestSnapshotHashRejectsRestoredMtime(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	require.Empty(t, comparator.convertChangeToFimEvent(event, "").GetFileHash())
 }
+
+func TestSnapshotStatusChangeKeepsEventWithoutHash(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file")
+	require.NoError(t, os.WriteFile(path, []byte("unchanged"), 0600))
+	sm := NewSnapshotManager(100, SnapshotConfig{MaxScanDepth: 3, MaxFileSize: 1024})
+	tree, err := sm.CreateSnapshot(root)
+	require.NoError(t, err)
+	node := tree.FindNode("file")
+	require.NotNil(t, node)
+	comparator := NewTreeComparator()
+	changes := []*FileChange{{Type: ChangeTypeCreate, NewNode: node}}
+	events := comparator.ConvertToFimEvents(changes, "")
+	require.Len(t, events, 1)
+	require.NotEmpty(t, events[0].GetFileHash())
+
+	// Model a status-only change between sampling and hashing, without
+	// depending on the filesystem clock or changing the file's contents.
+	node.hashCtime = node.hashCtime.Add(-time.Second)
+	events = comparator.ConvertToFimEvents(changes, "")
+	require.Len(t, events, 1)
+	require.Equal(t, path, events[0].GetPath())
+	require.Empty(t, events[0].GetFileHash())
+
+	next, err := sm.CreateSnapshot(root)
+	require.NoError(t, err)
+	require.Empty(t, comparator.CompareSnapshots(tree, next), "an unchanged scan does not replay the event")
+}

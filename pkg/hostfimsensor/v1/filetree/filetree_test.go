@@ -194,7 +194,7 @@ func TestSnapshotDescendsFromOpenedDirectory(t *testing.T) {
 	require.NoError(t, os.WriteFile(child, []byte("old"), 0600))
 	dir, err := os.Open(root)
 	require.NoError(t, err)
-	defer dir.Close()
+	defer func() { assert.NoError(t, dir.Close()) }()
 
 	other := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(other, "file"), []byte("replacement"), 0600))
