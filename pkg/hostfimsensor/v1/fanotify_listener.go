@@ -75,7 +75,7 @@ func (l *fanotifyListener) location() string {
 	}
 	if !l.moved {
 		l.moved = true
-		logger.L().Warning("FIM path was renamed, replaced or deleted. What is at the path now is not monitored until node-agent restarts",
+		logger.L().Warning("FIM watched object was renamed, replaced or deleted; checking the configured path",
 			helpers.String("path", l.path), helpers.String("watched", current))
 	}
 	return current
