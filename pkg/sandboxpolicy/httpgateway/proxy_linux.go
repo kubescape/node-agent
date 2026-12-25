@@ -567,16 +567,26 @@ func (r *Redirect) ProxyStats() (ProxyStats, error) {
 	return out, nil
 }
 
-// attachAppeared attaches the gateway pod programs to each path that exists now, and returns those paths. It does
-// nothing when gen is not the latest replacement: a later refresh may have dropped a path (a pod that no longer
-// matches the selector), and its programs must not come back.
+// attachAppeared attaches the gateway pod programs to each path that exists now, and returns those paths. When gen
+// is not the latest replacement it attaches nothing (a later refresh may have dropped a path, a pod that no longer
+// matches the selector, and its programs must not come back) and returns only the paths that still have them all.
 func (r *Redirect) attachAppeared(paths []string, gen uint64) ([]string, error) {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
-	if gen != r.proxyGen {
-		return nil, nil
-	}
 	var out []string
+	if gen != r.proxyGen {
+		for _, p := range paths {
+			f, id, err := r.openProxyCgroup(p)
+			if err != nil {
+				continue
+			}
+			_ = f.Close()
+			if len(r.proxyLinks[id]) == len(proxyAttachments) {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}
 	for _, p := range paths {
 		if _, err := r.attachProxy(p); errors.Is(err, errCgroupMissing) {
 			continue
