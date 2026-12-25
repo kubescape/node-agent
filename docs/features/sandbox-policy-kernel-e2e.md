@@ -15,7 +15,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
-| `TestExecMultiPolicyE2EKernel` | SUB-10872: one exec policy binds alone, then a second one (Strict) is added: both bind as one merged route, both enforced, verdicts name the deciding policy and rule; with `IG_EXEC_E2E_MODE=audit` for the first policy, adding the Strict one is the live Audit to Strict switch of the merged plan. Removing the Strict one republishes the other in place with no gap (births loops); in audit mode that removal is refused and the last-good merged route stays. A third policy merges under the route's ID. Passed in both modes on 6.12.113 (containerd, product image of IG `b41c5a4a7e9d`) |
+| `TestExecMultiPolicyE2EKernel` | SUB-10872: one exec policy binds alone, then a second one (Strict) is added: both bind as one merged route, both enforced, verdicts name the deciding policy and rule; with `IG_EXEC_E2E_MODE=audit` for the first policy, adding the Strict one is the live Audit to Strict switch of the merged plan. Removing the Strict one republishes the other in place with no gap (births loops); in audit mode that removal is refused and the last-good merged route stays. A third policy merges under the route's ID. Passed in both modes on 6.12.113 (containerd, product image of IG `99c2cf810d12`) |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -141,17 +141,18 @@ The test creates and removes its pod (`slot-multi`). `IG_EXEC_E2E_MODE` is the m
 policy b, which binds first; policies a and c are `enforce`. In audit mode, adding a
 is retried as `switchToStrict` while the census refusal can clear.
 
-Results on 6.12.113 (containerd, product image of IG `b41c5a4a7e9d`), both pass:
+Results on 6.12.113 (containerd, product image of IG `99c2cf810d12`), both pass:
 
 | Mode | Adding a to b | Removing a (births across it) | Adding c |
 | --- | --- | --- | --- |
-| `enforce` | in place, both Ready; x denied by b/b-deny-x, y by a/a-deny-y | b republished in place, Ready; 1689 births: 0 x births ran (16 refused, 16 deny verdicts of b); 892 y births failed, each a deny verdict of a/a-deny-y before the removal committed (892 verdicts), the rest ran | both Ready; y denied by c/c-deny-y |
-| `audit` | live Audit to Strict switch on the first refresh, both Ready; x would-deny by b, y denied by a | refused (Strict to Audit of a merged route), b not Ready; the last-good route still denies y as a: all 1733 y births failed, 1733 deny verdicts of a/a-deny-y; 16 x births ran, 16 would-deny verdicts of b | both Ready; y denied by c/c-deny-y |
+| `enforce` | in place, both Ready; x denied by b/b-deny-x, y by a/a-deny-y | b republished in place, Ready; 1723 births: 0 x births ran (16 refused, 16 deny verdicts of b); 892 y births failed, each a deny verdict of a/a-deny-y before the removal committed (892 verdicts), the rest ran | both Ready; y denied by c/c-deny-y |
+| `audit` | live Audit to Strict switch on the first refresh, both Ready; x would-deny by b, y denied by a | refused (Strict to Audit of a merged route), b not Ready; the last-good route still denies y as a: all 1788 y births failed, 1788 deny verdicts of a/a-deny-y; 0 x births refused, 16 ran, 16 would-deny verdicts of b | both Ready; y denied by c/c-deny-y |
 
 The births counts are asserted: each failed y birth (`births` "allowed path
 failures") must be a deny verdict of a/a-deny-y and each x birth a verdict of
-b/b-deny-x, with equal counts and no verdict of another policy or rule; in
-enforce mode y must run again after the removal.
+b/b-deny-x (a deny in enforce mode, a would-deny in audit mode), with equal
+counts and no verdict of another policy or rule; in enforce mode y must run
+again after the removal, in audit mode no x birth is refused.
 
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 
