@@ -1017,7 +1017,9 @@ listed on the node. A gateway pod with no container started yet (none running,
 terminated or restarted) whose cgroup does not exist yet holds no process, so
 it does not count the gateway as down. The reconcile skips it, and each probe
 checks for its cgroup and attaches the limit as soon as it exists, before it
-answers. Without this exception, a probe in that moment of a blue/green handoff
+answers. A probe attaches only for the latest reconcile: a probe that read an
+older result does not attach to a pod that a later reconcile dropped (for
+example, a pod that no longer matches the selector). Without this exception, a probe in that moment of a blue/green handoff
 failed the node open for `HealthyFor`, while the old pod still served; the
 recovery then closed the streams opened direct meanwhile. The handoff does not
 move to such a pod until its limit is attached. A missing cgroup of a pod with
