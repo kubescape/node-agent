@@ -402,6 +402,10 @@ func (se *SyslogExporter) effectiveReconnectCooldown() time.Duration {
 // which would put its own legacy syslog header in front of the record. Each alert
 // may reconnect: a cooldown would drop alerts after the receiver is back.
 func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
+	if message.Hostname == "" {
+		// An alert about the host has no pod. Name the sender, as log/syslog did.
+		message.Hostname, _ = os.Hostname()
+	}
 	payload, err := se.marshalRFC5424(message)
 	if err != nil {
 		return err

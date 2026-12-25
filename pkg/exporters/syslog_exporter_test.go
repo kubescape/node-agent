@@ -918,3 +918,21 @@ func TestSyslogExporter_FileAlertAfterFailedAlert(t *testing.T) {
 		t.Fatal("file alert was not sent")
 	}
 }
+
+// An alert about the host has no pod, but the collector must still see where it comes from.
+func TestSyslogExporter_AlertWithoutPodHasHostname(t *testing.T) {
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+	address, receive := receiveSyslogRecords(t, "udp")
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(address)
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	for _, alert := range []string{"rule", "malware"} {
+		var got rfc5424.Message
+		require.NoError(t, got.UnmarshalBinary(receive()))
+		assert.Equal(t, hostname, got.Hostname, alert)
+	}
+}
