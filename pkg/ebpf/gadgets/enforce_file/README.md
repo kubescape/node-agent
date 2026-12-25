@@ -228,16 +228,23 @@ parent's host pid in `target_tgid`. An open of `/proc/<pid>/mem` that the
 gadget denies fails with `EACCES` (procfs maps the error), the other ways
 with `EPERM`. A Strict structural fault (no policy in the slot, a task
 outside the scope) denies, as at every hook; an Audit one allows and
-reports. The two hooks are one optional unit: on a kernel where
-`ptrace_access_check` does not have two arguments or `ptrace_traceme` one,
-the gadget starts without attaching `ig_file_ptrace` and `ig_file_traceme`
-(Inspektor Gadget's `gadget_program_disabled`), every other hook keeps
-enforcing, and `runtime.ProcessMemoryUnavailable` says why, so the owner
-reports the processMemory rules as not enforced. Both hooks are in every
-kernel the gadget accepts (6.12 and later); a kernel without
-`bpf_lsm_ptrace_access_check` or `bpf_lsm_ptrace_traceme`, or one where a
-hook has fewer arguments, would refuse the program at load, so the gadget
-would not start there. Kernel tests `TestGadgetProcessMemory`,
+reports. The two hooks are one optional unit, but only for the attach:
+`gadget_program_disabled` (Inspektor Gadget) skips the attach, and the
+programs are still loaded. When `runtime.ProcessMemoryUnavailable` reports a
+mismatch, the gadget sets it for `ig_file_ptrace` and `ig_file_traceme`.
+- Both hooks exist and one has more arguments than the program handles: both
+  programs load, the gadget starts without attaching them, every other hook
+  keeps enforcing, and the owner reports the processMemory rules as not
+  enforced.
+- A hook is missing (`bpf_lsm_ptrace_access_check` or
+  `bpf_lsm_ptrace_traceme`) or has fewer arguments: the program does not
+  load (no attach target, or the read of `ret` is past the hook's
+  arguments), so the whole gadget does not start and no file rule is
+  enforced; the start error reaches the owner and the policy status.
+
+Both hooks have the expected arguments in every kernel the gadget accepts
+(6.12 and later). `TestGadgetProcessMemoryHookUnavailable` covers the first
+case only (the mismatch is forced; the programs load). Kernel tests `TestGadgetProcessMemory`,
 `TestGadgetProcessMemoryStrictFault`, `TestGadgetProcessMemoryHookUnavailable`
 and `TestGadgetProcessMemoryEarlierBPFDeny` (6.12 and 6.18).
 

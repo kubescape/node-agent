@@ -4401,13 +4401,21 @@ rule's own name, action, mode and origin:
   `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
   rule lifts its whole target, the memory reads included. Audit records each
   way as a verdict (hook `file_open`, `ptrace` with the target's host pid in
-  `TargetPID`, or `ptrace_traceme` with the parent's) and blocks none. On a
-  kernel where the gadget cannot use the `ptrace_access_check` or the
-  `ptrace_traceme` hook, the file gadget starts without both programs and
-  keeps enforcing everything else, the environ opens included. Each envRead rule with no effective `except` then gets a
-  `FileNotEnforced` note that names envRead memory access. Such a rule in an
-  enforce deny is also degraded (reason `envread-memory-unavailable`), and
-  the policy is not ready (`NotEnforceable`). A rule that an effective
+  `TargetPID`, or `ptrace_traceme` with the parent's) and blocks none. The
+  file gadget loads both memory programs on every kernel and attaches them
+  only when both hooks have the argument counts the programs handle. When
+  both hooks exist but one has more arguments, both programs still load:
+  the file gadget starts without attaching them and keeps enforcing
+  everything else, the environ opens included. When a hook is missing or
+  has fewer arguments, the programs do not load, so the file gadget does not
+  start: no file rule is enforced, the environ opens included, and the
+  policy is not ready (Ready=False with the start error). Every kernel the
+  gadget accepts (6.12 and later) has both hooks with the expected
+  arguments. In either case each envRead rule with no effective `except`
+  gets a `FileNotEnforced` note that names envRead memory access. Such a
+  rule in an enforce deny is also degraded (reason
+  `envread-memory-unavailable`), and the policy is not ready
+  (`NotEnforceable`). A rule that an effective
   `except` lifts judges no memory read on any kernel, so it gets neither. An audit envRead rule keeps recording the environ
   opens.
 

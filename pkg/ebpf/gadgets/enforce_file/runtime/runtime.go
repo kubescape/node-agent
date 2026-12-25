@@ -41,8 +41,9 @@ type ContainerIdentity = enforcement.ContainerIdentity
 // Hooks lists the int LSM hooks with their argument count (without `ret`).
 // Each program reads the previous verdict, `ret`, right after them, so the
 // counts must match the running kernel: a mismatch refuses the gadget, except
-// for ptrace_access_check and ptrace_traceme, whose programs are then not
-// attached (memory.go).
+// for ptrace_access_check and ptrace_traceme, whose programs are then loaded
+// but not attached (memory.go; a missing hook or fewer arguments still fails
+// the load).
 var Hooks = map[string]int{
 	"file_open": 1, "path_truncate": 1, "path_chmod": 2, "path_chown": 3,
 	"inode_setxattr": 6, "inode_removexattr": 3, "inode_set_acl": 4, "inode_remove_acl": 3,

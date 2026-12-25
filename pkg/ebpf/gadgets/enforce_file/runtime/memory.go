@@ -15,10 +15,12 @@ import (
 
 // The processMemory rules have two programs: ig_file_ptrace on
 // ptrace_access_check and ig_file_traceme on ptrace_traceme. They are one
-// optional unit: on a kernel where either hook does not match Hooks, the
-// gadget starts without attaching either (the other hooks keep enforcing)
-// and the owner reports the processMemory rules as not enforced
-// (ProcessMemoryUnavailable).
+// optional unit for the attach: on a kernel where either hook does not match
+// Hooks, neither is attached and the owner reports the processMemory rules
+// as not enforced (ProcessMemoryUnavailable). Both are still loaded, so the
+// other hooks keep enforcing only when the programs load: a hook with more
+// arguments. A missing hook, or one with fewer arguments, fails the load and
+// the gadget does not start.
 var memoryPrograms = map[string]string{
 	"ig_file_ptrace":  "ptrace_access_check",
 	"ig_file_traceme": "ptrace_traceme",
