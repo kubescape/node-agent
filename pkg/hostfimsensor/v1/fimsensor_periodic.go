@@ -284,15 +284,19 @@ func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirCon
 	}
 }
 
-// isDuplicate checks if an event was reported before. Repeated writes to a file are reported once
-// per time window. The scanner finds every other change only once, so that change is a duplicate
-// only if another configured directory has it in the same scan.
+// isDuplicate suppresses repeated writes within a window and observations of
+// the same non-write change from overlapping roots in a single scan.
 func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
 	if change.IsWrite() {
 		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
 		return h.dedupCache.isDuplicate(file, event.GetEventType())
 	}
 	key := eventKey(event.GetPath(), event.GetEventType())
+	if event.GetEventType() == fimtypes.FimEventTypeChmod {
+		// Roots are sampled sequentially. Preserve distinct resulting attribute
+		// states even when both observations have the same path and event type.
+		key += fmt.Sprintf("\x00%d:%d:%d:%d:%d", event.GetFileDevice(), event.GetFileInode(), event.GetMode(), event.GetUid(), event.GetGid())
+	}
 	_, exists := h.scanEvents[key]
 	h.scanEvents[key] = struct{}{}
 	return exists
