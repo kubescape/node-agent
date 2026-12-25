@@ -16,15 +16,13 @@ import (
 	"github.com/kubescape/node-agent/pkg/seccompmanager"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	v1beta1api "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
-	"github.com/spf13/afero"
 	"go.uber.org/multierr"
 	"k8s.io/apimachinery/pkg/types"
 )
 
 type SeccompManager struct {
-	appFs              afero.Fs
-	profilesPaths      maps.SafeMap[types.UID, mapset.Set[string]]
-	seccompProfilesDir string
+	root          *os.Root
+	profilesPaths maps.SafeMap[types.UID, mapset.Set[string]]
 }
 
 func NewSeccompManager() (*SeccompManager, error) {
@@ -32,10 +30,21 @@ func NewSeccompManager() (*SeccompManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SeccompManager{
-		appFs:              afero.NewOsFs(),
-		seccompProfilesDir: seccompProfilesDir,
-	}, nil
+	// The kubelet may not have created the profiles directory yet. Keep the
+	// directory open so later lookups stay beneath this same root.
+	if err := os.MkdirAll(seccompProfilesDir, 0755); err != nil {
+		return nil, fmt.Errorf("create seccomp profiles directory: %w", err)
+	}
+	root, err := os.OpenRoot(seccompProfilesDir)
+	if err != nil {
+		return nil, fmt.Errorf("open seccomp profiles directory: %w", err)
+	}
+	return &SeccompManager{root: root}, nil
+}
+
+// Close releases the profiles directory descriptor.
+func (s *SeccompManager) Close() error {
+	return s.root.Close()
 }
 
 var _ seccompmanager.SeccompManagerClient = (*SeccompManager)(nil)
@@ -49,7 +58,7 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 			errs = multierr.Append(errs, fmt.Errorf("seccomp profile path is empty for %s", containerProfile.Name))
 			continue
 		}
-		profilePath, err := s.profilePath(sp.Namespace, containerProfile.Path)
+		profilePath, err := profilePath(sp.Namespace, containerProfile.Path)
 		if err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("invalid seccomp profile path for %s: %w", containerProfile.Name, err))
 			continue
@@ -61,11 +70,11 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 			errs = multierr.Append(errs, fmt.Errorf("failed to marshal seccomp profile for %s: %w", containerProfile.Name, err))
 			continue
 		}
-		if err := s.appFs.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
+		if err := s.root.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to make dirs: %w", err))
 			continue
 		}
-		if err := afero.WriteFile(s.appFs, profilePath, profileBytes, 0644); err != nil {
+		if err := s.root.WriteFile(profilePath, profileBytes, 0644); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to write seccomp profile: %w", err))
 			continue
 		}
@@ -83,15 +92,14 @@ func (s *SeccompManager) DeleteSeccompProfile(obj *v1beta1api.SeccompProfile) er
 			helpers.String("namespace", obj.Namespace), helpers.String("name", obj.Name))
 		return nil
 	}
-	namespaceDir := filepath.Join(s.seccompProfilesDir, obj.Namespace)
 	var errs error
 	for _, path := range paths.ToSlice() {
-		if obj.Namespace == "" || !insideDir(namespaceDir, path) {
+		if obj.Namespace == "" || !insideDir(obj.Namespace, path) {
 			errs = multierr.Append(errs, fmt.Errorf("refusing to delete %s: outside the profiles directory of namespace %q", path, obj.Namespace))
 			continue
 		}
 		logger.L().Debug("SeccompManager - deleting seccomp profile", helpers.String("path", path))
-		if err := s.appFs.Remove(path); err != nil {
+		if err := s.root.Remove(path); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to delete seccomp profile: %w", err))
 		}
 	}
@@ -103,13 +111,12 @@ func (s *SeccompManager) GetSeccompProfile(name string, path *string) (v1beta1.S
 	if path == nil {
 		return v1beta1.SingleSeccompProfile{}, nil
 	}
-	relPath, err := cleanRelativePath(*path)
+	profilePath, err := cleanRelativePath(*path)
 	if err != nil {
 		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("invalid seccomp profile path: %w", err)
 	}
-	profilePath := filepath.Join(s.seccompProfilesDir, relPath)
 	logger.L().Debug("SeccompManager - getting seccomp profile", helpers.String("path", profilePath))
-	profileBytes, err := afero.ReadFile(s.appFs, profilePath)
+	profileBytes, err := s.root.ReadFile(profilePath)
 	if err != nil {
 		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("failed to read seccomp profile: %w", err)
 	}
@@ -141,12 +148,12 @@ func cleanRelativePath(path string) (string, error) {
 }
 
 // profilePath returns where the profile of a container of a SeccompProfile in
-// namespace is stored on disk. Profiles are stored under a directory named after
+// namespace is stored relative to the profiles directory. Profiles are stored under a directory named after
 // the namespace, so objects of different namespaces cannot write or delete the
 // same file. A path that already starts with the namespace is kept as is, which
 // is the layout producers have used so far (<namespace>/<name>-<container>.json);
 // any other path is placed under the namespace directory.
-func (s *SeccompManager) profilePath(namespace, path string) (string, error) {
+func profilePath(namespace, path string) (string, error) {
 	if namespace == "" {
 		return "", fmt.Errorf("seccomp profile has no namespace")
 	}
@@ -163,7 +170,7 @@ func (s *SeccompManager) profilePath(namespace, path string) (string, error) {
 	if rel == "" {
 		return "", fmt.Errorf("%q names the namespace directory, not a profile", path)
 	}
-	return filepath.Join(s.seccompProfilesDir, namespace, rel), nil
+	return filepath.Join(namespace, rel), nil
 }
 
 // insideDir reports whether path is a file below dir.
