@@ -162,6 +162,9 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 	if bMode == api.ModeEnforce && b.ran != 0 {
 		h.fail("births: the denied path ran %d time(s) across the removal (gap)", b.ran)
 	}
+	if bMode == api.ModeAudit && b.refused != 0 {
+		h.fail("births: b is audit, but its path was refused %d time(s) across the removal", b.refused)
+	}
 	// Every failed /tmp/y/true birth is a deny of a's rule while a was
 	// bound (never a setup error), and every /tmp/x/true birth has b's
 	// verdict: deny (refused) or would-deny (ran). The counts must match
@@ -177,7 +180,8 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 			switch who := string(v.Policy.UID) + "/" + v.Rule; {
 			case v.TargetPath == "/tmp/y/true" && who == "uid-a/a-deny-y" && v.Verdict == api.ActionDeny && !v.WouldDeny:
 				yDenied++
-			case v.TargetPath == "/tmp/x/true" && who == "uid-b/b-deny-x":
+			case v.TargetPath == "/tmp/x/true" && who == "uid-b/b-deny-x" && v.WouldDeny == (bMode == api.ModeAudit) && (v.WouldDeny || v.Verdict == api.ActionDeny):
+				// enforce: a deny; audit: a would-deny, never a deny.
 				xDecided++
 			default:
 				other[v.TargetPath+" "+who]++
