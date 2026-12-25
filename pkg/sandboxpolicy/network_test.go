@@ -685,3 +685,29 @@ func TestNetworkPartialAllowStaysReady(t *testing.T) {
 		t.Fatalf("allows on parts that are not judged never weaken enforcement: %+v", plan.Report)
 	}
 }
+
+// A listen except is translated like an egress except: an entry with a DNS
+// name is disabled as a whole and reported, and an entry with a class
+// resolved in part lifts the resolved part and is reported Degraded.
+func TestNetworkListenExceptReported(t *testing.T) {
+	listen := func(except api.NetworkTarget) api.PolicySpec {
+		r := netRule("serve", api.ActionDeny, api.NetworkTarget{Direction: "listen", CIDR: []string{"0.0.0.0/0"}})
+		r.Except = []api.NetworkException{{Target: &except}}
+		return netSpec(api.ActionAllow, r)
+	}
+	plan := translate(t, listen(api.NetworkTarget{CIDR: []string{"127.0.0.1/32"}, DNSName: []string{"service.example"}}), DestClasses{})
+	if r := listenRuleByName(plan, "serve"); r == nil || len(r.Except) != 0 {
+		t.Fatalf("an except with a DNS name lifts nothing: %+v", r)
+	}
+	if plan.Report.NotReady == "" || !strings.Contains(strings.Join(plan.Report.NotEnforced, ";"), "except 0 is disabled") {
+		t.Fatalf("a disabled except of an enforce deny: %+v", plan.Report)
+	}
+	shared := DestClasses{Shared: map[string][]string{"modelProvider": {"198.51.100.0/24", "api.example.com"}}}
+	plan = translate(t, listen(api.NetworkTarget{DestClass: []string{"modelProvider"}}), shared)
+	if r := listenRuleByName(plan, "serve"); r == nil || !reflect.DeepEqual(r.Except, []string{"198.51.100.0/24"}) {
+		t.Fatalf("the resolved part is lifted: %+v", r)
+	}
+	if d := degraded(plan, "serve"); d == nil || d.Reason != "except-class-partial" {
+		t.Fatalf("an except class resolved in part must be reported: %+v", plan.Report.Degraded)
+	}
+}
