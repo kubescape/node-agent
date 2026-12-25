@@ -451,3 +451,33 @@ func TestMergeFullLeavesOutSourcePlaceholder(t *testing.T) {
 		t.Fatalf("two placeholder policies not publishable: %v", err)
 	}
 }
+
+// usesImage is IG's FromImage-policy test (sharedPolicyUsesImage): a rule
+// with an image predicate makes IG refuse the policy on a binding with no
+// sealed image set.
+func usesImage(p fullpolicy.Policy) bool {
+	return slices.ContainsFunc(p.Rules, func(r fullpolicy.Rule) bool { return r.Target.FromImage != nil || r.Actor.FromImage != nil })
+}
+
+// The merge's class rule never adds an image predicate: a merged policy whose
+// own rules need no image provenance stays publishable on a binding with no
+// sealed image set. Before the fix the class rule was an allow with
+// fromImage, so the merge below needed the image index.
+func TestMergeFullClassRuleNeedsNoImage(t *testing.T) {
+	audit := rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil, rule5Rule("tool", "allow", "", "/bin/tool"))
+	trial := rule5Policy("uid-c", api.ModeEnforce, "", nil, rule5Rule("trial", "deny", "audit", "/bin/sh"))
+	merged, _, err := mergeFull(sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{audit, trial}})
+	if err != nil || !slices.ContainsFunc(merged.Rules, func(r fullpolicy.Rule) bool { return r.Origin == mergeOrigin }) {
+		t.Fatalf("class rule: %+v %v", merged, err)
+	}
+	if usesImage(merged) {
+		t.Fatalf("the class rule made the merged policy need a sealed image set: %+v", merged.Rules)
+	}
+	object, err := fullpolicy.CompileSharedPolicy(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if class, err := object.ExecutionClass(); err != nil || class != 2 {
+		t.Fatalf("class %d %v, want Strict", class, err)
+	}
+}

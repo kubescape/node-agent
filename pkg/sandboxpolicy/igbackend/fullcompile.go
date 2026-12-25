@@ -164,7 +164,7 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 	// The engine's class is the strongest mode of the policy and its rules.
 	// An enforce policy whose rules are all audit (or left out) and whose
 	// default is not the merged one would leave the route Audit: one
-	// enforce allow on a path nothing runs keeps it Strict, so the route
+	// enforce deny on a path nothing runs keeps it Strict, so the route
 	// still denies when it cannot decide. It changes no decision.
 	// The engine also refuses a policy with no rule (every rule left out:
 	// placeholders, dropped audit rules): the same rule, in the route's
@@ -176,9 +176,10 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 			owner, mode = 0, fullpolicy.Audit
 		}
 		out.rules[name] = mergedRuleSource{policy: owner, name: name}
-		// fromImage: the rule never turns the mapping gate off (imageOnlyExec).
-		fromImage := true
-		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Allow, Mode: mode, Target: fullpolicy.Target{Path: []string{mergeClassPath}, FromImage: &fromImage}})
+		// A deny with no image predicate: it never turns the mapping gate
+		// off (imageOnlyExec judges allows only) and never makes the policy
+		// need a sealed image set (IG refuses a FromImage policy without one).
+		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Deny, Mode: mode, Target: fullpolicy.Target{Path: []string{mergeClassPath}}})
 	}
 	return merged, out, nil
 }
