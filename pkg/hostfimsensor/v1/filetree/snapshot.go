@@ -1,9 +1,12 @@
 package filetree
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -17,6 +20,11 @@ type SnapshotManager struct {
 	currentSnapshot  *FileTree
 	previousSnapshot *FileTree
 	config           SnapshotConfig
+
+	unreadPaths int   // paths that the running scan could not read
+	unreadError error // the first error of these paths
+
+	keptNodes map[*FileNode]*FileNode // nodes of the last snapshot in the running scan, with their new parent
 }
 
 // SnapshotConfig holds configuration for snapshot creation
@@ -36,18 +44,36 @@ func NewSnapshotManager(maxNodes int, config SnapshotConfig) *SnapshotManager {
 	}
 }
 
-// CreateSnapshot creates a new snapshot from the given root path
+// CreateSnapshot creates a new snapshot from the given root path. The first snapshot must be
+// complete. Later, a path that cannot be read keeps the state of the last snapshot, so that it is
+// not reported as deleted. If CreateSnapshot fails, the last snapshot stays the current one.
 func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
-
 	tree := NewFileTree()
+	sm.unreadPaths, sm.unreadError = 0, nil
+	sm.keptNodes = make(map[*FileNode]*FileNode)
+	defer func() { sm.keptNodes = nil }()
+	var lastRoot *FileNode
+	if sm.currentSnapshot != nil {
+		lastRoot = sm.currentSnapshot.GetRoot()
+	}
 
 	// Build tree with node counting
-	err := sm.buildTreeRecursive(rootPath, tree, 0, nil)
+	err := sm.buildTreeRecursive(rootPath, tree, 0, nil, lastRoot)
 	if err != nil {
 		logger.L().Error("Failed to build tree",
 			helpers.String("root", rootPath),
 			helpers.Error(err))
 		return nil, err
+	}
+
+	if sm.unreadPaths > 0 {
+		if sm.currentSnapshot == nil {
+			return nil, fmt.Errorf("incomplete first snapshot, %d paths cannot be read: %w", sm.unreadPaths, sm.unreadError)
+		}
+		logger.L().Warning("FIM cannot read some paths and keeps their last known state",
+			helpers.String("root", rootPath),
+			helpers.Int("paths", sm.unreadPaths),
+			helpers.Error(sm.unreadError))
 	}
 
 	// Check size limits
@@ -57,10 +83,12 @@ func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 			helpers.Int("limit", sm.maxNodes),
 			helpers.String("path", rootPath))
 
-		// Clean up current snapshot
-		sm.currentSnapshot = nil
-
 		return nil, fmt.Errorf("snapshot node count %d exceeds limit %d", tree.GetNodeCount(), sm.maxNodes)
+	}
+
+	// The scan is accepted, so the kept nodes now belong to its tree
+	for node, parent := range sm.keptNodes {
+		parent.AddChild(node)
 	}
 
 	// Rotate snapshots
@@ -70,8 +98,9 @@ func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 	return tree, nil
 }
 
-// buildTreeRecursive recursively builds the file tree
-func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth int, parentNode *FileNode) error {
+// buildTreeRecursive recursively builds the file tree. lastNode is the node of the path in the last
+// snapshot, or nil.
+func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth int, parentNode, lastNode *FileNode) error {
 	// Check depth limit
 	if depth > sm.config.MaxScanDepth {
 		return nil
@@ -85,7 +114,7 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 	// Get file info
 	info, err := os.Lstat(path)
 	if err != nil {
-		// Log but continue - some files might be inaccessible
+		sm.keepLast(err, tree, parentNode, lastNode)
 		return nil
 	}
 
@@ -97,6 +126,7 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 		// Follow symlink
 		target, err := os.Readlink(path)
 		if err != nil {
+			sm.keepLast(err, tree, parentNode, lastNode)
 			return nil
 		}
 		// Resolve relative symlinks
@@ -105,6 +135,7 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 		}
 		info, err = os.Stat(target)
 		if err != nil {
+			sm.keepLast(err, tree, parentNode, lastNode)
 			return nil
 		}
 	}
@@ -146,6 +177,11 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 	if info.IsDir() {
 		entries, err := os.ReadDir(path)
 		if err != nil {
+			var lastChildren []*FileNode
+			if lastNode != nil {
+				lastChildren = slices.Collect(maps.Values(lastNode.GetChildren()))
+			}
+			sm.keepLast(err, tree, node, lastChildren...)
 			return nil
 		}
 
@@ -162,7 +198,11 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 				return fmt.Errorf("reached maximum node limit %d during tree building", sm.maxNodes)
 			}
 
-			err := sm.buildTreeRecursive(entryPath, tree, depth+1, node)
+			var lastChild *FileNode
+			if lastNode != nil {
+				lastChild = lastNode.GetChild(entry.Name())
+			}
+			err := sm.buildTreeRecursive(entryPath, tree, depth+1, node, lastChild)
 			if err != nil {
 				return err
 			}
@@ -170,6 +210,41 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 	}
 
 	return nil
+}
+
+// keepLast handles a path that cannot be read. If nothing is there, because it was removed during
+// the scan or because a symlink has no target, the path is left out. Otherwise the nodes that the
+// last snapshot has there are added to the tree.
+func (sm *SnapshotManager) keepLast(err error, tree *FileTree, parentNode *FileNode, lastNodes ...*FileNode) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		return
+	}
+	sm.unreadPaths++
+	if sm.unreadError == nil {
+		sm.unreadError = err
+	}
+	for _, last := range lastNodes {
+		if last == nil {
+			continue
+		}
+		if parentNode == nil {
+			tree.SetRoot(last)
+		} else {
+			// The parent of last is set later, because the last snapshot stays if this scan fails
+			parentNode.Children[last.Name] = last
+			sm.keptNodes[last] = parentNode
+			tree.IncrementNodeCount()
+		}
+		countDescendants(tree, last)
+	}
+}
+
+// countDescendants adds the nodes below node to the node count of the tree
+func countDescendants(tree *FileTree, node *FileNode) {
+	for _, child := range node.GetChildren() {
+		tree.IncrementNodeCount()
+		countDescendants(tree, child)
+	}
 }
 
 // shouldExclude checks if a path should be excluded based on patterns
@@ -198,11 +273,6 @@ func (sm *SnapshotManager) GetPreviousSnapshot() *FileTree {
 // HasPreviousSnapshot checks if there's a previous snapshot
 func (sm *SnapshotManager) HasPreviousSnapshot() bool {
 	return sm.previousSnapshot != nil
-}
-
-// ClearCurrentSnapshot clears the current snapshot
-func (sm *SnapshotManager) ClearCurrentSnapshot() {
-	sm.currentSnapshot = nil
 }
 
 // GetSnapshotStats returns statistics about the snapshots

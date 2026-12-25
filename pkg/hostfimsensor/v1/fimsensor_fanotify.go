@@ -62,10 +62,15 @@ func NewHostFimSensorFanotifyWithConfig(hostPath string, pathConfigs []HostFimPa
 	}
 }
 
-func (h *HostFimSensorFanotify) Start() error {
+func (h *HostFimSensorFanotify) Start() (err error) {
 	if h.running {
 		return fmt.Errorf("host FIM sensor is already running")
 	}
+	defer func() {
+		if err != nil && h.batchCollector != nil {
+			h.batchCollector.stop()
+		}
+	}()
 
 	// Create listeners for each path configuration
 	for _, pathConfig := range h.pathConfigs {

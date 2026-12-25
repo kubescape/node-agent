@@ -156,9 +156,9 @@ Each FIM event includes:
 
 ### Error Handling
 
-- **Snapshot Limits**: If snapshot exceeds `MaxSnapshotNodes`, current snapshot is cleared and error is logged
-- **Scan Failures**: Failed scans are logged and retried on the next cycle
-- **File Access**: Files that cannot be accessed are logged and skipped
+- **First Scan**: The sensor does not start if it cannot read a path in a configured directory. A path that does not exist is not an error. Use `ExcludePatterns` for a path that node-agent cannot read
+- **Later Scans**: A path that cannot be read keeps its last known state and a warning is logged. The other paths are compared as usual
+- **Snapshot Limits**: If a snapshot exceeds `MaxSnapshotNodes`, an error is logged and the directory is not compared. The next scan compares with the last snapshot that was accepted
 
 ## Comparison with Real-time Backends
 
@@ -192,7 +192,7 @@ Each FIM event includes:
 ### Log Messages
 
 - **"Snapshot exceeds maximum node limit"**: Increase `MaxSnapshotNodes` or reduce scan scope
-- **"Could not stat file, skipping"**: Normal for inaccessible files, check permissions if unexpected
+- **"FIM cannot read some paths and keeps their last known state"**: Check the permissions of node-agent for the path in the message
 - **"File too large, skipping"**: File exceeds `MaxFileSize`, adjust if needed
 
 ## Future Enhancements

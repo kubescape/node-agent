@@ -94,6 +94,7 @@ func (h *HostFimSensorPeriodic) Start() error {
 		helpers.Int("directory_count", len(h.config.PathConfigs)))
 
 	if err := h.performInitialScan(); err != nil {
+		h.batchCollector.stop()
 		h.cleanup()
 		return fmt.Errorf("failed to create initial snapshots: %w", err)
 	}
@@ -152,9 +153,14 @@ func (h *HostFimSensorPeriodic) createSnapshotForDirectory(dirConfig HostFimPath
 			helpers.String("full_path", fullPath))
 	}
 
-	_, err := h.directorySnapshots[dirConfig.Path].CreateSnapshot(fullPath)
+	snapshot, err := h.directorySnapshots[dirConfig.Path].CreateSnapshot(fullPath)
 	if err != nil {
 		return fmt.Errorf("snapshot creation failed for directory %s: %w", dirConfig.Path, err)
+	}
+
+	if isInitial && snapshot.GetRoot() == nil {
+		logger.L().Warning("FIM path is empty now: it does not exist, or it is a symbolic link, excluded or too large",
+			helpers.String("path", fullPath))
 	}
 
 	return nil
@@ -187,11 +193,6 @@ func (h *HostFimSensorPeriodic) scanPeriodically() {
 				logger.L().Error("Periodic scan failed, will retry next cycle",
 					helpers.Error(err),
 					helpers.String("next_scan", time.Now().Add(h.config.PeriodicConfig.ScanInterval).String()))
-
-				// Clear current snapshots on error for all directories
-				for _, snapshotManager := range h.directorySnapshots {
-					snapshotManager.ClearCurrentSnapshot()
-				}
 			}
 		case <-h.stopChan:
 			return
@@ -224,10 +225,8 @@ func (h *HostFimSensorPeriodic) performScan() error {
 			logger.L().Error("Failed to create snapshot for directory",
 				helpers.Error(err),
 				helpers.String("directory", dirPath))
-
-			// Clear current snapshot on error for this directory
-			snapshotManager.ClearCurrentSnapshot()
-			continue // Continue with other directories
+			// The next scan compares with the last snapshot. Continue with other directories
+			continue
 		}
 
 		// Get the new snapshot for comparison

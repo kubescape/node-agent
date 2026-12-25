@@ -25,15 +25,15 @@ Fanotify provides several advantages:
 The FIM sensor now uses a hybrid approach:
 
 1. **Primary**: Fanotify implementation (`HostFimSensorFanotify`)
-2. **Fallback**: Original fsnotify implementation (`HostFimSensorImpl`)
-3. **Automatic Fallback**: If fanotify fails (e.g., missing CAP_SYS_ADMIN), automatically falls back to fsnotify
+2. **Fallback**: Periodic scanner (`HostFimSensorPeriodic`)
+3. **Automatic Fallback**: If fanotify fails (e.g., missing CAP_SYS_ADMIN), the FIM manager uses the periodic scanner
 
 #### Key Features
 
 - **Batching**: Events are collected and sent in batches for better performance
 - **Deduplication**: Prevents duplicate events within a configurable time window
 - **Configurable Events**: Support for create, modify, delete, rename, chmod, and move operations
-- **Graceful Degradation**: Falls back to fsnotify if fanotify is not available
+- **Graceful Degradation**: The FIM manager uses the periodic scanner if fanotify is not available
 
 #### Event Types
 
@@ -92,7 +92,7 @@ pathConfigs := []HostFimPathConfig{
     },
 }
 
-// Create sensor (automatically chooses fanotify or fsnotify)
+// Create sensor (fanotify)
 sensor := hostfimsensor.NewHostFimSensor("/", pathConfigs, exporter)
 
 // Start monitoring
@@ -149,7 +149,7 @@ node-agent keeps each configured path open. If a filesystem is mounted at such a
 
 #### Fallback Behavior
 
-If fanotify is not available or fails to initialize, the system automatically falls back to the fsnotify implementation. This ensures compatibility across different environments.
+If fanotify is not available or fails to initialize, the FIM manager logs a warning and uses the periodic scanner with the values of `periodicConfig`. See [README_PERIODIC.md](README_PERIODIC.md) for its limits. If the scanner cannot read a configured directory completely, node-agent does not start.
 
 ### Performance Considerations
 
@@ -172,13 +172,13 @@ If fanotify is not available or fails to initialize, the system automatically fa
 #### Common Issues
 
 1. **CAP_SYS_ADMIN Required**: Fanotify requires elevated privileges
-   - Solution: Run with appropriate capabilities or use fallback to fsnotify
+   - Solution: Run with appropriate capabilities or use the periodic backend
 
 2. **Kernel Version**: Older kernels may have limited fanotify support
-   - Solution: Upgrade kernel or use fsnotify fallback
+   - Solution: Upgrade kernel or use the periodic backend
 
 3. **Filesystem Support**: Some filesystems may not support all fanotify features
-   - Solution: Check filesystem compatibility or use fsnotify
+   - Solution: Check filesystem compatibility or use the periodic backend
 
 #### Debugging
 
@@ -221,14 +221,14 @@ The enhanced events now provide similar richness to Elastic Filebeat FIM events:
 The migration maintains full backward compatibility:
 
 - All existing APIs remain unchanged
-- Automatic fallback to fsnotify ensures compatibility
+- The periodic scanner is used where fanotify is not available
 - No configuration changes required for existing deployments
 
 #### Testing
 
 The implementation includes comprehensive tests:
 
-- Unit tests for both fanotify and fsnotify implementations
+- Unit tests for the fanotify and periodic implementations
 - Integration tests for event processing
 - Fallback mechanism testing
 
