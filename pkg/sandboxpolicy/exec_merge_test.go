@@ -1,6 +1,7 @@
 package sandboxpolicy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -441,5 +442,36 @@ func TestMergedExecGateNoteFollowsKeptRules(t *testing.T) {
 	note, _ := execMergeStatus([]CompiledPolicy{deny, tool}, "strict")
 	if !strings.Contains(note, "mappings are not judged") {
 		t.Fatalf("kept non-image allow: note %q", note)
+	}
+}
+
+// An Audit policy whose profiles resolve no exec rule carries Compile's
+// placeholder allow, which the merge leaves out. Its status must not name
+// the placeholder: no left-out audit rule (next to an enforce default deny)
+// and no masking allow (next to an audit default deny).
+func TestMergedExecStatusSkipsSourcePlaceholder(t *testing.T) {
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeAudit, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+	none := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return nil, nil })
+	empty, err := Compile(t.Context(), PolicyIdentity{Namespace: "ns", Name: "empty", UID: "empty", Generation: 1}, spec, api.PolicyClasses{}, Binding{Namespace: "ns", ContainerName: "app"}, none)
+	if err != nil || len(empty.Exec.Rules) != 1 || !empty.ExecPlaceholder(empty.Exec.Rules[0].Name) {
+		t.Fatalf("placeholder policy: %+v %v", empty.Exec, err)
+	}
+	empty.Revision, empty.RootRole = "r", "agent"
+	for _, mode := range []api.PolicyMode{api.ModeAudit, api.ModeEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			tool := CompiledPolicy{Identity: PolicyIdentity{Namespace: "ns", Name: "tool", UID: "tool"}, Revision: "r", Mode: mode, RootRole: "agent", Exec: api.ExecSection{Default: api.ActionDeny, Rules: []api.ExecRule{{Rule: api.Rule{Name: "tool", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/tool"}}}}}}}
+			m, err := PlanExecMerge([]CompiledPolicy{empty, tool})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// DropAudit may be set (another policy has an enforce default deny);
+			// with no real audit rule it leaves nothing out.
+			if i := m.Index("empty"); m.Shadows[i] || m.OverBlock[i] {
+				t.Fatalf("placeholder counted as a rule: %+v", m)
+			}
+			if note, degraded := execMergeStatus([]CompiledPolicy{empty, tool}, "empty"); note != "" || len(degraded) != 0 {
+				t.Fatalf("note %q, degraded %+v", note, degraded)
+			}
+		})
 	}
 }

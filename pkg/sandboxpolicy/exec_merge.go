@@ -90,6 +90,9 @@ func PlanExecMerge(policies []CompiledPolicy) (ExecMerge, error) {
 		usesRoles := false
 		auditRules, auditAllow := false, false
 		for _, r := range p.Exec.Rules {
+			if p.ExecPlaceholder(r.Name) {
+				continue // mergeFull leaves it out: no rule of the merged policy
+			}
 			if r.Target.SetRole != "" || (r.Actor != nil && len(r.Actor.Role) != 0) {
 				usesRoles = true
 			}
@@ -191,7 +194,7 @@ func execMergeStatus(committed []CompiledPolicy, uid types.UID) (string, []api.D
 	if m.DropAudit[i] {
 		var names []string
 		for _, r := range p.Exec.Rules {
-			if !execRuleEnforced(p.Mode, r) {
+			if !execRuleEnforced(p.Mode, r) && !p.ExecPlaceholder(r.Name) {
 				names = append(names, r.Name)
 			}
 		}
