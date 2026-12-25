@@ -16,6 +16,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
 | `TestExecMultiPolicyE2EKernel` | SUB-10872: one exec policy binds alone, then a second one (Strict) is added: both bind as one merged route, both enforced, verdicts name the deciding policy and rule; with `IG_EXEC_E2E_MODE=audit` for the first policy, adding the Strict one is the live Audit to Strict switch of the merged plan. Removing the Strict one republishes the other in place with no gap (births loops); in audit mode that removal is refused and the last-good merged route stays. A third policy merges under the route's ID. Passed in both modes on 6.12.113 (containerd, product image of IG `99c2cf810d12`) |
+| `TestExecMergeClassRuleE2EKernel` | SUB-10872: a merged route whose only enforce rule is the merge's class rule (an enforce default-allow policy with an audit rule, and an audit default-deny policy) binds on the product, both policies Ready, and the class rule decides nothing: the audited path runs with its would-deny, the allowed one runs. Passed on 6.12.113 (IG `99c2cf810d12`) |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -153,6 +154,14 @@ failures") must be a deny verdict of a/a-deny-y and each x birth a verdict of
 b/b-deny-x (a deny in enforce mode, a would-deny in audit mode), with equal
 counts and no verdict of another policy or rule; in enforce mode y must run
 again after the removal, in audit mode no x birth is refused.
+
+### Merge class rule (`TestExecMergeClassRuleE2EKernel`)
+
+```sh
+./igbackend.test -test.run '^TestExecMergeClassRuleE2EKernel$' -test.v -test.count=1
+```
+
+The test creates and removes its pod (`slot-class`); `IG_EXEC_E2E_MODE` is not read.
 
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 
