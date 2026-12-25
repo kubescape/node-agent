@@ -10,6 +10,9 @@
 //   memread wait OP PID   OP on PID after a line on stdin; it opens no file
 //                         after the line (ptrace seize only)
 //   memread self          mem, vm and env on the process itself
+//   memread traceme       a child calls PTRACE_TRACEME and stops; the parent
+//                         reads its memory with PTRACE_PEEKDATA (the known
+//                         limit: no ptrace_access_check is asked)
 //
 // OP: mem (open /proc/PID/mem for reading), vm (process_vm_readv; at an
 // unmapped address of another process, where the permission check comes
@@ -77,12 +80,42 @@ static int run(const char *op, int pid)
 	return 2;
 }
 
+static int traceme(void)
+{
+	long word;
+	int pid = fork(), rc = 0;
+
+	if (pid < 0)
+		return fail("fork", 0);
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0)
+			_exit(3);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	if (waitpid(pid, NULL, 0) != pid)
+		return fail("waitpid", pid);
+	errno = 0;
+	word = ptrace(PTRACE_PEEKDATA, pid, &mark, 0);
+	if (errno)
+		rc = fail("peekdata", pid);
+	else if ((char)word != mark) {
+		printf("peekdata %d: read %#lx\n", pid, word);
+		rc = 1;
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	char line[16];
 	int pid, rc;
 
-	if (argc == 2 && !strcmp(argv[1], "self")) {
+	if (argc == 2 && !strcmp(argv[1], "traceme")) {
+		rc = traceme();
+	} else if (argc == 2 && !strcmp(argv[1], "self")) {
 		pid = getpid();
 		rc = run("mem", pid) | run("vm", pid) | run("env", pid);
 	} else if (argc == 4 && !strcmp(argv[1], "wait")) {
@@ -105,7 +138,7 @@ int main(int argc, char **argv)
 	} else if (argc == 3) {
 		rc = run(argv[1], atoi(argv[2]));
 	} else {
-		fprintf(stderr, "usage: memread OP PID|child | wait OP PID | self\n");
+		fprintf(stderr, "usage: memread OP PID|child | wait OP PID | self | traceme\n");
 		return 2;
 	}
 	if (!rc)

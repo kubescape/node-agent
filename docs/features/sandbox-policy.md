@@ -4390,19 +4390,24 @@ rule's own name, action, mode and origin:
   `pidfd_getfd` are judged at the kernel's ptrace access check in an attach
   mode (`ptrace_access_check`). A process can still read its own environ and
   memory. Every other process is judged, a child too: under an enforce
-  envRead deny, tracing a child (`strace cmd`, `gdb ./prog`) is denied like
+  envRead deny, an attach or seize to a child (`strace cmd`) is denied like
   attaching to a running process (`gdb -p`). To trace there, use a policy
-  without that deny, or audit mode. Reads in read mode only (`ps`, `top`,
+  without that deny, or audit mode. Known limit: a child that calls
+  `PTRACE_TRACEME` (as `gdb ./prog` starts its program) lets its parent read
+  its memory with `PTRACE_PEEKDATA`, which asks no ptrace access check, so
+  envRead does not judge it. A privilege rule that denies the `ptrace`
+  syscall judges `PTRACE_TRACEME`. Reads in read mode only (`ps`, `top`,
   `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
   rule lifts its whole target, the memory reads included. Audit records each
   way as a verdict (hook `file_open` or `ptrace`, the latter with the
   target's host pid in `TargetPID`) and blocks none. On a kernel whose
   `ptrace_access_check` hook the gadget cannot use, the file gadget starts
   without that program and keeps enforcing everything else, the environ
-  opens included. Each envRead rule then gets a `FileNotEnforced` note that
-  names envRead memory access. An enforce envRead deny is also degraded
-  (reason `envread-memory-unavailable`), and the policy is not ready
-  (`NotEnforceable`). An audit envRead rule keeps recording the environ
+  opens included. Each envRead rule with no effective `except` then gets a
+  `FileNotEnforced` note that names envRead memory access. Such a rule in an
+  enforce deny is also degraded (reason `envread-memory-unavailable`), and
+  the policy is not ready (`NotEnforceable`). A rule that an effective
+  `except` lifts judges no memory read on any kernel, so it gets neither. An audit envRead rule keeps recording the environ
   opens.
 
 A missing `file` or `network` section is added with an allow default, which does
