@@ -474,11 +474,13 @@ Prevents alert fatigue by limiting how often the same rule fires:
 | `fim::periodicConfig::scanInterval` | duration | `5m` | Periodic scan interval |
 | `fim::periodicConfig::maxScanDepth` | int | `10` | Max directory depth |
 | `fim::periodicConfig::maxSnapshotNodes` | int | `100000` | Max snapshot nodes |
-| `fim::periodicConfig::maxFileSize` | int64 | `104857600` (100MB) | Max file size to hash |
+| `fim::periodicConfig::maxFileSize` | int64 | `104857600` (100MB) | Larger files are left out of the scan |
 | `fim::periodicConfig::includeHidden` | bool | `false` | Include hidden files |
 | `fim::periodicConfig::followSymlinks` | bool | `false` | Follow symlinks |
 
-`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples. It can report a changed file as a chmod or a move, and a new file as a rename or a move, so set all these options to lose no event. The [FIM guide](../pkg/fimmanager/FIM_CONFIGURATION.md#directory-configuration-options) shows which difference gives which event.
+`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples. It can report a changed file as a chmod or a move, and a new file as a rename or a move, so set all these options: the events of an option that is not set are dropped. The [FIM guide](../pkg/fimmanager/FIM_CONFIGURATION.md#directory-configuration-options) shows which difference gives which event.
+
+The `periodic` backend does not see every change, also with all options set. It compares two scans, so a file that is created and removed between them gives no event. By default it also leaves out hidden files and directories, symlinks, files over 100 MiB and entries more than 10 levels below the `path`. See [all limits](../pkg/fimmanager/FIM_CONFIGURATION.md#limits-of-the-periodic-backend) before you rely on it.
 
 **Example FIM configuration:**
 ```json

@@ -111,6 +111,18 @@ The `periodic` backend compares two scans, and gives each difference one event t
 | A file in the place of a directory, or a directory in the place of a file | change |
 | New permissions or a new owner of a directory | no event |
 
+#### Limits of the periodic backend
+
+The backend does not report every change, also with all six options set:
+
+- **Between two scans**: only the difference between the two scans counts. A file that is created and removed between them gives no event, and several changes of one file give one event.
+- **Before the first scan**: the first scan after a start is only the starting point. Changes from the time when node-agent did not run are not reported.
+- **Same metadata**: the backend does not compare the content of a file, only its type, size, modification time, permissions, owner, group, inode and device. New content of the same size in the same file gives no event if the old modification time is set again.
+- **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). The options are in `fim.periodicConfig`.
+- **Not readable**: the entries of a directory that node-agent cannot read are left out without a message.
+- **Too many entries**: if a `path` has more entries than `maxSnapshotNodes` (100000), node-agent stops at the start. If this happens later, the scan of this `path` fails with an error in the log, and the changes between the last good scan and the next good scan are not reported.
+- **Repeated events**: a second event with the same path and type within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`.
+
 ### 3. Batch Configuration
 
 Configure how events are batched for processing:
