@@ -3,12 +3,16 @@ package containerwatcher
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/workerpool"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,6 +61,46 @@ func TestContainerCallbackAsync_StandaloneDoesNotAcquirePodData(t *testing.T) {
 			} else {
 				assert.Empty(t, string(data), "standalone registration must not try to acquire Pod metadata")
 			}
+		})
+	}
+}
+
+// An empty entry of excludeNamespaces in the config file keeps standalone containers out, but not the host.
+func TestContainerCallback_EmptyNamespaceExclusion(t *testing.T) {
+	for _, tt := range []struct {
+		file string
+		want []string
+	}{
+		{`{}`, []string{"standalone", armotypes.HostContainerID}},
+		{`{"excludeNamespaces": [""]}`, []string{armotypes.HostContainerID}},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			t.Setenv("EXCLUDENAMESPACES", "")
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(tt.file), 0o644))
+			cfg, err := config.LoadConfig(dir)
+			require.NoError(t, err)
+
+			var got []string
+			cw := &ContainerWatcher{
+				cfg:                 cfg,
+				containerCollection: &containercollection.ContainerCollection{},
+				objectCache:         &countingObjectCache{k8sCache: &countingK8sObjectCache{}},
+				metrics:             metricsmanager.NewMetricsMock(),
+				pool:                workerpool.New(1),
+			}
+			cw.callbacks = []containercollection.FuncNotify{func(notif containercollection.PubSubEvent) {
+				got = append(got, notif.Container.Runtime.ContainerID)
+			}}
+			for _, id := range []string{"standalone", armotypes.HostContainerID} {
+				container := &containercollection.Container{}
+				container.Runtime.ContainerID = id
+				cw.containerCallback(containercollection.PubSubEvent{Type: containercollection.EventTypeAddContainer, Container: container})
+			}
+			cw.pool.StopWait()
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

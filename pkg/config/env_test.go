@@ -107,6 +107,27 @@ func TestBlankIncludeNamespacesInTheFile(t *testing.T) {
 	}
 }
 
+// An empty entry in the file excludes the objects that have no namespace. It must not get lost in an upgrade.
+func TestBlankExcludeNamespacesInTheFile(t *testing.T) {
+	for _, tt := range []struct {
+		file, env string
+		unnamed   bool // monitored: an object without a namespace
+	}{
+		{`{"excludeNamespaces": [""]}`, "", false},
+		{`{"excludeNamespaces": ["kube-system", ""]}`, "", false},
+		{`{"excludeNamespaces": "kube-system,"}`, "", false},
+		{`{"excludeNamespaces": ["kube-system"]}`, "", true},
+		{`{"excludeNamespaces": []}`, "", true},
+		{`{"excludeNamespaces": [""]}`, "kube-system,", true}, // the variable replaces the list of the file
+	} {
+		t.Run(tt.file+tt.env, func(t *testing.T) {
+			cfg := loadWithEnv(t, tt.file, map[string]string{"EXCLUDENAMESPACES": tt.env})
+			assert.Equal(t, tt.unnamed, !cfg.SkipNamespace(""))
+			assert.False(t, cfg.SkipNamespace("production"))
+		})
+	}
+}
+
 // The Helm chart writes the lists as one string.
 func TestNamespaceListsWithSpacesInTheFile(t *testing.T) {
 	cfg := loadWithEnv(t, `{"excludeNamespaces": "kube-system, monitoring", "excludeJsonPaths": "a, b"}`, nil)
