@@ -756,20 +756,23 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 // normalizeLists removes the spaces that stay around the entries of a comma-separated list.
 // The entries are compared exactly, so " monitoring" would match no namespace.
 func (c *Config) normalizeLists() {
+	blank := func(name string) bool { return strings.TrimSpace(name) == "" }
 	for _, list := range [][]string{c.ExcludeJsonPaths, c.ExcludeNamespaces, c.IncludeNamespaces} {
 		for i := range list {
-			list[i] = strings.TrimSpace(list[i])
+			// a blank entry stays as it is: "" would match the objects that have no namespace
+			if !blank(list[i]) {
+				list[i] = strings.TrimSpace(list[i])
+			}
 		}
 	}
-	empty := func(name string) bool { return name == "" }
-	// an empty name would exclude the objects that have no namespace
-	c.ExcludeNamespaces = slices.DeleteFunc(c.ExcludeNamespaces, empty)
-	// a list without any name would exclude every namespace
-	if !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return name != "" }) {
-		c.IncludeNamespaces = nil
+	// a blank name must not exclude the objects that have no namespace
+	c.ExcludeNamespaces = slices.DeleteFunc(c.ExcludeNamespaces, blank)
+	// An include list without any name still includes no namespace. Without the list, all would be monitored.
+	if len(c.IncludeNamespaces) > 0 && !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return !blank(name) }) {
+		logger.L().Warning("includeNamespaces has only blank entries, so it matches no namespace")
 	}
 	for _, name := range slices.Concat(c.ExcludeNamespaces, c.IncludeNamespaces) {
-		if errs := validation.IsDNS1123Label(name); name != "" && len(errs) != 0 {
+		if errs := validation.IsDNS1123Label(name); !blank(name) && len(errs) != 0 {
 			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
 		}
 	}

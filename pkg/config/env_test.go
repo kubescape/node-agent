@@ -68,7 +68,7 @@ func TestNamespaceListsFromTheEnvironment(t *testing.T) {
 		{"include with spaces", "production, staging", "", []string{"default", ""}, []string{"production", "staging"}},
 		{"exclude with an empty entry", "", "kube-system, ,", []string{"kube-system"}, []string{"default", ""}},
 		{"include with an empty entry", "production, ,", "", []string{"default"}, []string{"production"}},
-		{"include without a name", " , ", "kube-system", []string{"kube-system"}, []string{"default", ""}},
+		{"include without a name", " , ", "kube-system", []string{"kube-system", "default", ""}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := loadWithEnv(t, `{}`, map[string]string{"INCLUDENAMESPACES": tt.include, "EXCLUDENAMESPACES": tt.exclude})
@@ -78,6 +78,31 @@ func TestNamespaceListsFromTheEnvironment(t *testing.T) {
 			for _, namespace := range tt.monitored {
 				assert.False(t, cfg.SkipNamespace(namespace), "%q is not monitored", namespace)
 			}
+		})
+	}
+}
+
+// An include list in a file that has only blank entries monitors no namespace. It must not become
+// "all namespaces" after an upgrade. Only a missing or an empty list means all.
+func TestBlankIncludeNamespacesInTheFile(t *testing.T) {
+	for _, tt := range []struct {
+		file           string
+		named, unnamed bool // monitored: the namespace "production", an object without a namespace
+	}{
+		{`{}`, true, true},
+		{`{"includeNamespaces": []}`, true, true},
+		{`{"includeNamespaces": ""}`, true, true},
+		{`{"includeNamespaces": [""]}`, false, true},
+		{`{"includeNamespaces": [" "]}`, false, false},
+		{`{"includeNamespaces": " "}`, false, false},
+		{`{"includeNamespaces": ","}`, false, true},
+		{`{"includeNamespaces": [""], "excludeNamespaces": ["kube-system"]}`, false, true},
+		{`{"includeNamespaces": ["production", " "]}`, true, false},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			cfg := loadWithEnv(t, tt.file, nil)
+			assert.Equal(t, tt.named, !cfg.SkipNamespace("production"))
+			assert.Equal(t, tt.unnamed, !cfg.SkipNamespace(""))
 		})
 	}
 }
