@@ -140,6 +140,26 @@ func TestSeccompProfileFailedRefreshKeepsPreviouslyWrittenPath(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(ns, "profile.json"))
 }
 
+func TestSeccompProfileSuccessfulRefreshKeepsEarlierPathForDeletion(t *testing.T) {
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	manager, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	obj := seccompProfile("ns", "old.json")
+	require.NoError(t, manager.AddSeccompProfile(obj))
+	obj.Spec.Containers[0].Path = "new.json"
+	require.NoError(t, manager.AddSeccompProfile(obj))
+
+	old := filepath.Join(kubelet, "seccomp", "ns", "old.json")
+	new := filepath.Join(kubelet, "seccomp", "ns", "new.json")
+	require.FileExists(t, old)
+	require.FileExists(t, new)
+	require.NoError(t, manager.DeleteSeccompProfile(obj))
+	require.NoFileExists(t, old)
+	require.NoFileExists(t, new)
+}
+
 func TestSeccompProfileRootRejectsRelativeEscape(t *testing.T) {
 	kubelet := t.TempDir()
 	t.Setenv("KUBELET_ROOT", kubelet)

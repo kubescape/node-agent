@@ -108,11 +108,10 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 		}
 		profilePaths.Add(profilePath)
 	}
-	// A failed refresh must not forget paths written by an earlier attempt.
-	if errs != nil {
-		if previous, ok := s.profilesPaths.Load(sp.GetUID()); ok {
-			profilePaths = profilePaths.Union(previous)
-		}
+	// Keep earlier paths until deletion, even when a successful refresh omits
+	// them. A running workload may still refer to an older profile file.
+	if previous, ok := s.profilesPaths.Load(sp.GetUID()); ok {
+		profilePaths = profilePaths.Union(previous)
 	}
 	s.profilesPaths.Set(sp.GetUID(), profilePaths)
 	return errs
