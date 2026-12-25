@@ -143,6 +143,15 @@ To use the fanotify implementation, the following requirements must be met:
 
 #### Renamed and Replaced Paths
 
+Fanotify obtains file metadata after the kernel event. A file may be replaced
+before the lookup, so the metadata can describe the successor. HTTP and stdout
+events include `fileMetadataStatus`. Alertmanager and syslog use
+`file_metadata_status`. A value of `unverified` means the metadata was read
+but cannot be tied to the original event object. A value of `unavailable`
+means the lookup failed. CSV keeps its existing columns and leaves file hash,
+size, inode, device, UID, GID and mode empty in both cases. Consumers must not
+treat those blank fields or zero values from unavailable data as observed root.
+
 Fanotify watches the directory that is at a configured path when node-agent starts. If that directory is renamed, its events have the new path. If another directory or file is put at the configured path, node-agent logs a warning at the next event of the old one, and does not monitor the new one until it restarts. Many programs replace a file instead of writing to it, so configure the directory of a file and not the file.
 
 node-agent keeps each configured path open. If a filesystem is mounted at such a path, and `/host` is mounted with `HostToContainer`, the host cannot unmount that filesystem while FIM runs.

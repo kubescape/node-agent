@@ -157,12 +157,15 @@ func (h *HostFimSensorFanotify) stripHostPath(fullPath string) string {
 
 // getFileMetadata retrieves detailed file metadata. The file is looked up in the watched directory
 // and not by its path, because another directory can be at that path now.
-func (h *HostFimSensorFanotify) getFileMetadata(event fanotify.Event) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32) {
+func (h *HostFimSensorFanotify) getFileMetadata(event fanotify.Event) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32, status string) {
 	var stat unix.Stat_t
 	if event.Fd <= 0 || unix.Fstatat(event.Fd, event.FileName, &stat, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW) != nil {
+		status = fimtypes.FileMetadataUnavailable
 		return
 	}
-	return stat.Size, stat.Ino, uint64(stat.Dev), time.Unix(stat.Mtim.Unix()), time.Unix(stat.Ctim.Unix()), stat.Uid, stat.Gid, stat.Mode
+	// The lookup happens after the event. A named child can have been
+	// replaced, and other attributes can change before they are read.
+	return stat.Size, stat.Ino, uint64(stat.Dev), time.Unix(stat.Mtim.Unix()), time.Unix(stat.Ctim.Unix()), stat.Uid, stat.Gid, stat.Mode, fimtypes.FileMetadataUnverified
 }
 
 // getProcessInfo returns the pid, name and arguments of the process that caused
@@ -216,7 +219,7 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Path = hostPath
 
 	// Get enhanced file metadata
-	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode := h.getFileMetadata(event)
+	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode, status := h.getFileMetadata(event)
 	fimEvent.FileSize = fileSize
 	fimEvent.FileInode = fileInode
 	fimEvent.FileDevice = fileDevice
@@ -225,6 +228,7 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Uid = uid
 	fimEvent.Gid = gid
 	fimEvent.Mode = mode
+	fimEvent.FileMetadataStatus = status
 
 	// Get information about the process that caused the event
 	processPid, processName, processArgs := h.getProcessInfo(event.Pid)

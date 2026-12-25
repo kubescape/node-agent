@@ -213,9 +213,7 @@ func (ce *CsvExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 		if event == nil {
 			continue
 		}
-		if err := csvWriter.Write([]string{
-			string(event.GetEventType()),
-			event.GetPath(),
+		metadata := []string{
 			event.GetFileHash(),
 			fmt.Sprintf("%d", event.GetFileSize()),
 			fmt.Sprintf("%d", event.GetFileInode()),
@@ -223,13 +221,24 @@ func (ce *CsvExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			fmt.Sprintf("%d", event.GetUid()),
 			fmt.Sprintf("%d", event.GetGid()),
 			fmt.Sprintf("%d", event.GetMode()),
+		}
+		status := hostfimsensor.FileMetadataStatusOf(event)
+		if status == hostfimsensor.FileMetadataUnverified || status == hostfimsensor.FileMetadataUnavailable {
+			// CSV has no status column. Keep its existing schema and leave
+			// unknown metadata empty instead of presenting it as verified.
+			clear(metadata)
+		}
+		record := []string{string(event.GetEventType()), event.GetPath()}
+		record = append(record, metadata...)
+		record = append(record,
 			fmt.Sprintf("%d", event.GetProcessPid()),
 			event.GetProcessName(),
 			strings.Join(event.GetProcessArgs(), " "),
 			event.GetHostName(),
 			event.GetAgentId(),
 			event.GetTimestamp().String(),
-		}); err != nil {
+		)
+		if err := csvWriter.Write(record); err != nil {
 			logrus.Errorf("failed to write FIM event to csv: %v", err)
 			return
 		}

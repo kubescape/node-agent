@@ -289,6 +289,9 @@ func (ame *AlertManagerExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEven
 				"severity":        "warning",
 			},
 		}
+		if status := hostfimsensor.FileMetadataStatusOf(event); status != "" {
+			myAlert.Labels["file_metadata_status"] = status
+		}
 		alerts = append(alerts, &myAlert)
 	}
 

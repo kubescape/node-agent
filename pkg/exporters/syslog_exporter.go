@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	defaultSyslogWriteTimeout     = 5 * time.Second
+	defaultSyslogWriteTimeout      = 5 * time.Second
 	defaultSyslogReconnectCooldown = 5 * time.Second
 )
 
@@ -330,6 +330,13 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 				},
 			},
 			Message: []byte(msgText),
+		}
+
+		if status := hostfimsensor.FileMetadataStatusOf(event); status != "" {
+			safeStatus, _ := encodeSyslogValue(status)
+			message.StructuredData[0].Parameters = append(message.StructuredData[0].Parameters, rfc5424.SDParam{
+				Name: "file_metadata_status", Value: safeStatus,
+			})
 		}
 
 		var err error
