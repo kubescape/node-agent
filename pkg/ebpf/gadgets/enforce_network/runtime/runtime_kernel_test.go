@@ -279,6 +279,13 @@ func cleanPins(t *testing.T) {
 // start runs the gadget. It returns the StartGadget error instead of failing.
 func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 	t.Helper()
+	return f.startWith(t, compiled, nil)
+}
+
+// startWith starts the gadget with extra gadget parameters (test switches,
+// which admit fault injection).
+func (f *kernelFixture) startWith(t *testing.T, compiled netpolicy.Compiled, extra map[string]string) error {
+	t.Helper()
 	cleanPins(t)
 	f.compiled = compiled
 	f.hooks = map[uint32]int{}
@@ -336,11 +343,15 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 			return nil
 		}, 100)
 	}))
+	values := map[string]string{}
+	for k, v := range extra {
+		values["operator.oci.ebpf."+k] = v
+	}
 	desired := &api.GadgetInstance{Id: "network-kernel-test", GadgetConfig: &api.GadgetRunRequest{Version: api.VersionGadgetRunProtocol,
-		ImageName: os.Getenv("NETWORK_IMAGE")}}
+		ImageName: os.Getenv("NETWORK_IMAGE"), ParamValues: values}}
 	if err := manager.StartGadget(f.ctx, desired, gadgetcontext.WithOrasReadonlyTarget(store),
 		gadgetcontext.WithAdditionalDataOperators(handler, New(), events),
-		WithConfig(Config{Policy: compiled})); err != nil {
+		WithConfig(Config{Policy: compiled, FaultInjection: len(extra) > 0})); err != nil {
 		return err
 	}
 	t.Cleanup(func() { manager.StopGadget(context.Background(), desired.Id) })

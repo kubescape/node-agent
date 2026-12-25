@@ -14,3 +14,9 @@ datasources:
   containers:
     annotations:
       cli.default-output-mode: none
+params:
+  ebpf:
+    net_fail_addr_reads:
+      key: net-fail-addr-reads
+      defaultValue: "0"
+      description: test only - nonzero fails every read of a bind, connect or send address (fault injection); the owner forces it to 0 outside kernel tests
