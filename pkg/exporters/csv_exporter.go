@@ -95,10 +95,9 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	defer csvFile.Close()
 
 	csvWriter := csv.NewWriter(csvFile)
-	defer csvWriter.Flush()
 
 	process := failedRule.GetRuntimeProcessDetails().ProcessTree
-	csvWriter.Write([]string{
+	if err := csvWriter.Write([]string{
 		failedRule.GetBaseRuntimeAlert().AlertName,
 		failedRule.GetRuleAlert().RuleDescription,
 		failedRule.GetBaseRuntimeAlert().FixSuggestions,
@@ -112,7 +111,15 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		ce.formatProcessID(process.Gid),
 		fmt.Sprintf("%d", process.PPID),
 		failedRule.GetBaseRuntimeAlert().Timestamp.String(),
-	})
+	}); err != nil {
+		logrus.Errorf("failed to write rule alert to csv: %v", err)
+		return
+	}
+
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		logrus.Errorf("failed to flush rule alert to csv: %v", err)
+	}
 }
 
 func writeRuleHeaders(csvPath string) {
