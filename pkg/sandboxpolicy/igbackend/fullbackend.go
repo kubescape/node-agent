@@ -133,6 +133,8 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 				agg = &report.StalledAudit
 			}
 			agg.Add(ll.TaskUsed, ll.TaskLimit, 0, name)
+			// A held count stays reported under the stall reason.
+			agg.AddHeld(ll)
 			ll.TaskLimited, ll.WorkLimited = false, false
 		}
 		if ll.TaskLimited {
@@ -141,6 +143,7 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 				agg = &report.TaskAudit
 			}
 			agg.Add(ll.TaskUsed, ll.TaskLimit, ll.Unreaped, name)
+			agg.AddHeld(ll)
 		}
 		if ll.WorkLimited {
 			agg := &report.WorkStrict

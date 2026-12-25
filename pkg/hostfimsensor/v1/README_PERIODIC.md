@@ -121,9 +121,14 @@ defer sensor.Stop()
 The periodic scanner detects the following types of changes:
 
 - **Create**: New files or directories
-- **Modify**: Changes to file content, permissions, or metadata
+- **Modify**: Changes to the content of a file, and a file or directory that is replaced by another one
+- **Chmod**: Changes to the permissions, the owner or the group of a file or directory
 - **Delete**: Removed files or directories
 - **Move**: Files that appear to have been moved (based on size and timestamp heuristics)
+
+If the content and the permissions or the owner change between two scans, both a modify and a chmod event are reported. A file that is moved or renamed and also gets other permissions or another owner is reported as moved or renamed and as chmod. If the file is also written, it can be reported as deleted and created.
+
+Deduplication reports repeated writes to the same file once per time window. A file that replaces it is another file. All other changes are reported each time. If two configured directories contain the same path, a change that both see in one scan is reported once.
 
 ### Event Data
 

@@ -1471,8 +1471,10 @@ func (i *sharedInstance) RootStatus() (uint64, bool) {
 // ExecLimitLeak reports this binding's own-limit (QUOTA) and account-leak
 // state from IG SharedBindingStatus. TaskLimited / WorkLimited are set only
 // when the refusal count is readable (RefusalsKnown) and moved within IG's
-// refusal window; Unreaped is meaningful only with the TASK share full. A
-// report only, never a Fault.
+// refusal window; TaskLimited is also set while IG holds an Audit binding past
+// its TASK limit (OverLimitHeld, readable or not), with the count of the
+// tasks whose checks could not be verified. Unreaped is meaningful only with the
+// TASK share full. A report only, never a Fault.
 func (i *sharedInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak {
 	status := i.session.Inspect()
 	out := sandboxpolicy.ExecLimitLeak{
@@ -1483,6 +1485,10 @@ func (i *sharedInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak {
 		out.TaskLimited = status.RefusedTaskActive
 		out.WorkLimited = status.RefusedWorkActive
 		out.Stalled = status.StalledActive
+	}
+	if status.OverLimitHeld {
+		out.TaskLimited, out.OverLimitHeld = true, true
+		out.OverLimitRunning, out.OverLimitKnown = status.OverLimitRunning, status.OverLimitKnown
 	}
 	if out.TaskLimited {
 		out.Unreaped = status.Unreaped

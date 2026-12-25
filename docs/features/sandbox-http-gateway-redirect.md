@@ -323,7 +323,23 @@ with), the first healthy round moves (the gate waits its own healthy period
 after the move); a round that only timed out keeps the normal wait, unless the last
 certificate answer cannot serve (cannot decrypt, or inside the margin). A standby that answers with the active pod's own UID is
 refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
-or none a refresh lists) is reported once and waits. Down means
+or none a refresh lists) is reported once and waits. The UID alone is not
+trusted: before the move, node-agent lists the TCP sockets listening in the
+node's network namespace (socket diagnostics, which report the cgroup of the
+task that made each socket; Linux 5.7 or later, with `tcp_diag` built in or
+loadable, which the kernel loads on demand: without it the move is refused and
+reported as socket diagnostics unavailable) and requires two things: the
+claimed pod (its cgroup or one below it) listens on both ports of the pair, and
+any other listener on those ports belongs to a gateway pod the last refresh
+listed, terminating ones still limited included (two pods share a port during
+the shared-port upgrade). A host-network
+process that took the free pair and claims a new pod's UID is refused, reported
+once per claimed UID while the refusal lasts, and waits. The check runs inside
+the probe round's deadline, so it never delays the lease renewal past one
+round; when a move is possible (a healthy standby seen, its directory checked) the health probes get the first 60% of the round, so an endpoint that
+accepts and never answers still leaves the check time. A dump that runs out of
+time, or that the kernel marks interrupted, is a refusal and the next round
+checks again. Down means
 what the gate counts unhealthy: Envoy or the processor does not answer, or the
 last certificate answer of the pod in use (kept while the endpoint is silent,
 as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
@@ -645,8 +661,11 @@ connection from the gateway's uid; it parses no traffic.
 
 **Protocol.** One request per connection on a unix socket
 (`/run/kubescape-sandbox-connector/connector.sock`):
-`socket <pod ip:port>\n`, the pod address as Envoy prints
-`%DOWNSTREAM_REMOTE_ADDRESS%`. The answer is `ok <destination>\n` with the
+`socket <pod ip:port>[ <listener port>]\n`, the pod address as Envoy prints
+`%DOWNSTREAM_REMOTE_ADDRESS%`, then optionally the gateway listener port the
+connection came in on (decimal, no leading zero). Today's `conns` key has no
+listener, so the port is checked and then ignored; the gateway's shim always
+sends it, so every node-agent release with the connector must accept it. The answer is `ok <destination>\n` with the
 socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
 socket created in the pod's namespace, already connecting to the connection's
 original destination: the gateway never chooses where it goes. The gateway's
@@ -661,7 +680,8 @@ node's connector serves.
 - the peer (`SO_PEERCRED`) is the gateway Envoy's uid, in a cgroup below a
   gateway pod's cgroup (one that carries node-agent's limit pins,
   `link_proxy_<cgroup id>_*`), else `EACCES`;
-- the request parses, else `EINVAL`;
+- the request parses, else `EINVAL`. `EINVAL` means only this: no later
+  check, nor a failed connect, answers it;
 - node-agent's guard is attached to the connector's own cgroup (queried with
   `BPF_PROG_QUERY` and checked by program name), and node-agent has pinned
   every link of it (its `connector_cgroups` entry is 2, written only after the
@@ -686,7 +706,9 @@ node's connector serves.
   rules that match root's sockets do not apply), and its owner is checked with
   `fstat`, else `EPERM`;
 - the connect itself runs under the guard and the limit: a denied destination
-  is `EPERM`.
+  is `EPERM`. Any other failed connect (no route, a link-local address with no
+  scope, ...) is `EHOSTUNREACH`, with the kernel's errno in the log line. The
+  gateway fails the connection closed either way.
 
 At start it refuses to run in a cgroup with child cgroups or without a
 `memory.max`, or with a socket directory that is not root-owned or is
