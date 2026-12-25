@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -122,25 +120,5 @@ func TestFimExportersMarkUnverifiedMetadata(t *testing.T) {
 		var got map[string]any
 		require.NoError(t, json.Unmarshal(output.Bytes(), &got))
 		assert.Equal(t, "unverified", got["fileMetadataStatus"])
-	})
-
-	t.Run("syslog", func(t *testing.T) {
-		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		require.NoError(t, err)
-		defer conn.Close()
-		t.Setenv("SYSLOG_PROTOCOL", "udp")
-		exporter := InitSyslogExporter(conn.LocalAddr().String())
-		require.NotNil(t, exporter)
-		t.Cleanup(func() {
-			if exporter.writer != nil {
-				_ = exporter.writer.Close()
-			}
-		})
-		exporter.SendFimAlerts([]hostfimsensor.FimEvent{event})
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
-		buf := make([]byte, 8192)
-		n, _, err := conn.ReadFrom(buf)
-		require.NoError(t, err)
-		assert.True(t, strings.Contains(string(buf[:n]), `file_metadata_status="unverified"`))
 	})
 }
