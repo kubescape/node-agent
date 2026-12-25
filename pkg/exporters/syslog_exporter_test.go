@@ -593,6 +593,9 @@ func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
 		wantUID, wantGID string
 	}{
 		{name: "values", uid: ptr.To(uint32(1000)), gid: ptr.To(uint32(3000)), wantUID: `uid="1000"`, wantGID: `gid="3000"`},
+		{name: "root", uid: ptr.To(uint32(0)), gid: ptr.To(uint32(0)), wantUID: `uid="0"`, wantGID: `gid="0"`},
+		{name: "missing uid", gid: ptr.To(uint32(0)), wantUID: `uid="0"`, wantGID: `gid="0"`},
+		{name: "missing gid", uid: ptr.To(uint32(0)), wantUID: `uid="0"`, wantGID: `gid="0"`},
 		{name: "missing", wantUID: `uid="0"`, wantGID: `gid="0"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,6 +616,8 @@ func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
 			require.NoError(t, err)
 			assert.Contains(t, string(buf[:n]), " "+tc.wantUID)
 			assert.Contains(t, string(buf[:n]), " "+tc.wantGID)
+			assert.Contains(t, string(buf[:n]), fmt.Sprintf(` uid_available="%t"`, tc.uid != nil))
+			assert.Contains(t, string(buf[:n]), fmt.Sprintf(` gid_available="%t"`, tc.gid != nil))
 		})
 	}
 }
