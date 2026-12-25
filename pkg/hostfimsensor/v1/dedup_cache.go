@@ -2,6 +2,7 @@ package hostfimsensor
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -12,6 +13,7 @@ import (
 
 // dedupCache handles de-duplication of FIM events using expirable.LRU
 type dedupCache struct {
+	mu         sync.Mutex                        // several listeners can report the same event
 	cache      *expirable.LRU[string, time.Time] // key: "path:operation", value: timestamp
 	maxSize    int
 	timeWindow time.Duration
@@ -50,6 +52,9 @@ func (dc *dedupCache) isDuplicate(path string, operation fimtypes.FimEventType) 
 		logger.L().Debug("FIM dedup cache is nil, skipping deduplication")
 		return false
 	}
+
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
 
 	key := eventKey(path, operation)
 	now := time.Now()

@@ -417,6 +417,8 @@ change does not configure other Kubescape components or modify the Helm chart.
 
 Each entry is `host:port` or a URL with the scheme `http` or `https` and an optional path prefix, for example `https://monitoring.example.com/alertmanager`. Without a scheme, `http` is used.
 
+The exporter collapses repeated slashes and resolves `.` and `..` in the prefix before appending `/api/v2/alerts`. For example, `/team//alerts` sends alerts to `/team/alerts/api/v2/alerts`. If you use a reverse proxy, configure it to route the normalized path.
+
 #### Syslog Exporter
 
 ```json
@@ -462,7 +464,7 @@ Prevents alert fatigue by limiting how often the same rule fires:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type |
+| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type: `fanotify` or `periodic`. When fanotify cannot be used, the periodic backend is used instead |
 | `fim::batchConfig::maxBatchSize` | int | `1000` | Max events per batch |
 | `fim::batchConfig::batchTimeout` | duration | `1m` | Batch flush timeout |
 | `fim::dedupConfig::dedupEnabled` | bool | `true` | Enable deduplication |
