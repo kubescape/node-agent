@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -16,13 +18,13 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
-	"github.com/kubescape/node-agent/pkg/exporters"
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
-	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1"
+	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway/proxyallow"
 	"github.com/spf13/viper"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -148,6 +150,7 @@ type Config struct {
 	EnableSbomGeneration           bool                                 `mapstructure:"sbomGenerationEnabled"`
 	EnableSeccomp                  bool                                 `mapstructure:"seccompServiceEnabled"`
 	HostMonitoringEnabled          bool                                 `mapstructure:"hostMonitoringEnabled"`
+	NestedContainersEnabled        bool                                 `mapstructure:"nestedContainersEnabled"`
 	HostSBOMRescanInterval         time.Duration                        `mapstructure:"hostSBOMRescanInterval"`
 	HostSbomScanParallelism        int                                  `mapstructure:"hostSbomScanParallelism"`
 	HostSbomOffloadEnabled         bool                                 `mapstructure:"hostSbomOffloadEnabled"`
@@ -161,7 +164,7 @@ type Config struct {
 	ExcludeLabels                  map[string][]string                  `mapstructure:"excludeLabels"`
 	ExcludeNamespaces              []string                             `mapstructure:"excludeNamespaces"`
 	ExitCleanup                    processtreecreator.ExitCleanupConfig `mapstructure:"exitCleanup"`
-	Exporters                      exporters.ExportersConfig            `mapstructure:"exporters"`
+	Exporters                      exporterconfig.ExportersConfig       `mapstructure:"exporters"`
 	FIM                            FIMConfig                            `mapstructure:"fim"`
 	IgnoreRuleBindings             bool                                 `mapstructure:"ignoreRuleBindings"`
 	IncludeNamespaces              []string                             `mapstructure:"includeNamespaces"`
@@ -233,19 +236,17 @@ type FIMDirectoryConfig struct {
 
 // FIMExportersConfig defines which exporters to use for FIM events
 type FIMExportersConfig struct {
-	StdoutExporter           *bool                         `mapstructure:"stdoutExporter"`
-	HTTPExporterConfig       *exporters.HTTPExporterConfig `mapstructure:"httpExporterConfig"`
-	SyslogExporter           string                        `mapstructure:"syslogExporterURL"`
-	CsvFimExporterPath       string                        `mapstructure:"CsvFimExporterPath"`
-	AlertManagerExporterUrls []string                      `mapstructure:"alertManagerExporterUrls"`
+	StdoutExporter           *bool                              `mapstructure:"stdoutExporter"`
+	HTTPExporterConfig       *exporterconfig.HTTPExporterConfig `mapstructure:"httpExporterConfig"`
+	SyslogExporter           string                             `mapstructure:"syslogExporterURL"`
+	CsvFimExporterPath       string                             `mapstructure:"CsvFimExporterPath"`
+	AlertManagerExporterUrls []string                           `mapstructure:"alertManagerExporterUrls"`
 }
 
-// SandboxPolicyEngineConfig holds the sandbox policy engine keys. The
-// default build selects its engine from the running kernel and only reads
-// the image roots (SandboxSharedProductFrom; Engine and SharedImages are
-// deprecated and ignored there);
-// sandbox_shared_qualification builds select the qualification engine from
-// Engine and SharedProfileFile (SandboxSharedQualificationFrom).
+// SandboxPolicyEngineConfig holds the sandbox policy engine keys. The agent
+// selects its engine from the running kernel and only reads the image roots
+// (SandboxSharedProductFrom; Engine and SharedImages are deprecated and
+// ignored, a set SharedProfileFile is refused).
 type SandboxPolicyEngineConfig struct {
 	Engine              string `mapstructure:"sandboxPolicyEngine"`
 	SharedProfileFile   string `mapstructure:"sandboxPolicySharedProfileFile"`
@@ -274,8 +275,14 @@ type SandboxPolicyGatewayConfig struct {
 	// health listener on the node address.
 	ListenPort int `mapstructure:"sandboxPolicyGatewayListenPort"`
 	HealthPort int `mapstructure:"sandboxPolicyGatewayHealthPort"`
+	// HandoffPort and HandoffHealthPort are the second pair of the blue/green gateway upgrade (both 0: off).
+	HandoffPort       int `mapstructure:"sandboxPolicyGatewayHandoffPort"`
+	HandoffHealthPort int `mapstructure:"sandboxPolicyGatewayHandoffHealthPort"`
 	// LookupSocket is the unix socket node-agent serves workload lookups on.
 	LookupSocket string `mapstructure:"sandboxPolicyGatewayLookupSocket"`
+	// ActivePortFile is where the blue/green handoff publishes the listener port in use, for the gateway pods'
+	// readiness; its directory holds no gateway socket, so node-agent alone writes there.
+	ActivePortFile string `mapstructure:"sandboxPolicyGatewayActivePortFile"`
 	// ProcessorGID is the gateway processor's group: it may read the conns and bindings pins and use the lookup socket (0: root only).
 	ProcessorGID int `mapstructure:"sandboxPolicyGatewayProcessorGID"`
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
@@ -301,6 +308,8 @@ type SandboxPolicyGatewayConfig struct {
 	// NetnsUpstream keeps a link per bound pod IP in NetnsLinkDir naming the pod's network namespace, for the gateway's upstream connections.
 	NetnsUpstream bool   `mapstructure:"sandboxPolicyGatewayNetnsUpstream"`
 	NetnsLinkDir  string `mapstructure:"sandboxPolicyGatewayNetnsLinkDir"`
+	// NetnsConnectorContainer is the container of node-agent's own pod that runs the netns connector.
+	NetnsConnectorContainer string `mapstructure:"sandboxPolicyGatewayNetnsConnectorContainer"`
 	// deniedKey is the key ProxyDeniedCIDRs was read from ("": its own).
 	deniedKey string
 }
@@ -332,8 +341,34 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
 		}
 	}
+	if g.HandoffPort != 0 || g.HandoffHealthPort != 0 {
+		ports := map[int]string{}
+		for _, p := range []struct {
+			name string
+			port int
+		}{{"sandboxPolicyGatewayListenPort", g.ListenPort}, {"sandboxPolicyGatewayHealthPort", g.HealthPort}, {"sandboxPolicyGatewayHandoffPort", g.HandoffPort}, {"sandboxPolicyGatewayHandoffHealthPort", g.HandoffHealthPort}} {
+			if p.port < 1 || p.port > 65535 {
+				return fmt.Errorf("%s must be a port number when the handoff is on, got %d", p.name, p.port)
+			}
+			if other, dup := ports[p.port]; dup {
+				return fmt.Errorf("%s and %s are both %d", other, p.name, p.port)
+			}
+			ports[p.port] = p.name
+		}
+	}
+	if g.ActivePortFile != "" && (!filepath.IsAbs(g.ActivePortFile) || filepath.Clean(g.ActivePortFile) != g.ActivePortFile ||
+		filepath.Dir(g.ActivePortFile) == "/" || g.ActivePortFile == g.LookupSocket ||
+		(g.LookupSocket != "" && filepath.Dir(g.ActivePortFile) == filepath.Dir(g.LookupSocket))) {
+		return fmt.Errorf("sandboxPolicyGatewayActivePortFile must be a clean absolute path in a directory of its own (not the lookup socket's, which gateway pods share), got %q", g.ActivePortFile)
+	}
+	if (g.HandoffPort != 0 || g.HandoffHealthPort != 0) && g.ActivePortFile == "" {
+		return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayActivePortFile")
+	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
+	}
+	if g.NetnsUpstream && g.NetnsConnectorContainer == "" {
+		return errors.New("sandboxPolicyGatewayNetnsConnectorContainer must name the netns connector's container")
 	}
 	if g.ProcessorGID < 0 || g.ProcessorGID > math.MaxInt32 {
 		return fmt.Errorf("sandboxPolicyGatewayProcessorGID must be a group id from 0 to %d, got %d", math.MaxInt32, g.ProcessorGID)
@@ -365,7 +400,7 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a label selector with a key=value or key in (...) term, got %q", g.ProxyPodSelector)
 	}
 	for _, d := range g.ProxyAllowedDestinations {
-		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
+		if _, err := proxyallow.ParseProxyAllow(d); err != nil {
 			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
 		}
 	}
@@ -427,7 +462,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)
+	viper.SetDefault("sandboxPolicyGatewayHandoffPort", 0)
+	viper.SetDefault("sandboxPolicyGatewayHandoffHealthPort", 0)
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
+	viper.SetDefault("sandboxPolicyGatewayActivePortFile", "/run/kubescape-sandbox-handoff/active-port")
 	viper.SetDefault("sandboxPolicyGatewayProcessorGID", 0)
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
@@ -443,6 +481,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
 	viper.SetDefault("sandboxPolicyGatewayNetnsUpstream", false)
 	viper.SetDefault("sandboxPolicyGatewayNetnsLinkDir", "/run/kubescape-sandbox/netns")
+	viper.SetDefault("sandboxPolicyGatewayNetnsConnectorContainer", "netns-connector")
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")
@@ -520,6 +559,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("seccompProfileBackend", "storage") // "storage" or "crd"
 	viper.SetDefault("containerEolNotificationBuffer", 100)
 	viper.SetDefault("hostMonitoringEnabled", false)
+	viper.SetDefault("nestedContainersEnabled", true)
 	// HostSBOMRescanInterval is how often the host's root-filesystem SBOM is
 	// regenerated. It is scoped exclusively to the host SBOM lifecycle (see
 	// pkg/sbommanager/v1/host_sbom.go): the container SBOM path stays one-shot
@@ -547,6 +587,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// container scans keep using the sidecar.
 	viper.SetDefault("hostSbomOffloadEnabled", true)
 	viper.SetDefault("standaloneMonitoringEnabled", false)
+	// Node profiles and network streams read the method from here, not from
+	// the copy that the HTTP exporter validates.
+	viper.SetDefault("exporters::httpExporterConfig::method", exporterconfig.DefaultMethod)
 	// HTTP Exporter Alert Bulking defaults
 	viper.SetDefault("exporters::httpExporterConfig::bulkMaxAlerts", 50)
 	viper.SetDefault("exporters::httpExporterConfig::bulkTimeoutSeconds", 10)
@@ -590,6 +633,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
+	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
@@ -669,6 +713,64 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
+// in the config file. Viper lowercases map keys, but Kubernetes label keys are
+// case-sensitive, so a key with an uppercase letter would match no pod.
+// It only does so when the file has excludeLabels as one object. Viper merges the
+// other forms by its own rules, so they stay as Viper decoded them.
+func (c *Config) restoreExcludeLabelKeys(path string) {
+	if len(c.ExcludeLabels) == 0 || path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var file map[string]any
+	if err := json.Unmarshal(data, &file); err != nil {
+		return
+	}
+	var written map[string]any
+	for setting, value := range file {
+		name, _, _ := strings.Cut(setting, "::")
+		if !strings.EqualFold(name, "excludeLabels") {
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok || name != setting || written != nil {
+			return
+		}
+		written = object
+	}
+	spellings := map[string]int{}
+	for key := range written {
+		spellings[strings.ToLower(key)]++
+	}
+	labels := maps.Clone(c.ExcludeLabels)
+	for key := range written {
+		delete(labels, strings.ToLower(key))
+	}
+	for key, value := range written {
+		values, ok := c.ExcludeLabels[strings.ToLower(key)]
+		if !ok {
+			continue
+		}
+		if spellings[strings.ToLower(key)] > 1 {
+			// Viper keeps one value for keys that differ only in case, so read each
+			// one on its own. An environment variable still wins over the file.
+			v := viper.NewWithOptions(viper.KeyDelimiter("::"))
+			v.AutomaticEnv()
+			v.SetDefault("excludeLabels::"+key, value)
+			values = nil
+			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+				return
+			}
+		}
+		labels[key] = values
+	}
+	c.ExcludeLabels = labels
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {
@@ -822,8 +924,8 @@ func (c *FIMConfig) GetFIMPathConfigs() []hostfimsensor.HostFimPathConfig {
 }
 
 // GetFIMExportersConfig returns the exporters configuration for FIM
-func (c *FIMConfig) GetFIMExportersConfig() exporters.ExportersConfig {
-	return exporters.ExportersConfig{
+func (c *FIMConfig) GetFIMExportersConfig() exporterconfig.ExportersConfig {
+	return exporterconfig.ExportersConfig{
 		StdoutExporter:           c.Exporters.StdoutExporter,
 		HTTPExporterConfig:       c.Exporters.HTTPExporterConfig,
 		SyslogExporter:           c.Exporters.SyslogExporter,

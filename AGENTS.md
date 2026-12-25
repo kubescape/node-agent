@@ -95,7 +95,7 @@ Invariant: a test proves a change only if it fails on the code before the change
 - The agent targets Linux only (`make binary` sets `GOOS=linux`). Many `_linux.go` files have no non-Linux counterpart, and that is expected. Do not ask for portability or `_other.go` stubs, unless the package already has one.
 - Report style and formatting only when it changes behaviour. The unit-test job runs `go test -exec sudo` after `make gadgets`.
 - The `-race` step in `go-basic-tests.yaml` runs only when `CGO_ENABLED` is 1, and the PR workflow passes 0. Do not assume CI found data races.
-- Tests behind a build tag (`component`, `*_kernel`, `sandbox_shared_qualification`) are not part of the unit-test job.
+- Tests behind a build tag (`component`, `*_kernel`, `exec_coexist_kernel`) are not part of the unit-test job.
 - `go.mod` has several `replace` lines (inspektor-gadget, syft, cilium/ebpf and others). New code must use symbols that exist at the pinned versions. The `check-ig-pin` workflow runs `make check-ig-pin` when `go.mod` changes.
 
 ### Do not comment on

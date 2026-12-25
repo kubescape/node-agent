@@ -41,6 +41,12 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// DrainPort is a second listener port on Gateway's address whose accepted connections still get their original
+	// destination: the gateway pod the redirect moved away from, while it drains (0: none).
+	DrainPort uint16
+	// HealthPort is the health port of Gateway's gateway pod, kept in cfg for node-agent alone: a run with the handoff
+	// off reads it to probe the pod an earlier run redirected to (0: none).
+	HealthPort uint16
 	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
 	ProcessorGID int
 }
@@ -79,10 +85,17 @@ type Redirect struct {
 	links []link.Link
 	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, and
 	// proxyUnpinned those whose pin failed, by program, under proxyMu.
-	proxyMu            sync.Mutex
-	proxyLinks         map[uint64][]link.Link
-	proxyUnpinned      map[uint64]map[string]link.Link
-	pinDir, cgroupRoot string
+	proxyMu       sync.Mutex
+	proxyLinks    map[uint64][]link.Link
+	proxyUnpinned map[uint64]map[string]link.Link
+	// connectorLinks and connectorUnpinned are the same for the netns connector's guard.
+	connectorLinks    map[uint64][]link.Link
+	connectorUnpinned map[uint64]map[string]link.Link
+	// connectorGuardedAt is when the connector was last seen guarded (CLOCK_MONOTONIC ns, 0: never),
+	// also by an earlier process (the pinned mark); connectorSeenPinned: the mark is current.
+	connectorGuardedAt  atomic.Int64
+	connectorSeenPinned atomic.Bool
+	pinDir, cgroupRoot  string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
 	limitFailed atomic.Bool
 	// cfgMu orders the read-modify-writes of cfg.
@@ -152,6 +165,8 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	// The grace ends when it would have ended had this process not restarted.
+	r.connectorGuardedAt.Store(readConnectorSeen(opts.PinDir))
 	for name := range carried {
 		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
 			r.Close()
@@ -165,7 +180,7 @@ func Load(opts Options) (*Redirect, error) {
 	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
-	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &lease); err != nil {
+	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &cfgPorts{drain: opts.DrainPort, health: opts.HealthPort}, &lease); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -187,6 +202,10 @@ func Load(opts Options) (*Redirect, error) {
 		r.Close()
 		return nil, fmt.Errorf("httpgateway: adopt gateway pod links: %w", err)
 	}
+	if err := r.adoptConnectorLinks(); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("httpgateway: adopt connector guard links: %w", err)
+	}
 	return r, nil
 }
 
@@ -198,12 +217,14 @@ func (r *Redirect) Close() {
 	}
 	r.links = nil
 	r.proxyMu.Lock()
-	for _, links := range r.proxyLinks {
-		for _, l := range links {
-			_ = l.Close()
+	for _, set := range []map[uint64][]link.Link{r.proxyLinks, r.connectorLinks} {
+		for _, links := range set {
+			for _, l := range links {
+				_ = l.Close()
+			}
 		}
 	}
-	r.proxyLinks, r.proxyUnpinned = nil, nil
+	r.proxyLinks, r.proxyUnpinned, r.connectorLinks, r.connectorUnpinned = nil, nil, nil, nil
 	r.proxyMu.Unlock()
 	if r.coll != nil {
 		r.coll.Close()
@@ -212,7 +233,9 @@ func (r *Redirect) Close() {
 }
 
 // Remove detaches the redirect and removes every pin under dir. A directory
-// that does not exist is not an error.
+// that does not exist is not an error. The netns connector's guard links of a
+// cgroup the kernel has not released stay pinned, with connector_cgroups: a
+// socket the connector handed out may still live, and needs its guard.
 func Remove(dir string) error {
 	var errs []error
 	for _, a := range attachments {
@@ -237,11 +260,34 @@ func Remove(dir string) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	live := map[string]bool{}
 	for _, e := range entries {
+		if _, _, ok := parseCgroupLinkPin(e.Name(), connectorPinPrefix); ok && liveConnectorPin(filepath.Join(dir, e.Name())) {
+			live[e.Name()] = true
+		}
+	}
+	kept := len(live) > 0
+	for _, e := range entries {
+		if live[e.Name()] || kept && e.Name() == MapConnectorCgroups {
+			continue
+		}
 		errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
 	}
-	errs = append(errs, os.Remove(dir))
+	if !kept {
+		errs = append(errs, os.Remove(dir))
+	}
 	return errors.Join(errs...)
+}
+
+// liveConnectorPin reports whether a connector guard link pin may still guard a socket: its cgroup is
+// not released, or the link cannot be read (kept, to be safe).
+func liveConnectorPin(pin string) bool {
+	l, err := link.LoadPinnedLink(pin, nil)
+	if err != nil {
+		return true
+	}
+	defer func() { _ = l.Close() }()
+	return !cgroupsReleased([]link.Link{l})
 }
 
 // attachOne returns the program's link at the target cgroup (inode ino). A
@@ -459,7 +505,22 @@ func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	if err := checkGateway(gw, gw6); err != nil {
 		return err
 	}
-	return r.writeConfig(gw, gw6, nil)
+	return r.writeConfig(gw, gw6, nil, nil)
+}
+
+// SetGatewayDraining is SetGateway that also names drain, the listener port the redirect leaves: the connections
+// it accepted still get their original destination while that gateway pod drains (0: none). health is gw's pod's
+// health port.
+func (r *Redirect) SetGatewayDraining(gw netip.AddrPort, gw6 netip.Addr, health, drain uint16) error {
+	if err := checkGateway(gw, gw6); err != nil {
+		return err
+	}
+	return r.writeConfig(gw, gw6, &cfgPorts{drain: drain, health: health}, nil)
+}
+
+// cfgPorts are the ports of cfg besides the gateway's: the draining listener and, for node-agent, the health port.
+type cfgPorts struct {
+	drain, health uint16
 }
 
 // leaseState is the lease part of cfg: its end, and whether a lapse still waits for its recovery.
@@ -481,23 +542,30 @@ func encodeLease(value []byte, st leaseState) {
 	binary.NativeEndian.PutUint32(value[pendingOffset:], pending)
 }
 
-// writeConfig writes cfg with st, or with the lease state it holds when st is nil.
-func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState) error {
+// writeConfig writes cfg with st and ports, or with the lease state and ports it holds when they are nil.
+func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, ports *cfgPorts, st *leaseState) error {
 	r.cfgMu.Lock()
 	defer r.cfgMu.Unlock()
 	var value [configSize]byte
-	if st == nil {
+	if st == nil || ports == nil {
 		if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
 			return fmt.Errorf("httpgateway: read the lease: %w", err)
 		}
-		held := decodeLease(value[:])
-		st = &held
+		if st == nil {
+			held := decodeLease(value[:])
+			st = &held
+		}
+		if ports == nil {
+			ports = &cfgPorts{drain: binary.BigEndian.Uint16(value[drainOffset:]), health: binary.BigEndian.Uint16(value[healthOffset:])}
+		}
 		value = [configSize]byte{}
 	}
 	if gw.IsValid() {
 		a := gw.Addr().Unmap().As4()
 		copy(value[0:4], a[:])
 		binary.BigEndian.PutUint16(value[4:], gw.Port())
+		binary.BigEndian.PutUint16(value[drainOffset:], ports.drain)
+		binary.BigEndian.PutUint16(value[healthOffset:], ports.health)
 		if gw6.IsValid() {
 			a6 := gw6.As16()
 			copy(value[8:24], a6[:])
@@ -510,9 +578,12 @@ func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState
 	return nil
 }
 
-// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until, recovery_pending, pad.
+// configSize is the cfg value: gateway_ip4, gateway_port, drain_port, gateway_ip6, lease_until, recovery_pending, pad.
+// node-agent alone keeps the gateway pod's health port in the pad (no program reads it).
 const (
 	configSize    = 40
+	drainOffset   = 6
+	healthOffset  = 36
 	leaseOffset   = 24
 	pendingOffset = 32
 )
@@ -528,6 +599,39 @@ func monoNow() (uint64, error) {
 		return 0, fmt.Errorf("httpgateway: read the monotonic clock: %w", err)
 	}
 	return uint64(ts.Nano()), nil
+}
+
+// PinnedGatewayPort returns the redirect listener port an earlier run left in the pinned cfg (0: none).
+func PinnedGatewayPort(dir string) (uint16, error) {
+	p, _, _, err := PinnedGatewayPorts(dir)
+	return p, err
+}
+
+// PinnedGatewayPorts returns the listener port, its pod's health port and the draining listener an earlier run left
+// in the pinned cfg (0: none; the health port is 0 from a run that did not keep it).
+func PinnedGatewayPorts(dir string) (listener, health, drain uint16, err error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < 6 {
+		return 0, 0, 0, nil
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return 0, 0, 0, fmt.Errorf("httpgateway: read the pinned cfg: %w", err)
+	}
+	if len(value) >= healthOffset+2 {
+		health = binary.BigEndian.Uint16(value[healthOffset:])
+	}
+	if len(value) >= drainOffset+2 {
+		drain = binary.BigEndian.Uint16(value[drainOffset:])
+	}
+	return binary.BigEndian.Uint16(value[4:6]), health, drain, nil
 }
 
 // pinnedLease returns the lease state Load starts with: the pinned cfg's, also from an older layout that has it.
@@ -645,7 +749,7 @@ func (r *Redirect) Binding(cgroup uint64) (Binding, bool, error) {
 		}
 		return Binding{}, false, err
 	}
-	b, err := decodeBinding(value[:])
+	b, err := DecodeBinding(value[:])
 	return b, err == nil, err
 }
 
@@ -691,7 +795,7 @@ func (r *Redirect) Bindings() (map[uint64]Binding, error) {
 	var value [BindingValueSize]byte
 	it := r.coll.Maps[MapBindings].Iterate()
 	for it.Next(&cgroup, &value) {
-		b, err := decodeBinding(value[:])
+		b, err := DecodeBinding(value[:])
 		if err != nil {
 			return nil, err
 		}
@@ -711,7 +815,7 @@ func (r *Redirect) Conns() (map[ConnKey]Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c, err := decodeConn(value[:])
+		c, err := DecodeConn(value[:])
 		if err != nil {
 			return nil, err
 		}

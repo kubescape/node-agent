@@ -208,12 +208,21 @@ func listeningTCPPorts(pid uint32) (map[uint16]struct{}, error) {
 	return ports, nil
 }
 
+// parseListeningPorts adds the ports of the sockets in state LISTEN (0A) to
+// ports. The kernel lists all of them before the sockets in any other state
+// (tcp_seq_start in net/ipv4/tcp_ipv4.c), so it stops at the first row in
+// another state. The kernel builds the rows as they are read, so the cost does
+// not grow with the number of connections. Without a row in another state, the
+// kernel still searches the connection table of the whole node.
 func parseListeningPorts(r io.Reader, ports map[uint16]struct{}) error {
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) < 4 || fields[3] != "0A" {
+		if len(fields) < 4 || fields[3] == "st" { // "st": the header
 			continue
+		}
+		if fields[3] != "0A" {
+			return nil
 		}
 		i := strings.LastIndexByte(fields[1], ':')
 		if i < 0 {
@@ -228,6 +237,10 @@ func parseListeningPorts(r io.Reader, ports map[uint16]struct{}) error {
 	return sc.Err()
 }
 
+// unsolicitedIngress reports an incoming TCP packet without a process (a packet
+// without a socket record) to a port the container does not listen on. The
+// gadgets send such packets only from a network namespace that holds a nested
+// container (docs/features/nested-containers.md).
 func (ehf *EventHandlerFactory) unsolicitedIngress(enrichedEvent *events.EnrichedEvent, container *containercollection.Container) bool {
 	if ehf.listeners == nil || enrichedEvent.Event.GetEventType() != utils.NetworkEventType {
 		return false

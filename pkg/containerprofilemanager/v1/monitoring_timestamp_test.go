@@ -9,6 +9,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/node-agent/pkg/config"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
 	"github.com/kubescape/node-agent/pkg/hostidentity"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/seccompmanager"
@@ -28,7 +29,7 @@ func TestSaveContainerProfile_DeferredOnlyPreservesReportTimestamps(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("QUEUE_DIR", t.TempDir())
 			storageClient := &storage.StorageHttpClientMock{}
-			cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil,
+			cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, nil, nil,
 				storageClient, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 			require.NoError(t, err)
 			t.Cleanup(cpm.Close)
@@ -83,12 +84,12 @@ func TestSaveContainerProfile_DeferredOnlyPreservesReportTimestamps(t *testing.T
 func TestSaveContainerProfile_RapidFlushesRetainUnresolvedPeer(t *testing.T) {
 	t.Setenv("QUEUE_DIR", t.TempDir())
 	sink := &storage.StorageHttpClientMock{}
-	cpm, err := NewContainerProfileManager(context.Background(), config.Config{UpdateDataPeriod: time.Minute}, nil, nil,
+	cpm, err := NewContainerProfileManager(context.Background(), config.Config{UpdateDataPeriod: time.Minute}, nil, nil, nil, nil,
 		sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cpm.Close)
 	inventory := newMockK8sInventory()
-	cpm.k8sInventory = inventory
+	cpm.k8sInventory = iginventory.New(inventory)
 	watched := hostidentity.BuildHostWatchedContainerData("node-1")
 	container := hostContainerWithIdentity(newHostPseudoContainer(), watched, "kubescape")
 	data := &containerData{
@@ -126,7 +127,7 @@ func TestSaveContainerProfile_DeferredOnlyReportsStatusChanges(t *testing.T) {
 		t.Run(transition, func(t *testing.T) {
 			t.Setenv("QUEUE_DIR", t.TempDir())
 			sink := &storage.StorageHttpClientMock{}
-			cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil,
+			cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, nil, nil,
 				sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 			require.NoError(t, err)
 			t.Cleanup(cpm.Close)

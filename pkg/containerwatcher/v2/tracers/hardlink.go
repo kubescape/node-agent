@@ -16,6 +16,7 @@ import (
 	orasoci "oras.land/oras-go/v2/content/oci"
 
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 )
 
 const (
@@ -104,7 +105,7 @@ func (ht *HardlinkTracer) eventOperator() operators.DataOperator {
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			for _, d := range gadgetCtx.GetDataSources() {
 				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					ht.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.HardlinkEventType})
+					ht.callback(&datasourceevent.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.HardlinkEventType})
 					return nil
 				}, opPriority)
 				if err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/syscalls"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	orasoci "oras.land/oras-go/v2/content/oci"
@@ -53,14 +54,14 @@ var syscallTestDatasource = sync.OnceValue(func() syscallTestDatasourceFields {
 
 // newSyscallEvent builds a synthetic "syscalls" datasource event carrying a single
 // resolvable syscall, with the given containerID (which may be empty, to stand in for
-// a host process not resolved to any container). It returns a *utils.DatasourceEvent
+// a host process not resolved to any container). It returns a *datasourceevent.DatasourceEvent
 // ready to be passed to (*SyscallTracer).callback.
 //
 // Packet ownership: callback releases the packet itself via event.Release() once it has
 // finished with it, so this helper must NOT also register a t.Cleanup release -- doing so
 // would release the same pooled packet twice, corrupting the datasource's pool for any
 // later NewPacketSingle call (see kubescape/node-agent#932's review).
-func newSyscallEvent(t *testing.T, containerID string) *utils.DatasourceEvent {
+func newSyscallEvent(t *testing.T, containerID string) *datasourceevent.DatasourceEvent {
 	t.Helper()
 
 	// Find a syscall number this build can resolve, so decodeSyscalls returns a
@@ -84,7 +85,7 @@ func newSyscallEvent(t *testing.T, containerID string) *utils.DatasourceEvent {
 	buf[knownNumber] = 1
 	require.NoError(t, fields.syscallsAcc.PutBytes(data, buf))
 
-	return &utils.DatasourceEvent{
+	return &datasourceevent.DatasourceEvent{
 		Data:       data,
 		Datasource: fields.ds,
 		EventType:  utils.SyscallEventType,

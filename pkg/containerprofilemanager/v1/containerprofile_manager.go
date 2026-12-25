@@ -12,20 +12,18 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager/v1/queue"
 	"github.com/kubescape/node-agent/pkg/dnsmanager"
-	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/objectcache"
-	"github.com/kubescape/node-agent/pkg/otelsetup"
+	"github.com/kubescape/node-agent/pkg/otelsetup/otelapi"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/seccompmanager"
-	"github.com/kubescape/node-agent/pkg/storage"
+	"github.com/kubescape/node-agent/pkg/storage/profileclient"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
@@ -99,10 +97,11 @@ type ContainerProfileManager struct {
 	pendingAdds       utils.PendingAdds
 	ctx               context.Context
 	cfg               config.Config
-	k8sClient         k8sclient.K8sClientInterface
+	k8sClient         containerprofilemanager.WorkloadGetter
+	endpointSlices    containerprofilemanager.EndpointSliceLister
 	k8sObjectCache    objectcache.K8sObjectCache
-	k8sInventory      common.K8sInventoryCache
-	storageClient     storage.ProfileCreator
+	k8sInventory      containerprofilemanager.K8sInventory
+	storageClient     profileclient.ProfileCreator
 	dnsResolverClient dnsmanager.DNSResolver
 	seccompManager    seccompmanager.SeccompManagerClient
 	enricher          containerprofilemanager.Enricher
@@ -132,7 +131,7 @@ type ContainerProfileManager struct {
 
 	completionNotifier objectcache.CompletionNotifier
 
-	lifecycleTracker *otelsetup.ProfileLifecycleTracker
+	lifecycleTracker *otelapi.ProfileLifecycleTracker
 
 	// syscallFlusher, if set, is called right before a container's final forced profile
 	// save to request an immediate out-of-band fetch of its not-yet-polled syscalls. See
@@ -149,7 +148,7 @@ func (cpm *ContainerProfileManager) SetCompletionNotifier(n objectcache.Completi
 }
 
 // SetK8sInventory sets the k8s inventory cache (primarily used in tests)
-func (cpm *ContainerProfileManager) SetK8sInventory(k8sInventory common.K8sInventoryCache) {
+func (cpm *ContainerProfileManager) SetK8sInventory(k8sInventory containerprofilemanager.K8sInventory) {
 	cpm.k8sInventory = k8sInventory
 }
 
@@ -177,13 +176,21 @@ func (cpm *ContainerProfileManager) notifyCompleted(containerID string) {
 	}
 }
 
-// NewContainerProfileManager creates a new container profile manager
+// NewContainerProfileManager creates a new container profile manager.
+//
+// k8sClient, endpointSlices and k8sInventory are how the manager reads the
+// cluster; each may be nil when there is no cluster. The K8s agent passes its
+// k8sclient.K8sClientInterface, k8sclient.NewEndpointSliceLister(k8sClient)
+// and, in Kubernetes mode, iginventory.New over the Inspektor Gadget k8s
+// inventory cache. The manager starts k8sInventory here and stops it in Close.
 func NewContainerProfileManager(
 	ctx context.Context,
 	cfg config.Config,
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
+	k8sInventory containerprofilemanager.K8sInventory,
 	k8sObjectCache objectcache.K8sObjectCache,
-	storageClient storage.ProfileCreator,
+	storageClient profileclient.ProfileCreator,
 	dnsResolverClient dnsmanager.DNSResolver,
 	seccompManager seccompmanager.SeccompManagerClient,
 	enricher containerprofilemanager.Enricher,
@@ -194,6 +201,7 @@ func NewContainerProfileManager(
 		ctx:                          ctx,
 		cfg:                          cfg,
 		k8sClient:                    k8sClient,
+		endpointSlices:               endpointSlices,
 		k8sObjectCache:               k8sObjectCache,
 		storageClient:                storageClient,
 		dnsResolverClient:            dnsResolverClient,
@@ -203,16 +211,12 @@ func NewContainerProfileManager(
 		containers:                   make(map[string]*ContainerEntry),
 		maxSniffTimeNotificationChan: make([]chan *containercollection.Container, 0),
 		cloudMetadata:                cloudMetadata,
-		lifecycleTracker:             otelsetup.NewProfileLifecycleTracker(),
+		lifecycleTracker:             otelapi.NewProfileLifecycleTracker(),
 	}
 
-	if cfg.KubernetesMode {
-		if k8sInventory, err := common.GetK8sInventoryCache(); err == nil && k8sInventory != nil {
-			containerProfileManager.k8sInventory = k8sInventory
-			k8sInventory.Start()
-		} else if err != nil {
-			logger.L().Debug("failed to initialize k8s inventory cache in container profile manager", helpers.Error(err))
-		}
+	if k8sInventory != nil {
+		containerProfileManager.k8sInventory = k8sInventory
+		k8sInventory.Start()
 	}
 
 	// Initialize queue
@@ -233,7 +237,7 @@ func NewContainerProfileManager(
 	// The queue holds its items until storage is first ready, when the
 	// storage client tells (node-agent then starts before storage).
 	var storageReady <-chan struct{}
-	if r, ok := storageClient.(storage.ReadyNotifier); ok {
+	if r, ok := storageClient.(profileclient.ReadyNotifier); ok {
 		storageReady = r.Ready()
 	}
 

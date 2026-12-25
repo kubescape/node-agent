@@ -33,23 +33,20 @@ verification for explicit local targets.
 ## Shared node engine (G020)
 
 `sharedengine.go` implements `FullEngine` over one node-wide IG shared
-collection, started lazily on the first binding. Two starts share it:
-
-- product (`sharedengine_start_product.go`, default build):
-  `NewSharedProductEngine` runs IG's product kernel gate
-  (`fullruntime.SharedProductKernel`) at agent start, loads the one
-  compiled-in image's profile and requires the trusted store to resolve the
-  image to the pinned manifest digest; it runs the gate and binds the digest
-  again before `StartNode`. It starts through `fullruntime.WithSharedNodeHost`.
-  Any refusal, a malformed gate result included, leaves an engine that never
-  starts and reports the reason (`SharedEngineUnavailable`).
-  `NewUnavailableSharedEngine` builds such an engine for a refusal made at
-  engine selection; a reason wrapping
-  `ErrKernelNotQualified` is reported as `KernelNotQualified`;
-- qualification (`sharedengine_start_qualification.go`, build tags
-  `sandbox_shared_qualification` and IG's `enforce_exec_shared_qualification`):
-  `NewSharedQualificationEngine` starts through the IG qualification seam and
-  never reports Ready.
+collection, started lazily on the first binding, through the product start
+(`sharedengine_start_product.go`):
+`NewSharedProductEngine` runs IG's product kernel gate
+(`fullruntime.SharedProductKernel`) at agent start, loads the one
+compiled-in image's profile and requires the trusted store to resolve the
+image to the manifest digest recorded in the agent binary; it runs the gate
+and binds the digest again before `StartNode`, and passes the manifest's eBPF
+layer digest to IG as the only object it may load
+(`SharedNodeConfig.ProductObjectSHA256`). It starts through `fullruntime.WithSharedNodeHost`.
+Any refusal, a malformed gate result included, leaves an engine that never
+starts and reports the reason (`SharedEngineUnavailable`).
+`NewUnavailableSharedEngine` builds such an engine for a refusal made at
+engine selection; a reason wrapping
+`ErrKernelNotQualified` is reported as `KernelNotQualified`.
 
 Start binds the trusted cgroup/init/CRI container ID; Activate and `UpdatePlan` compile the
 binding's single policy through IG (multi-policy plans are refused, D3), check
@@ -96,11 +93,11 @@ Only this engine opts its decoders into the D1 Audit fault on shared events
 (`deny 1, mode 1, error 1` as a would-deny `operational_error`); a decoder
 without that opt-in refuses a shared-event Audit fault. A non-shared Audit
 fault (the base event ABI) still decodes as a would-deny
-`operational_error`. A product
+`operational_error`. A
 binding's `Check` passes only when the node is Ready and
 `SharedBindingStatus.Protected` holds at the route generation the binding
 committed (attached, published, not WithdrawPending, no refused adoption, no
-fault); a qualification binding's `Check` always fails.
+fault).
 `ApplySharedNodeHealth` maps node Ready, the node's Degraded conditions and the
 fail-closed, fact and verdict-loss witnesses into node conditions (Degraded
 never makes Ready False, D2); a Ready product node keeps the controller's Ready

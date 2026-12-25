@@ -101,7 +101,7 @@ struct bypass_value {
 struct config {
 	__u32 gateway_ip4; // network order; 0: no gateway, nothing is redirected
 	__u16 gateway_port; // network order
-	__u16 pad;
+	__u16 drain_port; // network order; 0: none. The listener the redirect left, still answered while it drains
 	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
 	__u64 lease_until; // bpf_ktime_get_ns clock; node-agent renews it every probe round
 	__u32 recovery_pending; // node-agent only: a lapse whose direct connections are not closed yet
@@ -243,15 +243,25 @@ static __always_inline int has_gateway6(const struct config *c)
 	return c->gateway_ip6[0] | c->gateway_ip6[1] | c->gateway_ip6[2] | c->gateway_ip6[3];
 }
 
-// is_gateway reports a destination that is the gateway listener itself.
-static __always_inline int is_gateway(const struct config *c, const __u32 addr[4], __u16 port_net)
+// is_gateway_addr reports the gateway's own address.
+static __always_inline int is_gateway_addr(const struct config *c, const __u32 addr[4])
 {
-	if (!c || port_net != c->gateway_port)
-		return 0;
 	if (is_mapped(addr))
 		return c->gateway_ip4 && addr[3] == c->gateway_ip4;
 	return has_gateway6(c) && addr[0] == c->gateway_ip6[0] && addr[1] == c->gateway_ip6[1] &&
 	       addr[2] == c->gateway_ip6[2] && addr[3] == c->gateway_ip6[3];
+}
+
+// is_gateway reports a destination that is the gateway listener itself.
+static __always_inline int is_gateway(const struct config *c, const __u32 addr[4], __u16 port_net)
+{
+	return c && port_net == c->gateway_port && is_gateway_addr(c, addr);
+}
+
+// is_listener reports a gateway listener port: the one in use, or the one draining.
+static __always_inline int is_listener(const struct config *c, __u16 port_net)
+{
+	return port_net == c->gateway_port || (c->drain_port && port_net == c->drain_port);
 }
 
 // lease_lapsed reports that node-agent has not renewed its lease in time (0: never renewed).
@@ -492,11 +502,23 @@ int gw_sockops(struct bpf_sock_ops *skops)
 // Gateway pod cgroup programs (Linux 5.7+, the gateway's floor is 6.5), never attached at the root.
 // getsockopt answers SO_ORIGINAL_DST from `conns` by the accepted socket's peer; a miss fails with EPERM.
 // connect4/6 and sendmsg4/6 refuse a `proxy_deny` destination unless `proxy_allow` has it.
+// setsockopt refuses source routing (IP_OPTIONS, IPv6 routing headers).
+//
+// Netns connector cgroup programs (guard_*): the connector creates each upstream socket in a pod's
+// namespace and hands it to the gateway, so the socket keeps the connector's cgroup. Only a task of a
+// `connector_cgroups` cgroup may connect it (within the limit); any other task may bind it only to the
+// wildcard address and port 0, set only the options Envoy sets, and never get a packet to a listener.
 
 #define SOL_IP 0
 #define SOL_IPV6 41
+#define SOL_SOCKET 1
+#define SOL_TCP 6
 #define SO_ORIGINAL_DST 80
 #define PAGE_SIZE 4096
+#define IP_OPTIONS 4
+#define IPV6_2292PKTOPTIONS 6
+#define IPV6_2292RTHDR 5
+#define IPV6_RTHDR 57
 
 // Port (network order, 0: any) then address; the last two bytes are padding no prefix reaches.
 struct proxy_allow_key {
@@ -524,6 +546,8 @@ enum {
 	PSTAT_ORIGDST_ANSWERED,
 	PSTAT_ORIGDST_REFUSED,
 	PSTAT_CONNECT_REFUSED,
+	PSTAT_GUARD_REFUSED,
+	PSTAT_SOCKOPT_REFUSED,
 	PSTAT_MAX,
 };
 
@@ -533,6 +557,14 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } proxy_stats SEC(".maps");
+
+// The cgroups node-agent attached the guard to; their tasks own the sockets created there.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u64);
+	__type(value, __u8);
+} connector_cgroups SEC(".maps");
 
 static __always_inline void pbump(__u32 i)
 {
@@ -604,7 +636,8 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	l2 = sk->src_ip6[2];
 	l3 = sk->src_ip6[3];
 	asm volatile("" : "+r"(s4), "+r"(l0), "+r"(l1), "+r"(l2), "+r"(l3));
-	if (local_port != bpf_ntohs(c->gateway_port))
+	// The draining listener's connections were accepted before the redirect moved: still answered.
+	if (!is_listener(c, bpf_htons(local_port)))
 		return orig_dst_refused(ctx);
 	if (family == AF_INET) {
 		peer[3] = d4;
@@ -623,7 +656,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		return orig_dst_refused(ctx);
 	}
 	// Only a connection accepted on the gateway's own address is answered.
-	if (!is_gateway(c, local, c->gateway_port))
+	if (!is_gateway_addr(c, local))
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(k.addr, peer, sizeof(k.addr));
 	k.port = bpf_ntohs(peer_port);
@@ -632,7 +665,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(dst, v->addr, sizeof(dst));
 	// A connection made straight to the gateway would loop back into it.
-	if (is_gateway(c, dst, bpf_htons(v->port)))
+	if (is_gateway_addr(c, dst) && is_listener(c, bpf_htons(v->port)))
 		return orig_dst_refused(ctx);
 
 	if (level == SOL_IP) {
@@ -722,4 +755,135 @@ int proxy_sendmsg6(struct bpf_sock_addr *ctx)
 			  ctx->user_ip6[3] };
 
 	return proxy_permits(addr, ctx->user_port);
+}
+
+// source_routing reports an option that routes a socket past the destination its connect hook saw.
+static __always_inline int source_routing(__s32 level, __s32 optname)
+{
+	return (level == SOL_IP && optname == IP_OPTIONS) ||
+	       (level == SOL_IPV6 &&
+		(optname == IPV6_RTHDR || optname == IPV6_2292RTHDR || optname == IPV6_2292PKTOPTIONS));
+}
+
+SEC("cgroup/setsockopt")
+int proxy_sockopt(struct bpf_sockopt *ctx)
+{
+	__s32 level = ctx->level;
+	__s32 optname = ctx->optname;
+
+	// Pass-through: 0 keeps the caller's buffer over a page (-1 would skip the kernel's handler).
+	if (ctx->optlen > PAGE_SIZE)
+		ctx->optlen = 0;
+	if (source_routing(level, optname)) {
+		pbump(PSTAT_SOCKOPT_REFUSED);
+		return 0;
+	}
+	return 1;
+}
+
+// connector_task reports whether the calling task belongs to a connector cgroup.
+static __always_inline int connector_task(void)
+{
+	__u64 id = bpf_get_current_cgroup_id();
+
+	return bpf_map_lookup_elem(&connector_cgroups, &id) != 0;
+}
+
+static __always_inline int guard_refused(void)
+{
+	pbump(PSTAT_GUARD_REFUSED);
+	return 0;
+}
+
+SEC("cgroup/connect4")
+int guard_connect4(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { 0, 0, V4_MAPPED, ctx->user_ip4 };
+
+	if (!connector_task())
+		return guard_refused();
+	return proxy_permits(addr, ctx->user_port);
+}
+
+SEC("cgroup/connect6")
+int guard_connect6(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { ctx->user_ip6[0], ctx->user_ip6[1], ctx->user_ip6[2],
+			  ctx->user_ip6[3] };
+
+	if (!connector_task())
+		return guard_refused();
+	return proxy_permits(addr, ctx->user_port);
+}
+
+SEC("cgroup/bind4")
+int guard_bind4(struct bpf_sock_addr *ctx)
+{
+	__u32 ip = ctx->user_ip4;
+	__u32 port = ctx->user_port;
+
+	if (connector_task() || (ip == 0 && port == 0))
+		return 1;
+	return guard_refused();
+}
+
+SEC("cgroup/bind6")
+int guard_bind6(struct bpf_sock_addr *ctx)
+{
+	__u32 a0 = ctx->user_ip6[0];
+	__u32 a1 = ctx->user_ip6[1];
+	__u32 a2 = ctx->user_ip6[2];
+	__u32 a3 = ctx->user_ip6[3];
+	__u32 port = ctx->user_port;
+
+	if (connector_task() || ((a0 | a1 | a2 | a3) == 0 && port == 0))
+		return 1;
+	return guard_refused();
+}
+
+// envoy_option reports an option Envoy sets on an upstream socket.
+static __always_inline int envoy_option(__s32 level, __s32 optname)
+{
+	switch (level) {
+	case SOL_SOCKET:
+		return optname == 9; // SO_KEEPALIVE
+	case SOL_TCP:
+		// TCP_NODELAY, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT
+		return optname == 1 || optname == 4 || optname == 5 || optname == 6;
+	case SOL_IP:
+		return optname == 24; // IP_BIND_ADDRESS_NO_PORT
+	case SOL_IPV6:
+		return optname == 26; // IPV6_V6ONLY
+	}
+	return 0;
+}
+
+SEC("cgroup/setsockopt")
+int guard_sockopt(struct bpf_sockopt *ctx)
+{
+	__s32 level = ctx->level;
+	__s32 optname = ctx->optname;
+
+	if (ctx->optlen > PAGE_SIZE)
+		ctx->optlen = 0;
+	if (connector_task() || envoy_option(level, optname))
+		return 1;
+	return guard_refused();
+}
+
+// guard_ingress drops every packet to a listening socket of the cgroup (it runs in tcp_filter, before
+// the listener branch of tcp_v4_rcv/tcp_v6_rcv), so a handed-out socket never accepts in a pod.
+SEC("cgroup_skb/ingress")
+int guard_ingress(struct __sk_buff *skb)
+{
+	struct bpf_sock *sk = skb->sk;
+
+	if (!sk)
+		return 1;
+	sk = bpf_sk_fullsock(sk);
+	if (!sk)
+		return 1;
+	if (sk->state == BPF_TCP_LISTEN)
+		return guard_refused();
+	return 1;
 }

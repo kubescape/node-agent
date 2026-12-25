@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net"
 	"net/netip"
@@ -87,7 +88,11 @@ func TestMain(m *testing.M) {
 		runOpen(spec)
 		return
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if sharedDir != "" {
+		_ = os.RemoveAll(sharedDir)
+	}
+	os.Exit(code)
 }
 
 // runClient makes count connections to target, one at a time. spec is
@@ -326,10 +331,11 @@ func newEnv(t *testing.T) *env {
 		if e.redirect != nil {
 			e.redirect.Close()
 		}
-		if err := Remove(e.pinDir); err != nil {
+		// Cgroups first: Remove keeps a connector guard until the kernel releases its cgroup.
+		removeCgroups(e.cgroup)
+		if err := removePinsEventually(e.pinDir); err != nil {
 			t.Errorf("remove pins: %v", err)
 		}
-		removeCgroups(e.cgroup)
 	})
 	e.load()
 	e.serve(netip.AddrPortFrom(extHost, 443), "direct")
@@ -365,6 +371,18 @@ func (e *env) addresses() {
 	for _, a := range []netip.Addr{ext6Host, gateway6} {
 		// IPv6 tests skip when the address cannot be used.
 		_ = exec.Command("ip", "-6", "addr", "add", a.String()+"/128", "dev", dev, "nodad").Run()
+	}
+}
+
+// removePinsEventually runs Remove until dir is gone: a released cgroup's guard goes a moment later.
+func removePinsEventually(dir string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := Remove(dir)
+		if _, serr := os.Stat(dir); err != nil || errors.Is(serr, fs.ErrNotExist) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -462,7 +480,7 @@ func (e *env) gatewayConn(c net.Conn) {
 
 // check compares the conns entry of a connection with the client that made it.
 func (e *env) check(pid int, k ConnKey) {
-	key := encodeConnKey(k)
+	key := EncodeConnKey(k)
 	var value [ConnValueSize]byte
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -472,7 +490,7 @@ func (e *env) check(pid int, k ConnKey) {
 		return
 	}
 	err := e.redirect.coll.Maps[MapConns].Lookup(key, &value)
-	conn, decodeErr := decodeConn(value[:])
+	conn, decodeErr := DecodeConn(value[:])
 	switch {
 	case err != nil || decodeErr != nil:
 		e.missed++
@@ -1835,7 +1853,7 @@ func TestKillListenerFamilies(t *testing.T) {
 // setLease writes the lease, keeping the gateway.
 func (e *env) setLease(until uint64) {
 	e.t.Helper()
-	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &leaseState{until: until}); err != nil {
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &leaseState{until: until}); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -1901,7 +1919,7 @@ func TestLeaseFailsAllowOpen(t *testing.T) {
 func TestSetGatewayKeepsLease(t *testing.T) {
 	e := newEnv(t)
 	want := leaseState{until: 12345, pending: true}
-	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &want); err != nil {
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &want); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.redirect.SetGateway(netip.AddrPortFrom(gatewayAddr.Addr(), gatewayAddr.Port()+1), netip.Addr{}); err != nil {

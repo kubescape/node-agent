@@ -5,7 +5,7 @@ import (
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
@@ -32,8 +32,8 @@ type FullEngine interface {
 	Start(context.Context, string, FullStartConfig, func(RawFullVerdict)) (FullInstance, error)
 }
 
-// sharedAuditFaultEngine is implemented only by the shared node engine
-// (product and qualification starts): its decoders admit the shared Audit
+// sharedAuditFaultEngine is implemented only by the shared node engine:
+// its decoders admit the shared Audit
 // fault (G020 D1). Other engines (test doubles) decode faults as before.
 type sharedAuditFaultEngine interface {
 	decodesSharedAuditFaults() bool

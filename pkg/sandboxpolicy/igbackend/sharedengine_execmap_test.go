@@ -307,7 +307,7 @@ func execMapEvent(scope, route uint64, class, reason uint32) RawFullVerdict {
 // the mapping's hook and reason, attributed only to its binding's scope.
 func TestSharedEngineRoutesExecMapVerdicts(t *testing.T) {
 	f := newSharedFixture(t)
-	if _, err := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if _, err := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan()); err != nil {
 		t.Fatal(err)
 	}
 	s := f.node.sessions[0]

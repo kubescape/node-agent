@@ -6,14 +6,14 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
-	"github.com/kubescape/storage/pkg/registry/file"
+	"github.com/kubescape/storage/pkg/registry/file/profileutil"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -210,22 +210,22 @@ func (cpm *ContainerProfileManager) handleSaveProfileError(err error, watchedCon
 		cpm.lifecycleTracker.OnLearningEnded(watchedContainer.ContainerID, "rejected")
 		return err
 	}
-	if err.Error() == file.ObjectTooLargeError.Error() {
+	if err.Error() == profileutil.ErrObjectTooLarge.Error() {
 		watchedContainer.SetStatus(objectcache.WatchedContainerStatusTooLarge)
 		data.stopMonitoring()
 		cpm.deleteContainer(container)
 		cpm.notifyContainerEndOfLife(container)
 		cpm.notifyCompleted(watchedContainer.ContainerID)
 		cpm.lifecycleTracker.OnLearningEnded(watchedContainer.ContainerID, "too_large")
-		return file.ObjectTooLargeError
-	} else if err.Error() == file.ObjectCompletedError.Error() {
+		return profileutil.ErrObjectTooLarge
+	} else if err.Error() == profileutil.ErrObjectCompleted.Error() {
 		watchedContainer.SetStatus(objectcache.WatchedContainerStatusCompleted)
 		data.stopMonitoring()
 		cpm.deleteContainer(container)
 		cpm.notifyContainerEndOfLife(container)
 		cpm.notifyCompleted(watchedContainer.ContainerID)
 		cpm.lifecycleTracker.OnLearningEnded(watchedContainer.ContainerID, "completed")
-		return file.ObjectCompletedError
+		return profileutil.ErrObjectCompleted
 	} else {
 		logger.L().Ctx(cpm.lifecycleTracker.LearningCtx(watchedContainer.ContainerID)).Error("failed to save container profile", helpers.Error(err),
 			helpers.String("containerID", watchedContainer.ContainerID),
@@ -320,8 +320,8 @@ func (cpm *ContainerProfileManager) saveContainerProfile(watchedContainer *objec
 			Endpoints:            containerData.getEndpoints(),
 			PolicyByRuleId:       containerData.getRulePolicies(),
 			IdentifiedCallStacks: containerData.getCallStacks(),
-			Egress:               containerData.getEgressNetworkNeighbors(watchedContainer.ContainerID, container.K8s.Namespace, cpm.k8sClient, cpm.dnsResolverClient, cpm.k8sInventory, cpm.k8sObjectCache, forceSend),
-			Ingress:              containerData.getIngressNetworkNeighbors(watchedContainer.ContainerID, container.K8s.Namespace, cpm.k8sClient, cpm.dnsResolverClient, cpm.k8sInventory, cpm.k8sObjectCache, forceSend),
+			Egress:               containerData.getEgressNetworkNeighbors(watchedContainer.ContainerID, container.K8s.Namespace, cpm.k8sClient, cpm.endpointSlices, cpm.dnsResolverClient, cpm.k8sInventory, cpm.k8sObjectCache, forceSend),
+			Ingress:              containerData.getIngressNetworkNeighbors(watchedContainer.ContainerID, container.K8s.Namespace, cpm.k8sClient, cpm.endpointSlices, cpm.dnsResolverClient, cpm.k8sInventory, cpm.k8sObjectCache, forceSend),
 			LabelSelector: metav1.LabelSelector{
 				MatchLabels:      watchedContainer.ParentWorkloadSelector.MatchLabels,
 				MatchExpressions: watchedContainer.ParentWorkloadSelector.MatchExpressions,

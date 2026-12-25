@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -358,6 +359,64 @@ func TestFullBackendExecRootStatusOwnLimit(t *testing.T) {
 	}
 	if rep.SuspectedCharges != 2 || rep.SuspectedLeak.Count != 1 || rep.SuspectedLeak.Lead != "ns/p2/c2" {
 		t.Fatalf("suspected charges %d / leak agg %+v", rep.SuspectedCharges, rep.SuspectedLeak)
+	}
+
+	// A binding refused while the node reaper was stalled is reported as
+	// stalled, in its class, and never as its own limit.
+	add(4, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p4", ContainerName: "c4"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, Stalled: true, TaskUsed: 128, TaskLimit: 128})
+	add(5, true, sandboxpolicy.Binding{Namespace: "ns", PodName: "p5", ContainerName: "c5"},
+		sandboxpolicy.ExecLimitLeak{WorkLimited: true, Stalled: true, TaskUsed: 7, TaskLimit: 128})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledStrict.Count != 1 || rep.StalledStrict.Lead != "ns/p4/c4" || rep.StalledAudit.Count != 1 || rep.StalledAudit.Lead != "ns/p5/c5" {
+		t.Fatalf("stalled strict %+v audit %+v", rep.StalledStrict, rep.StalledAudit)
+	}
+	if rep.TaskStrict.Count != 2 || rep.WorkAudit.Count != 1 {
+		t.Fatalf("a stalled binding counted as its own limit: task strict %+v work audit %+v", rep.TaskStrict, rep.WorkAudit)
+	}
+}
+
+// The Audit bindings held past their TASK limit are summed into TaskAudit: the
+// known counts add up, an unknown count is counted apart and never as 0. The
+// mapping runs through the shared instance, so a hold with unreadable refusal
+// counts still reaches the report.
+func TestFullBackendExecRootStatusOverLimit(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, mut func(*fullruntime.SharedBindingStatus)) {
+		r := &fullRecord{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p" + strconv.FormatUint(cgroup, 10), ContainerName: "c"}}
+		inst := &sharedInstance{session: &fakeSharedSession{route: 1, status: mut}}
+		r.committed.Store(&fullCommitted{policies: []types.UID{"a"}, instance: inst, audit: true})
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	add(1, func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 13, true
+		s.TaskUsed, s.TaskLimit = 40, 128
+	})
+	add(2, func(s *fullruntime.SharedBindingStatus) { s.OverLimitHeld, s.OverLimitRunning = true, 99 })
+	add(3, func(s *fullruntime.SharedBindingStatus) { s.RefusalsKnown, s.RefusedTaskActive = true, true })
+	rep, ok := b.ExecRootStatus("a")
+	if !ok {
+		t.Fatal("ok")
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 || rep.TaskAudit.Running != 13 || rep.TaskAudit.RunningUnknown != 1 {
+		t.Fatalf("task audit over-limit: %+v", rep.TaskAudit)
+	}
+	// A held binding that is also stalled is reported as stalled, and keeps
+	// its held count there (known and unknown).
+	add(4, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 6, true
+	})
+	add(5, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld = true
+	})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledAudit.Count != 2 || rep.StalledAudit.Held != 2 || rep.StalledAudit.Running != 6 || rep.StalledAudit.RunningUnknown != 1 {
+		t.Fatalf("stalled audit over-limit: %+v", rep.StalledAudit)
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 {
+		t.Fatalf("a stalled binding counted as its own limit: %+v", rep.TaskAudit)
 	}
 }
 

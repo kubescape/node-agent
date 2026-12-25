@@ -57,11 +57,9 @@ func (nodeClassChange) Draining(err error) bool {
 }
 
 // ExecModeSwitchSupported reports whether this engine can switch a live
-// exec route from Strict to Audit (sandboxpolicy.ExecModeSwitcher). A
-// qualification engine never publishes a protected route, so it never
-// switches one.
+// exec route from Strict to Audit (sandboxpolicy.ExecModeSwitcher).
 func (e *SharedEngine) ExecModeSwitchSupported() bool {
-	return e.mode != sharedQualification && e.unavailable == nil && e.classChange != nil && e.classChange.Supported()
+	return e.unavailable == nil && e.classChange != nil && e.classChange.Supported()
 }
 
 // strictCensus is IG's census in the controller's terms.

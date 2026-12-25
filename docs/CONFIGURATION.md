@@ -157,6 +157,7 @@ correlation is an upgrade, not a dependency.
 | `fimEnabled` | bool | `false` | Enable File Integrity Monitoring |
 | `httpDetectionEnabled` | bool | `false` | Enable HTTP traffic parsing |
 | `hostMonitoringEnabled` | bool | `false` | Monitor the host's own namespace as a synthetic container |
+| `nestedContainersEnabled` | bool | `true` | Keep the events of containers started inside a monitored container (Docker-in-Docker), as events of that container. See [nested-containers.md](features/nested-containers.md) |
 | `prometheusExporterEnabled` | bool | `false` | Enable Prometheus metrics |
 | `fullPathTracingEnabled` | bool | `true` | Include full executable paths |
 | `openEventsBufferBytes` | int64 | `0` | Size of the open event ring buffer in bytes. 0 keeps the gadget default (256 KiB). Otherwise a power of two from one page to 2 GiB. See `docs/features/trace-open-ring-buffer.md` |
@@ -414,6 +415,10 @@ change does not configure other Kubescape components or modify the Helm chart.
 }
 ```
 
+Each entry is `host:port` or a URL with the scheme `http` or `https` and an optional path prefix, for example `https://monitoring.example.com/alertmanager`. Without a scheme, `http` is used.
+
+The exporter collapses repeated slashes and resolves `.` and `..` in the prefix before appending `/api/v2/alerts`. For example, `/team//alerts` sends alerts to `/team/alerts/api/v2/alerts`. If you use a reverse proxy, configure it to route the normalized path.
+
 #### Syslog Exporter
 
 ```json
@@ -459,7 +464,7 @@ Prevents alert fatigue by limiting how often the same rule fires:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type |
+| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type: `fanotify` or `periodic`. When fanotify cannot be used, the periodic backend is used instead |
 | `fim::batchConfig::maxBatchSize` | int | `1000` | Max events per batch |
 | `fim::batchConfig::batchTimeout` | duration | `1m` | Batch flush timeout |
 | `fim::dedupConfig::dedupEnabled` | bool | `true` | Enable deduplication |
@@ -552,7 +557,10 @@ Redirects every TCP connection of a bound pod, in-cluster destinations included,
 | `sandboxPolicyGatewayEnabled` | bool | `false` | Start the redirect. Turning it off removes its pinned programs and maps |
 | `sandboxPolicyGatewayListenPort` | int | `18443` | The gateway's redirect listener on the node address |
 | `sandboxPolicyGatewayHealthPort` | int | `18444` | The gateway's health listener on the node address |
+| `sandboxPolicyGatewayHandoffPort` | int | `0` | Listener port of the gateway's second port pair, for the blue/green upgrade (0 with the health port 0: off) |
+| `sandboxPolicyGatewayHandoffHealthPort` | int | `0` | Health port of that pair |
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
+| `sandboxPolicyGatewayActivePortFile` | string | `/run/kubescape-sandbox-handoff/active-port` | Where the blue/green handoff publishes the listener port in use for the gateway pods' readiness; in a directory of its own (not the lookup socket's), which node-agent creates root's 0755 at the default path |
 | `sandboxPolicyGatewayProcessorGID` | int | `0` | Group of the gateway's processor (65532 in the kubescape-operator chart). It gets search on the redirect's pin directory, read on the `conns` and `bindings` pins, and the lookup socket; every other pin stays root's. 0: root only, so the processor cannot open the maps |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |
 | `sandboxPolicyGatewayProxyDeniedCIDRs` | []string | `[]` | Extra ranges the gateway's own pods may not reach, on top of the default deny set: loopback, `0.0.0.0/8`, link-local and the clouds' metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200`, `168.63.129.16`, `192.0.0.192`). Pod, service and node addresses are reachable by default, because the gateway forwards redirected in-cluster traffic; list a range here to refuse it through the gateway. Zoned addresses are refused |
@@ -565,8 +573,9 @@ Redirects every TCP connection of a bound pod, in-cluster destinations included,
 | `sandboxPolicyGatewayProxyNamespace` | string | node-agent's namespace | Namespace of the gateway's own pods |
 | `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods (host-network DaemonSet pods), whose cgroups get the original destination answer and the outbound limit. Needs a `key=value` or `key in (...)` term |
 | `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the gateway's resolver when it is on a fixed range (NodeLocal DNSCache, `169.254.20.10:53`); the API server address node-agent uses is added. A range over loopback or link-local, the metadata addresses (including GCP's `fd20:ce::254`) and zoned addresses are refused |
-| `sandboxPolicyGatewayNetnsUpstream` | bool | `false` | Keep a link per bound pod IP in `sandboxPolicyGatewayNetnsLinkDir` naming the pod's network namespace, so the gateway opens each upstream connection from inside the source pod's namespace. Turn it on together with the gateway's matching setting. Off, links an earlier run left are removed at start |
-| `sandboxPolicyGatewayNetnsLinkDir` | string | `/run/kubescape-sandbox/netns` | The link directory: a hostPath only node-agent writes, read-only in the gateway pod. A clean absolute path |
+| `sandboxPolicyGatewayNetnsUpstream` | bool | `false` | Keep a link per bound pod IP in `sandboxPolicyGatewayNetnsLinkDir` naming the pod's network namespace, and guard the netns connector's cgroup, so the gateway's upstream connections leave from inside the source pod's namespace. Turn it on together with the gateway's matching setting and the connector container. Off, links an earlier run left are removed at start |
+| `sandboxPolicyGatewayNetnsLinkDir` | string | `/run/kubescape-sandbox/netns` | The link directory: a hostPath only node-agent writes, read-only in the netns connector. A clean absolute path |
+| `sandboxPolicyGatewayNetnsConnectorContainer` | string | `netns-connector` | The container of node-agent's own pod that runs `netns-connector`. With `sandboxPolicyGatewayNetnsUpstream`, its cgroup gets the guard, and the gateway counts as down once it has not run or not been guarded and pinned for 2 minutes since it last was (a connector never guarded gets no grace) |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

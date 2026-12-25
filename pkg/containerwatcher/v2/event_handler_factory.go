@@ -337,7 +337,7 @@ func computeEventDedupKey(enrichedEvent *events.EnrichedEvent) (key uint64, ttl 
 }
 
 // lostSampleCounter is implemented by events that carry the number of samples
-// lost before them, such as utils.DatasourceEvent.
+// lost before them, such as datasourceevent.DatasourceEvent.
 type lostSampleCounter interface {
 	LostSampleCount() uint64
 }
