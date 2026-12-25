@@ -153,6 +153,11 @@ try:
     elif kind == "raw4-bind":
         # A raw socket: another datagram protocol, judged at bind.
         socket.socket(v4, socket.SOCK_RAW, socket.IPPROTO_UDP).bind((host, port))
+    elif kind == "tcp4-bind":
+        # A stream bind without a listen: judged at bind.
+        s = socket.socket(v4, tcp)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
     elif kind == "tcp4-listen-unbound":
         socket.socket(v4, tcp).listen(1)
     elif kind in ("udp4-bind", "udp6-bind"):
@@ -614,6 +619,9 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		f.expect(t, f.id, "tcp4", "192.0.2.1", 80, kernel[denied[0]])
 	})
 	t.Run("docker run under default deny", func(t *testing.T) {
+		if os.Getenv("NETWORK_LOCAL_CGROUPS") == "1" {
+			t.Skip("docker run needs the Docker fixture, not NETWORK_LOCAL_CGROUPS")
+		}
 		parent, image := os.Getenv("NETWORK_PARENT_CGROUP"), os.Getenv("NETWORK_RUN_IMAGE")
 		if parent == "" || image == "" {
 			t.Skip("NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")

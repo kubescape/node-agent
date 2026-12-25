@@ -437,3 +437,22 @@ func TestValidateListen(t *testing.T) {
 		}
 	}
 }
+
+// An absent listen section allows listen and does not raise the slot mode: a
+// document in enforce mode with an Audit egress default and no rules stays an
+// Audit slot.
+func TestCompileAbsentListenKeepsAuditMode(t *testing.T) {
+	d := mustParse(t, `
+version: 1
+policy:
+  mode: enforce
+  egress: {default: deny, defaultMode: audit}
+`)
+	c, err := CompileKernel(d, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := c.Slots[0]; v.Mode != KernelModeAudit || v.ListenRank != RankAllow {
+		t.Fatalf("slot %+v, want Audit mode and an allow listen default", v)
+	}
+}

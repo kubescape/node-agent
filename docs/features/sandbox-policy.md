@@ -4342,8 +4342,9 @@ implements an observation interface: a denied connect is not a connection.
 - The gadgets report denies only (enforced, or audit with `WouldDeny`).
 - The network section judges egress (`socket_connect`, `socket_sendmsg`: the
   destination) and listen (`socket_listen`, `socket_accept` on the listening
-  socket, and `socket_bind` of a datagram socket on an explicit port: the
-  local address and port, never the peer). A CRD rule with
+  socket, and `socket_bind` of any inet socket on an explicit port: the
+  local address and port, never the peer). A TCP client that binds an
+  explicit local port is judged by the listen rules. A CRD rule with
   `direction: listen` and the `listen` default are enforced in enforce mode
   and recorded in audit mode, so they make the policy neither NotReady nor
   NotEnforced. UDP: a bind to an explicit port is judged; a socket on an

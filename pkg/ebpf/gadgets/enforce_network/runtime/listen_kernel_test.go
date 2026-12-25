@@ -115,6 +115,11 @@ func TestListenKernel(t *testing.T) {
 		// Another datagram protocol is judged at bind like UDP.
 		{probeCase{"raw4-bind", "0.0.0.0", 7}, "EPERM"},
 		{probeCase{"raw4-bind", "127.0.0.1", 7}, "OK"},
+		// A stream bind is judged too, so a bind from another thread
+		// that shares the socket cannot change the port after listen.
+		{probeCase{"tcp4-bind", "0.0.0.0", 18080}, "EPERM"},
+		{probeCase{"tcp4-bind", "127.0.0.1", 18080}, "OK"},
+		{probeCase{"tcp4-bind", "0.0.0.0", 0}, "OK"},
 		// Other families are not judged (as on egress).
 		{probeCase{"unix-listen", "test", 1}, "OK"},
 		// An unbound socket is judged as the any address, port 0.
@@ -151,8 +156,8 @@ func TestListenKernel(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Contains(f.ports[4], [2]uint16{0, 18080}) || !slices.Contains(f.ports[3], [2]uint16{0, 9090}) {
-		t.Errorf("listen verdict ports %v, want local 18080 (listen) and 9090 (bind)", f.ports)
+	if !slices.Contains(f.ports[4], [2]uint16{0, 0}) || !slices.Contains(f.ports[3], [2]uint16{0, 18080}) || !slices.Contains(f.ports[3], [2]uint16{0, 9090}) {
+		t.Errorf("listen verdict ports %v, want local 0 (unbound listen), 18080 (TCP bind) and 9090 (UDP bind)", f.ports)
 	}
 	f.mu.Unlock()
 
@@ -162,6 +167,7 @@ func TestListenKernel(t *testing.T) {
 	}
 	accept = f.acceptLater(t, f.id, "0.0.0.0", 18084)
 	f.expect(t, f.id, "tcp4-listen", "0.0.0.0", 18080, "OK")
+	f.expect(t, f.id, "tcp4-bind", "0.0.0.0", 18080, "OK")
 	f.expect(t, f.id, "udp4-bind", "0.0.0.0", 5353, "OK")
 	if got := accept(); got != "OK" {
 		t.Errorf("accept under audit = %s, want OK", got)

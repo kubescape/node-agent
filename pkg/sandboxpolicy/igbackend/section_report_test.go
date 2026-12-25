@@ -191,25 +191,32 @@ func TestFileDefaultOriginsComeFromTheSlot(t *testing.T) {
 func TestInstanceTablesPerGeneration(t *testing.T) {
 	i := &nativeNodeInstance{}
 	// An instance start: slot i of the compile is binding slot i.
-	i.remember(7, []string{"", "default", "ns/p/r"}, []string{"", "o"}, [][]string{nil, {"", "catalog/a"}}, 0)
+	i.remember(7, []string{"", "default", "ns/p/r"}, []string{"", "o"}, [][]string{nil, {"", "catalog/a"}}, nil, 0)
 	// A publication: its slot 0 is binding slot 5.
-	i.remember(9, []string{"", "default", "ns/q/s"}, []string{""}, [][]string{{"catalog/b"}}, 5)
+	i.remember(9, []string{"", "default", "ns/q/s"}, []string{""}, [][]string{{"catalog/b"}}, [][]string{{"catalog/listen"}}, 5)
 	v := func(generation uint64, reason string, slot uint32) sandboxpolicy.SectionVerdict {
 		return sandboxpolicy.SectionVerdict{Generation: generation, Reason: reason, Slot: slot}
 	}
-	if got, ok := i.defaultOrigins(v(7, "section_default", 1)); !ok || !reflect.DeepEqual(got, []string{"", "catalog/a"}) {
+	if got, ok := i.defaultOrigins(v(7, "section_default", 1), false); !ok || !reflect.DeepEqual(got, []string{"", "catalog/a"}) {
 		t.Fatalf("start slot 1: %#v %v", got, ok)
 	}
-	if got, ok := i.defaultOrigins(v(7, "section_default", 0)); !ok || got == nil || len(got) != 0 {
+	if got, ok := i.defaultOrigins(v(7, "section_default", 0), false); !ok || got == nil || len(got) != 0 {
 		t.Fatalf("a default with no origin must be [], not nil: %#v %v", got, ok)
 	}
-	if got, ok := i.defaultOrigins(v(9, "section_default", 5)); !ok || !reflect.DeepEqual(got, []string{"catalog/b"}) {
+	if got, ok := i.defaultOrigins(v(9, "section_default", 5), false); !ok || !reflect.DeepEqual(got, []string{"catalog/b"}) {
 		t.Fatalf("publication at slot 5: %#v %v", got, ok)
 	}
-	if _, ok := i.defaultOrigins(v(9, "matching_rule", 5)); ok {
+	// A listen hook takes the listen default, never the egress one.
+	if got, ok := i.defaultOrigins(v(9, "section_default", 5), true); !ok || !reflect.DeepEqual(got, []string{"catalog/listen"}) {
+		t.Fatalf("listen default at slot 5: %#v %v", got, ok)
+	}
+	if got, ok := i.defaultOrigins(v(7, "section_default", 1), true); ok {
+		t.Fatalf("a start with no listen defaults: %#v", got)
+	}
+	if _, ok := i.defaultOrigins(v(9, "matching_rule", 5), false); ok {
 		t.Fatal("a rule verdict keeps its own origin")
 	}
-	if _, ok := i.defaultOrigins(v(9, "section_default", 0)); ok {
+	if _, ok := i.defaultOrigins(v(9, "section_default", 0), false); ok {
 		t.Fatal("a slot the publication does not hold")
 	}
 	if names, _ := i.ids(9); len(names) != 3 || names[2] != "ns/q/s" {
@@ -363,8 +370,8 @@ func TestAsFault(t *testing.T) {
 // so their verdicts keep their rule names.
 func TestCarryTablesToNewInstance(t *testing.T) {
 	old, next := &nativeNodeInstance{}, &nativeNodeInstance{}
-	old.remember(9, []string{"", "default", "ns/q/s"}, []string{""}, nil, 5)
-	old.remember(10, []string{"", "default", "ns/x/y"}, []string{""}, nil, 6)
+	old.remember(9, []string{"", "default", "ns/q/s"}, []string{""}, nil, nil, 5)
+	old.remember(10, []string{"", "default", "ns/x/y"}, []string{""}, nil, nil, 6)
 	next.carryTables(old, []uint64{9})
 	if names, _ := next.ids(9); len(names) != 3 || names[2] != "ns/q/s" {
 		t.Fatalf("kept table: %v", names)
