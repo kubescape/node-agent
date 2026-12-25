@@ -1578,11 +1578,15 @@ published unchanged.
   default.
 - Class: the route is Strict when any policy is `enforce` or has an `enforce`
   rule, as for one policy. When no merged rule and no default carries that
-  mode, the merge adds one enforce deny on `/.kubescape-no-merge-exec` (a path
-  nothing runs, origin `node-agent/merge`, rule `node-agent-merge-class`), so
-  the route still denies when it cannot decide. It is a deny with no
-  `fromImage`: it keeps the executable-mapping gate (which judges allow rules)
-  and never makes the merged policy need a sealed image set. The same rule, in
+  mode, the merge adds one enforce rule that never matches (origin
+  `node-agent/merge`, rule `node-agent-merge-class`), so the route still
+  denies when it cannot decide. It decides no exec: it is a deny for the
+  container `kubescape.io/no-merge-class` (not a Kubernetes container name;
+  the binding's container name is compiled into the program, so this
+  conjunct is known false, also when the target path is unknown) and the
+  path `/.kubescape-no-merge-exec/` (a target path never ends in `/`). It has
+  no `fromImage`: it keeps the executable-mapping gate (which judges allow
+  rules) and never makes the merged policy need a sealed image set. The same rule, in
   the route's class, is added when every rule is left out (the engine refuses
   a policy with no rule).
 - Rules 4 and 5 across policies (an audit rule never lifts another policy's

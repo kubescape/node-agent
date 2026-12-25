@@ -76,9 +76,23 @@ func fullPoliciesMerged(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) 
 	return []fullpolicy.Policy{policy}, merge, nil
 }
 
-// mergeClassPath is the target of the rule a merge adds to keep the route
-// Strict (mergeFull): a path nothing runs, as sourcePlaceholderRule's.
-const mergeClassPath = "/.kubescape-no-merge-exec"
+// mergeClassPath and mergeClassContainer are the predicates of the rule a
+// merge adds to keep the route Strict (mergeFull). The rule never matches
+// and never fails to decide:
+//   - mergeClassContainer is not a Kubernetes container name (a DNS-1123
+//     label has no '/' or '.'), and the binding's container name is compiled
+//     into the program, so the actor.container conjunct is known false for
+//     every exec. A rule with a known false conjunct is known false even
+//     when another conjunct is UNKNOWN (IG's Kleene AND), so an unknown
+//     target path (a deleted file, past 255 bytes) never makes it an
+//     enforced evaluation error.
+//   - mergeClassPath ends in '/': the target path fact is the exec file's
+//     path built from its dentry names, which never ends in '/', so the
+//     target conjunct is false too whenever it is known.
+const (
+	mergeClassPath      = "/.kubescape-no-merge-exec/"
+	mergeClassContainer = "kubescape.io/no-merge-class"
+)
 
 // mergeOrigin is the origin of the rule a merge adds.
 const mergeOrigin = "node-agent/merge"
@@ -164,8 +178,8 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 	// The engine's class is the strongest mode of the policy and its rules.
 	// An enforce policy whose rules are all audit (or left out) and whose
 	// default is not the merged one would leave the route Audit: one
-	// enforce deny on a path nothing runs keeps it Strict, so the route
-	// still denies when it cannot decide. It changes no decision.
+	// enforce rule that never matches (mergeClassPath) keeps it Strict, so
+	// the route still denies when it cannot decide. It decides no exec.
 	// The engine also refuses a policy with no rule (every rule left out:
 	// placeholders, dropped audit rules): the same rule, in the route's
 	// class, keeps it publishable.
@@ -179,7 +193,8 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 		// A deny with no image predicate: it never turns the mapping gate
 		// off (imageOnlyExec judges allows only) and never makes the policy
 		// need a sealed image set (IG refuses a FromImage policy without one).
-		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Deny, Mode: mode, Target: fullpolicy.Target{Path: []string{mergeClassPath}}})
+		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Deny, Mode: mode,
+			Actor: fullpolicy.Actor{Container: []string{mergeClassContainer}}, Target: fullpolicy.Target{Path: []string{mergeClassPath}}})
 	}
 	return merged, out, nil
 }

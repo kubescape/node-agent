@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,7 +22,9 @@ import (
 // sets of 2-4 exec policies (random modes, defaults and up to three rules over
 // three paths, plus the generated loader denies; about one in six a sources
 // policy with only Compile's placeholder rule, judged by the reference as no
-// rule, also for a file written at its path), IG's reference evaluator
+// rule, also for a file written at its path; also a file at the merge's
+// class rule path and an exec with an unknown target path), IG's reference
+// evaluator
 // judges every path both with the policies as IG's multi-policy merge
 // (fullpolicy.Compile of every policy: merge contract rules 1-5) and with the
 // one merged policy the shared engine binds (mergeFull). The merged policy
@@ -121,17 +124,28 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 		for _, path := range facts {
 			cases = append(cases, fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
 		}
-		// A file written at the placeholder path (not from the image).
-		cases = append(cases, fullpolicy.Facts{TargetPath: placeholderPath, TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		// Files written at the placeholder path and at the merge's class
+		// rule path (not from the image), and an exec whose target path is
+		// unknown (a deleted file, past 255 bytes): an enforced rule that
+		// cannot decide fails closed (an evaluation error that blocks a
+		// Strict route), so the merge must not add one the policies lack.
+		cases = append(cases,
+			fullpolicy.Facts{TargetPath: placeholderPath, TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"},
+			fullpolicy.Facts{TargetPath: "/.kubescape-no-merge-exec", TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"},
+			fullpolicy.Facts{TargetPath: "", TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
 		for _, f := range cases {
 			path := f.TargetPath
-			want, err := multiProg.Evaluate(f)
-			if err != nil {
-				t.Fatal(err)
+			want, wantErr := multiProg.Evaluate(f)
+			got, gotErr := mergedProg.Evaluate(f)
+			if path != "" && (wantErr != nil || gotErr != nil) {
+				t.Fatalf("iter %d %s: %v / %v", iter, path, wantErr, gotErr)
 			}
-			got, err := mergedProg.Evaluate(f)
-			if err != nil {
-				t.Fatal(err)
+			if path == "" {
+				path = "<unknown target>"
+				if wantErr != nil || gotErr != nil {
+					// Only Block is defined on an evaluation error.
+					want.Action, want.Mode, got.Action, got.Mode = "", "", "", ""
+				}
 			}
 			checked++
 			switch {
@@ -588,6 +602,69 @@ func TestMergedPlaceholderPathDecision(t *testing.T) {
 			if d.Action != fullpolicy.Deny || d.Mode != fullpolicy.Audit || d.Block {
 				t.Fatalf("Audit route: %+v, want a would-deny that runs", d)
 			}
+		}
+	}
+}
+
+// The merge's class rule never decides an exec. The owner's case: an enforce
+// default-allow policy whose only rule is an audit allow, and an audit
+// default-deny policy, merge into a Strict route that needs the class rule.
+// A file at the class rule's path, and an exec whose target path is unknown
+// (a deleted file, a path past 255 bytes), are decided as the multi-policy
+// merge decides them: an audit deny that runs, not a block. Before the fix
+// the class rule was an enforce deny of a real path: the file there was
+// blocked, and an unknown path failed closed, with no OverBlock report.
+func TestMergeFullClassRuleNeverDecides(t *testing.T) {
+	const mergeClassFile = "/.kubescape-no-merge-exec" // a real file there
+	if fullruntime.SharedProductFactSupport()[fullruntime.SharedPredicateActorContainer] != fullruntime.SharedFactSupported {
+		t.Fatal("the shared product does not support the class rule's actor.container predicate")
+	}
+	a := rule5Policy("uid-a", api.ModeEnforce, api.ActionAllow, nil, rule5Rule("trial", "allow", "audit", "/bin/tool"))
+	b := rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil, rule5Rule("other", "allow", "", "/bin/other"))
+	plan := sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{a, b}}
+	merged, report, err := mergeFull(plan)
+	if err != nil || !slices.ContainsFunc(merged.Rules, func(r fullpolicy.Rule) bool { return r.Origin == mergeOrigin }) {
+		t.Fatalf("class rule: %+v %v", merged, err)
+	}
+	if slices.Contains(report.merge.OverBlock, true) {
+		t.Fatalf("over-block reported: %+v", report.merge)
+	}
+	object, err := fullpolicy.CompileSharedPolicy(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if class, err := object.ExecutionClass(); err != nil || class != 2 {
+		t.Fatalf("class %d %v, want Strict", class, err)
+	}
+	var multi []fullpolicy.Policy
+	for _, p := range report.merge.Policies {
+		fp, err := fullPolicy(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		multi = append(multi, fp)
+	}
+	multiProg, err := fullpolicy.Compile(multi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedProg, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes, no := true, false
+	for _, f := range []fullpolicy.Facts{
+		{TargetPath: mergeClassFile, TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"},
+		{TargetPath: mergeClassFile + "/", TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"},
+		{TargetPath: "", TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"},
+	} {
+		want, wantErr := multiProg.Evaluate(f)
+		got, gotErr := mergedProg.Evaluate(f)
+		if want.Block != got.Block || want.Action != got.Action || want.Mode != got.Mode || (wantErr == nil) != (gotErr == nil) {
+			t.Errorf("target %q: merged %s/%s block %v (%v), multi-policy %s/%s block %v (%v)", f.TargetPath, got.Action, got.Mode, got.Block, gotErr, want.Action, want.Mode, want.Block, wantErr)
+		}
+		if slices.ContainsFunc(got.Matches, func(m fullpolicy.Match) bool { return m.Origin == mergeOrigin }) {
+			t.Errorf("target %q: the class rule matched: %+v", f.TargetPath, got.Matches)
 		}
 	}
 }

@@ -221,3 +221,40 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 	}
 	h.done()
 }
+
+// TestExecMergeClassRuleE2EKernel: the merge's class rule on the shared
+// product engine (SUB-10872). d (enforce, default allow, only an audit deny
+// of /tmp/x/true) and e (audit, default deny, an allow of /tmp/y/true) merge
+// into a Strict route whose only enforce rule is the class rule (an
+// actor.container and a target path no exec has). IG admits it, both
+// policies are Ready, and it decides nothing: /tmp/x/true runs with d's
+// would-deny, /tmp/y/true runs. Environment as TestExecMultiPolicyE2EKernel
+// (IG_EXEC_E2E_MODE is not read).
+func TestExecMergeClassRuleE2EKernel(t *testing.T) {
+	if !switchE2EEnabled() {
+		t.Skip("explicit disposable containerd guest opt-in required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := newSwitchE2E(t, ctx)
+	pod := h.createPod("class")
+	create := func(name string, m api.PolicyMode, def api.Action, r api.ExecRule) {
+		p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "rc", UID: types.UID("uid-" + name), Generation: 1},
+			Spec:       api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: m, Exec: &api.ExecSection{Default: def, Rules: []api.ExecRule{r}}}}}
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
+		require.NoError(t, err)
+		_, err = h.policies.Create(ctx, &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	create("d", api.ModeEnforce, api.ActionAllow, api.ExecRule{Rule: api.Rule{Name: "d-audit-x", Action: api.ActionDeny, Mode: api.RuleAudit}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}})
+	create("e", api.ModeAudit, api.ActionDeny, api.ExecRule{Rule: api.Rule{Name: "e-allow-y", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/y/true"}}}})
+	require.NoError(t, h.refresh("bind d+e"))
+	h.ready("bind d+e", "uid-d", metav1.ConditionTrue, "", 1)
+	h.ready("bind d+e", "uid-e", metav1.ConditionTrue, "", 1)
+	h.probe(pod, "d+e", "audit", "uid-d", 1)
+	if n := h.decodeErrors.Load(); n != 0 {
+		h.fail("%d verdicts failed to decode", n)
+	}
+	h.done()
+}
