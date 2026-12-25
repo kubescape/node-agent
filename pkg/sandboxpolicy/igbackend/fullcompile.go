@@ -115,6 +115,12 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 			strictPolicy = i
 		}
 		for _, r := range source.Rules {
+			if p.ExecPlaceholder(r.Name) {
+				// Left out: in the union it would be an enforced allow next
+				// to another policy's default deny, and an allow without
+				// fromImage that turns the mapping gate off.
+				continue
+			}
 			if r.Mode == "" {
 				r.Mode = source.Mode
 			}
@@ -160,12 +166,19 @@ func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
 	// default is not the merged one would leave the route Audit: one
 	// enforce allow on a path nothing runs keeps it Strict, so the route
 	// still denies when it cannot decide. It changes no decision.
-	if strictPolicy >= 0 && merged.Mode != fullpolicy.Enforce && !enforceClass {
+	// The engine also refuses a policy with no rule (every rule left out:
+	// placeholders, dropped audit rules): the same rule, in the route's
+	// class, keeps it publishable.
+	if strictPolicy >= 0 && merged.Mode != fullpolicy.Enforce && !enforceClass || len(merged.Rules) == 0 {
 		name := uniqueRuleName(out.rules, "node-agent-merge-class")
-		out.rules[name] = mergedRuleSource{policy: strictPolicy, name: name}
+		owner, mode := strictPolicy, fullpolicy.Enforce
+		if owner < 0 {
+			owner, mode = 0, fullpolicy.Audit
+		}
+		out.rules[name] = mergedRuleSource{policy: owner, name: name}
 		// fromImage: the rule never turns the mapping gate off (imageOnlyExec).
 		fromImage := true
-		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Allow, Mode: fullpolicy.Enforce, Target: fullpolicy.Target{Path: []string{mergeClassPath}, FromImage: &fromImage}})
+		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Allow, Mode: mode, Target: fullpolicy.Target{Path: []string{mergeClassPath}, FromImage: &fromImage}})
 	}
 	return merged, out, nil
 }

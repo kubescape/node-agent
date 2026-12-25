@@ -221,7 +221,9 @@ func execMergeStatus(committed []CompiledPolicy, uid types.UID) (string, []api.D
 		}
 		notes = append(notes, fmt.Sprintf("blocks more than written: exec policies %s each have an enforce default deny and audit rules on one container; an exec that only audit rules of every one of them match (%s rules %s) is denied, not allowed", strings.Join(others, ", "), policyName(p), strings.Join(keys, ", ")))
 	}
-	if imageOnly(p.Exec) && slices.ContainsFunc(m.Policies, func(o CompiledPolicy) bool { return !imageOnlyAllows(o.Exec) }) {
+	if imageOnly(p.Exec) && slices.ContainsFunc(m.Policies, func(o CompiledPolicy) bool {
+		return !imageOnlyAllows(o.Exec) && !o.ExecPlaceholder(o.Exec.Rules[0].Name)
+	}) {
 		notes = append(notes, fmt.Sprintf("exec merged on one container with a policy that allows files not from the image: %s's image-only section gets no executable-mapping gate, so mappings are not judged", policyName(p)))
 	}
 	if m.Shadows[i] {

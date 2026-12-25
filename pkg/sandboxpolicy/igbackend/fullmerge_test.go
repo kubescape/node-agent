@@ -399,3 +399,55 @@ func TestMergeFullMappingGate(t *testing.T) {
 		t.Fatalf("gate on with a non-image allow: %v", err)
 	}
 }
+
+type noExecs struct{}
+
+func (noExecs) ResolveExecs(context.Context, string, string, string) ([]api.ExecRule, error) {
+	return nil, nil
+}
+
+// A sources policy whose profiles resolve no exec rule carries Compile's
+// placeholder allow (no fromImage). Merged next to an image-only enforce
+// default deny it must not become an enforced allow of the union: a file
+// written at the placeholder path stays denied, and the mapping gate stays
+// on. Before the fix the placeholder was kept in enforce mode, the path ran
+// and imageOnlyExec was false.
+func TestMergeFullLeavesOutSourcePlaceholder(t *testing.T) {
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+	sources, err := sandboxpolicy.Compile(context.Background(), sandboxpolicy.PolicyIdentity{UID: "uid-s", Generation: 1}, spec, api.PolicyClasses{}, sandboxpolicy.Binding{Namespace: "ns", ContainerName: "app"}, noExecs{})
+	if err != nil || len(sources.Exec.Rules) != 1 || !sources.ExecPlaceholder(sources.Exec.Rules[0].Name) {
+		t.Fatalf("placeholder policy: %+v %v", sources.Exec, err)
+	}
+	sources.RootRole = "root"
+	yes := true
+	imageRule := rule5Rule("image", "allow", "", "/**")
+	imageRule.Target.FromImage = &yes
+	image := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, imageRule)
+	merged, _, err := mergeFull(sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{image, sources}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !imageOnlyExec(&merged) {
+		t.Fatalf("the placeholder turned the mapping gate off: %+v", merged.Rules)
+	}
+	prog, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	no := false
+	d, err := prog.Evaluate(fullpolicy.Facts{TargetPath: sources.Exec.Rules[0].Target.Path[0], TargetFromImage: &no, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+	if err != nil || !d.Block {
+		t.Fatalf("a written file at the placeholder path is not denied: %+v %v", d, err)
+	}
+	// Two placeholder policies alone still publish a rule (the engine
+	// refuses an empty policy), in the route's class, changing no decision.
+	other := sources
+	other.Identity.UID, other.Revision = "uid-t", "r-t"
+	merged, _, err = mergeFull(sandboxpolicy.Plan{Revision: "y", Policies: []sandboxpolicy.CompiledPolicy{sources, other}})
+	if err != nil || len(merged.Rules) != 1 || merged.Rules[0].Origin != mergeOrigin || merged.Rules[0].Mode != fullpolicy.Enforce {
+		t.Fatalf("two placeholder policies: %+v %v", merged, err)
+	}
+	if _, err := fullpolicy.CompileSharedPolicy(merged); err != nil {
+		t.Fatalf("two placeholder policies not publishable: %v", err)
+	}
+}
