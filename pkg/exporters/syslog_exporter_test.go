@@ -779,3 +779,55 @@ func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
 		})
 	}
 }
+
+// TestSyslogExporter_AlertsReconnectDuringCooldown checks that only file alerts wait
+// for the cooldown: the receiver may already be back, and a skipped alert is lost.
+func TestSyslogExporter_AlertsReconnectDuringCooldown(t *testing.T) {
+	fileAlert := []hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}}
+	for _, tc := range []struct {
+		name string
+		send func(*SyslogExporter)
+		want string
+	}{
+		{
+			name: "rule alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+			},
+			want: "rule alert",
+		},
+		{
+			name: "malware alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+			},
+			want: "Malware ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			address := ln.Addr().String()
+			require.NoError(t, ln.Close())
+			exporter := &SyslogExporter{protocol: "tcp", host: address, reconnectCooldown: time.Hour}
+
+			tc.send(exporter)
+			require.False(t, exporter.lastDialFailure.IsZero(), "the receiver is down, so the dial must fail")
+
+			ln, err = net.Listen("tcp", address)
+			require.NoError(t, err)
+			frames := make(chan string, 2)
+			serveSyslogFrames(t, ln, frames)
+
+			// The file alert is skipped, so the first record is the alert sent after it.
+			exporter.SendFimAlerts(fileAlert)
+			tc.send(exporter)
+			select {
+			case frame := <-frames:
+				assert.Contains(t, frame, tc.want)
+			case <-time.After(2 * time.Second):
+				t.Fatal("alert was not sent during the cooldown")
+			}
+		})
+	}
+}

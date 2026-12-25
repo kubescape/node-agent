@@ -338,7 +338,7 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 				logger.L().Warning("SyslogExporter - failed to serialize FIM alert", helpers.Error(err))
 				continue
 			}
-			err = se.writeRawBytes(payload)
+			err = se.writeRawBytes(payload, se.effectiveReconnectCooldown())
 			if err != nil {
 				logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
 				// Avoid repeating dial/write timeouts for every remaining event in an outage batch.
@@ -395,13 +395,14 @@ func (se *SyslogExporter) effectiveReconnectCooldown() time.Duration {
 }
 
 // sendMessage sends message as one RFC 5424 record. It does not use se.writer,
-// which would put its own legacy syslog header in front of the record.
+// which would put its own legacy syslog header in front of the record. Each alert
+// may reconnect: a cooldown would drop alerts after the receiver is back.
 func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
 	payload, err := se.marshalRFC5424(message)
 	if err != nil {
 		return err
 	}
-	return se.writeRawBytes(payload)
+	return se.writeRawBytes(payload, 0)
 }
 
 // marshalRFC5424 frames message for the transport: a UDP datagram holds just the
@@ -417,12 +418,14 @@ func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, erro
 	return payload, nil
 }
 
-func (se *SyslogExporter) writeRawBytes(payload []byte) error {
+// writeRawBytes sends payload and reconnects if needed, but not within cooldown
+// after a failed dial. File alerts come in batches and use it to avoid a dial timeout each.
+func (se *SyslogExporter) writeRawBytes(payload []byte, cooldown time.Duration) error {
 	se.connMu.Lock()
 	defer se.connMu.Unlock()
 
 	if se.conn == nil {
-		if err := se.reconnectLocked(); err != nil {
+		if err := se.reconnectLocked(cooldown); err != nil {
 			return err
 		}
 	}
@@ -437,7 +440,7 @@ func (se *SyslogExporter) writeRawBytes(payload []byte) error {
 	if se.host == "" {
 		return errors.New("syslog host is empty, cannot reconnect")
 	}
-	if err := se.reconnectLocked(); err != nil {
+	if err := se.reconnectLocked(cooldown); err != nil {
 		return err
 	}
 	if err := se.writeBytesToConnLocked(payload); err != nil {
@@ -448,8 +451,8 @@ func (se *SyslogExporter) writeRawBytes(payload []byte) error {
 	return nil
 }
 
-func (se *SyslogExporter) reconnectLocked() error {
-	if !se.lastDialFailure.IsZero() && time.Since(se.lastDialFailure) < se.effectiveReconnectCooldown() {
+func (se *SyslogExporter) reconnectLocked(cooldown time.Duration) error {
+	if !se.lastDialFailure.IsZero() && time.Since(se.lastDialFailure) < cooldown {
 		return errors.New("syslog reconnect cooldown active")
 	}
 	protocol := se.protocol
