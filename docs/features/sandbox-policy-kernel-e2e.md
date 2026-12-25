@@ -149,8 +149,10 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_POD_NAME=slot-r1 IG_EXEC_E2E_POD
 The test asserts the table: an IG refusal names IG's reason
 (`AdoptionUserNamespaceNotHost`, `AdoptionRootNotNamespaceRoot`) in
 `status.error`; it creates two fresh `serve` pods and expects both protected
-while a node-agent refusal runs, one while an IG refusal runs (two slots per
-node), and both after the refused pod is removed.
+while a node-agent refusal runs, and both after the refused pod is removed.
+While an IG refusal runs, the refused pod keeps its slot, so the test expects
+as many of the two as the other slots allow: both with the product's 32 slots,
+one with 2 slots.
 
 ### Slot recycle (`TestExecSlotRecycleE2EKernel`)
 
@@ -161,7 +163,8 @@ IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_ROUNDS=3 \
 
 Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
 reason), removes it, waits for its slot to leave IG's status, then binds two
-fresh pods.
+fresh pods. With 32 slots, the two fresh binds would also succeed without that
+release; the release is shown by the slot leaving IG's status.
 
 ### Exec binding hold (`TestExecHoldControllerE2EKernel`)
 
@@ -323,7 +326,7 @@ IG_EXEC_E2E_SOAK=10m ./igbackend.test -test.run '^TestExecSwitchSoakE2EKernel$' 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `IG_EXEC_E2E_SOAK` | (required) | duration |
-| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg128 binds 2) |
+| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg128 binds 32) |
 | `IG_EXEC_E2E_SOAK_LOOPS` | 1 | births loops per pod |
 | `IG_EXEC_E2E_SOAK_SLEEP` | 0.004 | seconds between turns |
 | `IG_EXEC_E2E_SOAK_RATE` | 400 | births/s the run must reach (90%) |
@@ -358,9 +361,9 @@ Each cycle checks:
 - every IG binding slot can be bound again. IG exposes no slot occupancy,
   so this is a bind of as many pods as the profile has slots: a slot left
   reserved makes it fail with "shared binding capacity exhausted". With
-  `IG_EXEC_E2E_SOAK_PODS` equal to the profile's slots (the default), the
-  next cycle's bind is that probe; otherwise a probe runs after each
-  cycle. Both retry the bind for 30 s, since the recycle of a slot just
+  `IG_EXEC_E2E_SOAK_PODS` equal to the profile's slots (32), the
+  next cycle's bind is that probe; otherwise (the default of 2) a probe of
+  32 pods runs after each cycle. Both retry the bind for 30 s, since the recycle of a slot just
   withdrawn can still be contended. A last probe runs after the final cycle.
 
 At the end, the run waits for a fail-closed sample IG took after the last

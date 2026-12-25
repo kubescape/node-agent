@@ -88,7 +88,7 @@ type BindingRefusedError struct {
 
 // ExecBindingCapacityExhausted is the Ready reason of a policy whose exec
 // binding the shared node refused at its binding limit (IG
-// ErrSharedBindingCapacity: 2 per node in the product objects; slots bound,
+// ErrSharedBindingCapacity: 32 per node in the product objects; slots bound,
 // being bound, or still reserved). The container runs without exec
 // enforcement; the binding is retried at each refresh and can bind once a
 // slot is recycled. A refused adoption frees its slot once its route is
