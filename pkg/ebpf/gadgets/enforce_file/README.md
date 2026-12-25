@@ -442,6 +442,12 @@ own overhead): about 75 ns at cgroup level 2 (Docker) and 100 ns at level 4
 - execMap (`mmap`/`mprotect` with `PROT_EXEC`), file system type and actor
   conditions are not enforced.
 
+## Kernel tests
+
+The `file_kernel` tests in `runtime/` load this gadget into a kernel and need
+root. CI runs them in VMs on Linux 6.12 and 6.18; how, what they exclude and
+how to run them locally: [scripts/kernel-tests](../../../../scripts/kernel-tests/vm-run.sh) (`vm-run.sh` and `build.sh`).
+
 ## Maps and events
 
 | Map | Content |

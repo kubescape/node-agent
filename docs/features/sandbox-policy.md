@@ -4384,6 +4384,74 @@ implements an observation interface: a denied connect is not a connection.
   buffer full, rate limited) are in each gadget's verdict counters, exposed
   by `Service.SectionVerdictStats()`.
 
+## Kernel tests in CI
+
+The workflow `.github/workflows/enforcement-kernel-tests.yaml` (job
+"enforcement kernel tests (amd64 6.12)" and "(amd64 6.18)") runs the kernel
+test suites of the privilege, network and file gadgets: the build tags
+`privilege_kernel`, `network_kernel` and `file_kernel` of
+`pkg/ebpf/gadgets/enforce_*/runtime`. It runs on pull requests that change
+`pkg/ebpf/gadgets/enforce_*`, `pkg/ebpf/gadgets/common`, `scripts/kernel-tests`
+or the workflow, and by hand (`workflow_dispatch`). It is informational: it
+is not a required check yet.
+
+Each kernel is a `ghcr.io/inspektor-gadget/ci-kernels` image pinned by
+digest, booted with vimto (v0.4.0), one VM per suite. `scripts/kernel-tests/build.sh`
+builds the three gadget images, exports them, compiles the test binaries
+(`go test -c`) and the static file test helper
+(`pkg/ebpf/gadgets/enforce_file/runtime/testdata/file-helper.c`).
+`scripts/kernel-tests/vm-run.sh` runs one suite in the VM:
+
+- It mounts cgroup v2 and a tmpfs on `/dev/shm`, then moves into a mount
+  namespace whose root is a bind mount of the VM root. vimto runs the command
+  in a chroot, where the kernel refuses `CLONE_NEWUSER`, which the root
+  barrier self-test needs.
+- The VM has no container runtime. `scripts/kernel-tests/bin/docker` stands in
+  for the docker CLI the tests call (`run -d`, `exec`, `cp`, `inspect`,
+  `rm -f`). A container is a cgroup under `/sys/fs/cgroup/kernel-test/` and a
+  process in its own pid and mount namespaces. Its root is an overlay of the
+  VM root with a tmpfs upper layer (`inspect` reports it as `overlay2`), with
+  `/etc/hostname` bind-mounted from that tmpfs and its own `/dev/shm`, as
+  Docker does. It has Docker's default capability bounding set plus the
+  `--cap-add` names of `run`. `exec` enters the namespaces first and then the
+  cgroup, as runc does.
+- The network suite uses its local cgroup mode (`NETWORK_LOCAL_CGROUPS=1`),
+  with a `sit0` default route for the egress probes.
+- The file suite runs twice: the bound container with `CAP_SYS_ADMIN` and
+  `CAP_SYS_PTRACE` (mounts and the barrier syscalls need them), and the
+  security attributes case alone with Docker's default capabilities (it needs
+  a container without `CAP_SYS_ADMIN`).
+
+The job sets `CI`, so a test whose fixture or kernel feature is missing fails
+instead of skipping (`skipOrFail` in each suite). The tests the VM cannot run
+are excluded by name in `vm-run.sh`:
+
+| Suite | Excluded | Reason |
+| --- | --- | --- |
+| file | `TestGadgetWithInspektorGadgetAlone/exec_and_healthcheck_under_write_default_deny` | Needs Docker's healthcheck runner. |
+| network | `TestGadgetWithInspektorGadgetAlone/docker_run_under_default_deny` | Needs a container runtime that starts a container in a bound parent cgroup. |
+| privilege | `TestTaskAllocCoexistence` | Needs a container whose `/bin/sh` is busybox. |
+| privilege | `TestRuntimeHooksJudgedWithoutExemption`, `TestRuntimeHooksAreNotArmed`, `TestExactStrictParentDeniesDescendants`, `TestWrongRuntimeNamespaceStillJudgesWorkload` | Need runc and a busybox root file system (`PRIVILEGE_ROOTFS`). |
+
+The tests of `exec_coexist_kernel`, `sandboxpolicy_kernel`,
+`root_barrier_kernel` and `verdict_kernel` do not run in this job.
+
+To run a suite locally, from the repository root, with root through sudo, Go,
+ig, qemu and vimto:
+
+```sh
+scripts/kernel-tests/build.sh "$PWD/.kernel-tests" local
+sudo vimto -kernel ghcr.io/inspektor-gadget/ci-kernels@sha256:8f479c8e5e5e4cb5c55fc5586a54cc64fb8f0d4f914d4503cd1121f4fa28fb5e \
+  -memory 4096M exec -- "$PWD/scripts/kernel-tests/vm-run.sh" "$PWD/.kernel-tests" local file
+```
+
+The suite is `file`, `file-default-caps`, `network` or `privilege`. Test
+flags after the suite are passed to the test binary (for example
+`-test.run TestName`). `build.sh` tags the images `local` in the local ig
+store. Set `CI=true` and add `--preserve-env=CI` to sudo to run as the job
+does. On amd64 runners each kernel takes about 12 minutes (build about 2 to
+5 minutes, network about 1, file about 2, privilege about 4).
+
 ## Identity section
 
 The `identity` section has no gadget. When node-agent parses a policy, it moves

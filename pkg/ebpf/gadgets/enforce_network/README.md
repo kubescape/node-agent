@@ -40,7 +40,8 @@ program when it is not 0, so it never replaces another deny
 (`runtime/lsm_chain_kernel_test.go`, every hook in both attach orders). The
 five hooks and their argument counts are those of Linux 5.7, where BPF LSM was
 added; the loader checks the counts against the kernel BTF (`runtime.Hooks`).
-The kernel tests run on Linux 6.12 and 6.18.
+The kernel tests (`network_kernel`) run on Linux 6.12 and 6.18, in CI as
+described in [scripts/kernel-tests](../../../../scripts/kernel-tests/vm-run.sh) (`vm-run.sh` and `build.sh`).
 
 ## Policy
 

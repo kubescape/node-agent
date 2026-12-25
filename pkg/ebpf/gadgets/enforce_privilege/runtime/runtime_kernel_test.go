@@ -65,6 +65,17 @@ import (
 	privpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_privilege/policy"
 )
 
+// skipOrFail skips a test whose fixture or kernel feature is missing, and
+// fails it when CI is set: the kernel test job (scripts/kernel-tests) provides
+// every fixture of the tests it does not exclude by name.
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format+" (CI is set)", args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // kernelFixture runs one gadget instance on the fixture container.
 type kernelFixture struct {
 	ctx       context.Context
@@ -81,7 +92,7 @@ type kernelFixture struct {
 func newKernelFixture(t *testing.T) *kernelFixture {
 	t.Helper()
 	if os.Getenv("PRIVILEGE_KERNEL_TEST") != "1" {
-		t.Skip("explicit disposable kernel fixture opt-in required")
+		skipOrFail(t, "explicit disposable kernel fixture opt-in required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
@@ -461,7 +472,11 @@ func TestThreadExecKeepsArming(t *testing.T) {
 		t.Fatal(err)
 	}
 	if after.Faults != before.Faults {
-		t.Fatalf("the thread's exec must not lose its mark: %+v -> %+v", before, after)
+		time.Sleep(500 * time.Millisecond) // the fault's verdict event
+		f.mu.Lock()
+		events := append([]string(nil), f.events...)
+		f.mu.Unlock()
+		t.Fatalf("the thread's exec must not lose its mark: %+v -> %+v (events %v)", before, after, events)
 	}
 }
 
@@ -1288,7 +1303,7 @@ func TestOverlayCopyUpWithDACDeny(t *testing.T) {
 	}
 	driver, upperDir, _ := strings.Cut(strings.TrimSpace(string(upper)), " ")
 	if driver != "overlay2" || upperDir == "" {
-		t.Skipf("root file system is %q, not overlay2", driver)
+		skipOrFail(t, "root file system is %q, not overlay2", driver)
 	}
 	lsm, _ := os.ReadFile("/sys/kernel/security/lsm")
 	selinux := slices.Contains(strings.Split(strings.TrimSpace(string(lsm)), ","), "selinux")
@@ -1308,7 +1323,7 @@ func TestOverlayCopyUpWithDACDeny(t *testing.T) {
 	}
 	dirs, files := lower("-maxdepth", "1", "-type", "d"), lower("-mindepth", "2", "-maxdepth", "2", "-type", "f")
 	if len(files) == 0 || selinux && len(dirs) < 2 {
-		t.Skip("the image has too few /usr/share entries outside the upper layer")
+		skipOrFail(t, "the image has too few /usr/share entries outside the upper layer")
 	}
 	sh := func(script string) error {
 		out, err := exec.Command("docker", "exec", f.id, "sh", "-c", script).CombinedOutput()
@@ -1813,19 +1828,23 @@ func TestChildCgroupOfStrictBindingFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(child)
-	cmd := exec.CommandContext(f.ctx, "docker", "exec", f.id, "sh", "-c", "sleep 2; unshare -m true; echo rc=$?")
+	script := "sleep 2; unshare -m true; echo rc=$?"
+	cmd := exec.CommandContext(f.ctx, "docker", "exec", f.id, "sh", "-c", script)
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// Move the shell into the child cgroup while it sleeps.
+	// Move the shell into the child cgroup while it sleeps. It is found by
+	// its exact argv: a runtime's exec helper in the container cgroup can
+	// carry the script in its own arguments.
+	shell := "sh\x00-c\x00" + script + "\x00"
 	moved := false
 	for deadline := time.Now().Add(1500 * time.Millisecond); !moved && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		procs, _ := os.ReadFile(filepath.Join(parent, "cgroup.procs"))
 		for _, pid := range strings.Fields(string(procs)) {
 			cmdline, _ := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
-			if strings.Contains(string(cmdline), "unshare -m true; echo") && os.WriteFile(filepath.Join(child, "cgroup.procs"), []byte(pid), 0o644) == nil {
+			if string(cmdline) == shell && os.WriteFile(filepath.Join(child, "cgroup.procs"), []byte(pid), 0o644) == nil {
 				moved = true
 				break
 			}
@@ -1972,7 +1991,7 @@ func TestTaskAllocCoexistence(t *testing.T) {
 				// the busybox image, a symlink in alpine): a debian image
 				// with busybox installed still has dash as /bin/sh.
 				if out, err := exec.CommandContext(f.ctx, "docker", "exec", f.id, "sh", "-c", `busybox true && [ /bin/sh -ef "$(command -v busybox)" ]`).CombinedOutput(); err != nil {
-					t.Skipf("needs a busybox container whose /bin/sh is busybox (the fork errors are busybox sh's text): %v %s", err, out)
+					skipOrFail(t, "needs a busybox container whose /bin/sh is busybox (the fork errors are busybox sh's text): %v %s", err, out)
 				}
 				fork := func() string {
 					out, err := exec.CommandContext(f.ctx, "docker", "exec", f.id, "sh", "-c", "true & wait").CombinedOutput()
@@ -2077,7 +2096,7 @@ type hookFixture struct {
 func newHookFixture(t *testing.T, extra map[string]string, scope enforcement.Binding) *hookFixture {
 	t.Helper()
 	if os.Getenv("PRIVILEGE_KERNEL_TEST") != "1" || os.Getenv("PRIVILEGE_ROOTFS") == "" {
-		t.Skip("explicit disposable kernel fixture opt-in and PRIVILEGE_ROOTFS required")
+		skipOrFail(t, "explicit disposable kernel fixture opt-in and PRIVILEGE_ROOTFS required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
@@ -2434,6 +2453,12 @@ func fillIn(t *testing.T, filler, dir string, c ContainerIdentity) (n, errno int
 // to the pressure level, 38 more are each refused at their share of the last
 // quarter ((1200-900)/51), the record keeps room, and the 51st binding still
 // forks and execs.
+//
+// A freed credential leaves the record after an RCU grace period, so the
+// first 12 bindings can end a few entries short of their quotas. The 13th
+// then takes what is left below the pressure level before its share applies:
+// each binding is checked against the record fill it starts from, read once
+// it has settled.
 func TestCredRecordShareUnderPressure(t *testing.T) {
 	f := newKernelFixture(t)
 	rule := privpolicy.Rule{Name: "no-modules", Action: "deny", Target: privpolicy.Target{Syscall: []string{"init_module"}}}
@@ -2463,16 +2488,51 @@ func TestCredRecordShareUnderPressure(t *testing.T) {
 		defer f.bindings.Unbind(id)
 		ids = append(ids, id)
 	}
+	// settled is the sum of the binding counters once two reads 100 ms apart
+	// agree.
+	settled := func() int {
+		prev, _, err := f.bindings.CredRecordFill()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			time.Sleep(100 * time.Millisecond)
+			cur, _, err := f.bindings.CredRecordFill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur == prev {
+				return int(cur)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the record fill does not settle: %d, then %d", prev, cur)
+			}
+			prev = cur
+		}
+	}
 	share := (size - pressure) / len(ids)
 	for i, id := range ids[:full+more] {
+		used0 := settled()
 		n, errno, stop := fillIn(t, filler, dir, id)
 		defer stop()
+		used1, _, err := f.bindings.CredRecordFill()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// c: the filler's credentials in the record besides the n it counted
+		// (the one its exec prepared).
+		c := int(used1) - used0 - n
+		room := max(0, pressure-used0)
 		switch {
 		case errno != int(unix.ENOMEM): // prepare_creds() maps the hook's EPERM to ENOMEM
 			t.Fatalf("binding %d: errno %d after %d credentials, want the kernel's ENOMEM (prepare_creds)", i, errno, n)
+		case c < 0:
+			t.Fatalf("binding %d: the record grew by %d entries for %d credentials", i, int(used1)-used0, n)
 		case i < full && (n > quota || n < quota-5):
 			t.Fatalf("binding %d: %d credentials, want its quota %d (the record is under the pressure level)", i, n, quota)
-		case i >= full && n > share:
+		case i >= full && n+c > room+share:
+			t.Fatalf("binding %d: %d credentials (and %d of its own) from a record of %d, want at most the %d left below the pressure level and its share %d", i, n, c, used0, room, share)
+		case i > full && n > share:
 			t.Fatalf("binding %d: %d credentials past the pressure level, want at most its share %d", i, n, share)
 		}
 	}
