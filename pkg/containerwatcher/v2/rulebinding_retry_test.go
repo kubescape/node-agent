@@ -14,6 +14,7 @@ import (
 	rbcache "github.com/kubescape/node-agent/pkg/rulebindingmanager/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecreator"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,11 +26,15 @@ import (
 )
 
 func TestRuleBindingRetryKeepsContainerMonitored(t *testing.T) {
-	t.Run("retry", func(t *testing.T) { testRuleBindingRetry(t, false) })
-	t.Run("delete and recreate", func(t *testing.T) { testRuleBindingRetry(t, true) })
+	t.Run("retry", func(t *testing.T) { testRuleBindingRetry(t, false, false) })
+	t.Run("delete and recreate", func(t *testing.T) { testRuleBindingRetry(t, true, false) })
 }
 
-func testRuleBindingRetry(t *testing.T, deleted bool) {
+func TestQueuedRemovalAfterRebind(t *testing.T) {
+	testRuleBindingRetry(t, false, true)
+}
+
+func testRuleBindingRetry(t *testing.T, deleted, rebind bool) {
 	api := k8sfake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: "default", Labels: map[string]string{"team": "test"},
 	}})
@@ -48,6 +53,8 @@ func testRuleBindingRetry(t *testing.T, deleted bool) {
 		containerCollection: &containercollection.ContainerCollection{},
 		objectCache:         &objectcache.ObjectCacheMock{},
 	}
+	require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(cw.containerCallback)))
+	t.Cleanup(cw.containerCollection.Close)
 	notifications := make(chan rulebindingmanager.RuleBindingNotify, 8)
 	cache.AddNotifier(&notifications)
 
@@ -140,6 +147,25 @@ func testRuleBindingRetry(t *testing.T, deleted bool) {
 	} else {
 		cache.ModifyHandler(t.Context(), unbound)
 	}
+	if rebind {
+		// Commit the rebind before the watcher consumes either event.
+		ns.Labels["team"] = "test"
+		_, err = api.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		unbound.ResourceVersion = "4"
+		cache.ModifyHandler(t.Context(), unbound)
+		events := drain()
+		require.Len(t, events, 2)
+		require.Equal(t, rulebindingmanager.Removed, events[0].Action)
+		require.Equal(t, rulebindingmanager.Added, events[1].Action)
+		require.Len(t, cache.ListRulesForPod("default", "web"), 1)
+		require.Same(t, c, cw.containerCollection.GetContainer("current"), "a stale removal must not unregister a rebound container")
+
+		// A later, current unbind still consumes the original EOL.
+		unbound.Labels = nil
+		unbound.ResourceVersion = "5"
+		cache.ModifyHandler(t.Context(), unbound)
+	}
 	events := drain()
 	t.Logf("after complete unbound evaluation: events=%d", len(events))
 	if assert.Len(t, events, 1, "complete unbound evaluation must announce exactly one removal") {
@@ -155,4 +181,44 @@ func testRuleBindingRetry(t *testing.T, deleted bool) {
 		cw.unregisterContainer(c)
 		assert.False(t, isMonitoring(), "the same-name replacement has no rule binding")
 	}
+}
+
+// The collection still returns the old instance during its removal callback.
+// A late EOL must neither reinsert it nor act on a replacement with the same ID.
+func TestDeferredEOLDuringRemoval(t *testing.T) {
+	cw := ContainerWatcher{
+		cfg:                     config.Config{EnableRuntimeDetection: true},
+		ruleManagedPods:         mapset.NewSet("default/web"),
+		ruleBindingsInitialized: true,
+		containerCollection:     &containercollection.ContainerCollection{},
+		objectCache:             &objectcache.ObjectCacheMock{},
+	}
+	old := makeTestContainer("running", "default", "web", "app", 1)
+	removed, resume := make(chan struct{}), make(chan struct{})
+	require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(func(event containercollection.PubSubEvent) {
+		cw.containerCallback(event)
+		if event.Type == containercollection.EventTypeRemoveContainer && event.Container == old {
+			close(removed)
+			<-resume
+		}
+	})))
+	t.Cleanup(cw.containerCollection.Close)
+	cw.containerCollection.AddContainer(old)
+	done := make(chan struct{})
+	go func() {
+		cw.containerCollection.RemoveContainer("running")
+		close(done)
+	}()
+	<-removed
+	assert.Same(t, old, cw.containerCollection.GetContainer("running"))
+	cw.unregisterContainer(old)
+	close(resume)
+	<-done
+	require.Empty(t, cw.deferredEOL)
+
+	current := makeTestContainer("running", "default", "web", "app", 2)
+	cw.containerCollection.AddContainer(current)
+	cw.addRunningContainers(&rulebindingmanager.RuleBindingNotify{Action: rulebindingmanager.Removed, Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web"}}})
+	cw.unregisterContainer(old)
+	require.Same(t, current, cw.containerCollection.GetContainer("running"))
 }

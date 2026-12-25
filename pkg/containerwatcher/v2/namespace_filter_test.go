@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/workerpool"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -211,4 +212,54 @@ func TestNamespaceFilterMarksLateAdmissionAfterAgentStartup(t *testing.T) {
 	require.True(t, data.LateAdmission, "activity before namespace inclusion was missed")
 	ordinary := cw.newWatchedContainerData(container)
 	require.False(t, ordinary.LateAdmission, "a different lifecycle must not inherit the marker")
+}
+
+func TestDeferredEOLSerializesWithNamespaceReadmission(t *testing.T) {
+	cw := ContainerWatcher{
+		cfg:                     config.Config{EnableRuntimeDetection: true, NamespaceFilterFile: "/mounted/filter.json"},
+		ruleManagedPods:         mapset.NewSet("default/web"),
+		ruleBindingsInitialized: true,
+		containerCollection:     &containercollection.ContainerCollection{},
+		objectCache:             &objectcache.ObjectCacheMock{},
+	}
+	old := makeTestContainer("running", "default", "web", "app", 1)
+	current := makeTestContainer("running", "default", "web", "app", 2)
+	removing, resume := make(chan struct{}), make(chan struct{})
+	require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(func(event containercollection.PubSubEvent) {
+		cw.containerCallback(event)
+		if event.Type == containercollection.EventTypeRemoveContainer && event.Container == old {
+			close(removing)
+			<-resume
+		}
+	})))
+	t.Cleanup(cw.containerCollection.Close)
+	cw.containerCollection.AddContainer(old)
+	cw.unregisterContainer(old)
+	require.Len(t, cw.deferredEOL["default/web"], 1)
+
+	done := make(chan struct{})
+	go func() {
+		cw.addRunningContainers(&rulebindingmanager.RuleBindingNotify{
+			Action: rulebindingmanager.Removed,
+			Pod:    corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web"}},
+		})
+		close(done)
+	}()
+	select {
+	case <-removing:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("deferred removal did not reach the collection")
+	}
+	admitted := make(chan struct{})
+	go func() {
+		cw.admitRunningContainer(current)
+		close(admitted)
+	}()
+	close(resume)
+	<-done
+	<-admitted
+	cw.unregisterContainer(old)
+	require.Same(t, current, cw.containerCollection.GetContainer("running"))
+	require.Empty(t, cw.deferredEOL)
 }

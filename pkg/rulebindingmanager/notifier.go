@@ -20,6 +20,9 @@ const (
 type RuleBindingNotify struct {
 	Pod    corev1.Pod
 	Action Actions
+	// StillBound checks a queued removal against the producer's latest
+	// decision. Synchronous producers can leave it nil.
+	StillBound func() bool `json:"-"`
 }
 
 func NewRuleBindingNotifierImpl(action Actions, pod corev1.Pod) RuleBindingNotify {

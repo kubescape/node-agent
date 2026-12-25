@@ -64,6 +64,26 @@ func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEv
 		cw.removeContainer(notif.Container)
 		return
 	}
+	// The collection publishes removal before deleting its lookup. Retire
+	// the instance synchronously so a late EOL cannot put it back.
+	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+		cw.bindingMu.Lock()
+		switch notif.Type {
+		case containercollection.EventTypeAddContainer:
+			if cw.activeInstances == nil {
+				cw.activeInstances = make(map[*containercollection.Container]struct{})
+			}
+			cw.activeInstances[notif.Container] = struct{}{}
+		case containercollection.EventTypeRemoveContainer:
+			delete(cw.activeInstances, notif.Container)
+			podID := utils.CreateK8sPodID(notif.Container.K8s.Namespace, notif.Container.K8s.PodName)
+			delete(cw.deferredEOL[podID], notif.Container)
+			if len(cw.deferredEOL[podID]) == 0 {
+				delete(cw.deferredEOL, podID)
+			}
+		}
+		cw.bindingMu.Unlock()
+	}
 	// scale up the pool size if needed pkg/config/config.go:66
 	logger.L().Info("ContainerWatcher.containerCallback - processing container",
 		helpers.String("containerID", notif.Container.Runtime.ContainerID),
@@ -130,13 +150,6 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 		}
 	case containercollection.EventTypeRemoveContainer:
 		cw.lateAdmissions.Delete(notif.Container)
-		podID := utils.CreateK8sPodID(notif.Container.K8s.Namespace, notif.Container.K8s.PodName)
-		cw.bindingMu.Lock()
-		delete(cw.deferredEOL[podID], notif.Container)
-		if len(cw.deferredEOL[podID]) == 0 {
-			delete(cw.deferredEOL, podID)
-		}
-		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher.containerCallback - remove container event received",
 			helpers.String("container ID", notif.Container.Runtime.ContainerID),
 			helpers.String("k8s workload", k8sContainerID),
@@ -329,6 +342,11 @@ func (cw *ContainerWatcher) getSharedWatchedContainerData(container *containerco
 
 // unregisterContainer unregisters a container from monitoring
 func (cw *ContainerWatcher) unregisterContainer(container *containercollection.Container) {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		return
+	}
 	k8sPodID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
 
 	// When runtime detection is enabled, we need to determine if the container should continue to be monitored.
@@ -351,7 +369,7 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 		cw.bindingMu.Lock()
 		initialized := cw.ruleBindingsInitialized
 		if cw.ruleManagedPods.Contains(k8sPodID) {
-			if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == container {
+			if _, active := cw.activeInstances[container]; active {
 				if cw.deferredEOL == nil {
 					cw.deferredEOL = make(map[string]map[*containercollection.Container]struct{})
 				}

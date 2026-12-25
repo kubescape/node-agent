@@ -121,17 +121,23 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 		if utils.IsHostContainer(container) || !previous.SkipNamespace(container.K8s.Namespace) || cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels) {
 			continue
 		}
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
-			continue
-		}
-		cw.lateAdmissions.Store(container, struct{}{})
-		cw.containerCollection.AddContainer(container)
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
-			cw.lateAdmissions.Delete(container)
-		}
+		cw.admitRunningContainer(container)
 		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == nil {
 			err = fmt.Errorf("container %s could not be admitted; retrying discovery", container.Runtime.ContainerID)
 		}
 	}
 	return err
+}
+
+func (cw *ContainerWatcher) admitRunningContainer(container *containercollection.Container) {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
+		return
+	}
+	cw.lateAdmissions.Store(container, struct{}{})
+	cw.containerCollection.AddContainer(container)
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		cw.lateAdmissions.Delete(container)
+	}
 }

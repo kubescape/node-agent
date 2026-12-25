@@ -90,6 +90,14 @@ func (c *RBCache) processNotifications() {
 	for pn := range c.notificationQueue {
 		for _, n := range pn.notifiers {
 			for _, event := range pn.events {
+				if event.Action == rulebindingmanager.Removed {
+					id := uniqueName(&event.Pod)
+					event.StillBound = func() bool {
+						c.mutex.RLock()
+						defer c.mutex.RUnlock()
+						return c.podToRBNames.Has(id) || c.podToState.Get(id).pendingRemoval
+					}
+				}
 				select {
 				case *n <- event:
 				default:

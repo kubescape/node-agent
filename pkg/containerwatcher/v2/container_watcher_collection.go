@@ -177,6 +177,12 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 		// add to the list of pods that are being monitored because of rules
 		cw.ruleManagedPods.Add(k8sPodID)
 	case rulebindingmanager.Removed:
+		// Binding notifications can wait in two queues. A rebind may already
+		// have committed while the corresponding Added is still in flight.
+		if notf.StillBound != nil && notf.StillBound() {
+			cw.bindingMu.Unlock()
+			return
+		}
 		cw.ruleManagedPods.Remove(k8sPodID)
 		deferred = cw.deferredEOL[k8sPodID]
 		delete(cw.deferredEOL, k8sPodID)
@@ -185,9 +191,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 
 	// Removal can call back into the watcher. Never hold bindingMu here.
 	for container := range deferred {
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == container {
-			cw.unregisterContainer(container)
-		}
+		cw.unregisterContainer(container)
 	}
 }
 

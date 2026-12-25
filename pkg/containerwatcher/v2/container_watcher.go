@@ -118,9 +118,13 @@ type ContainerWatcher struct {
 
 	// Cache and state
 	objectCache objectcache.ObjectCache
+	// Keep the instance check and ID-based removal together with respect
+	// to namespace re-admission. Collection callbacks never take this lock.
+	admissionMu sync.Mutex
 	// Serialize EOL decisions with binding notifications. Only containers
 	// retained at EOL need a second look when their pod loses its rules.
 	bindingMu               sync.Mutex
+	activeInstances         map[*containercollection.Container]struct{}
 	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
