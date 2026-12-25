@@ -134,6 +134,9 @@ func TestOpenExitProgramSize(t *testing.T) {
 // Start synchronously so a kernel rejection reaches the test directly.
 func TestOpenFullPathKernelLoad(t *testing.T) {
 	if os.Geteuid() != 0 {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI must run TestOpenFullPathKernelLoad as root to load the gadget")
+		}
 		t.Skip("needs root to load the gadget")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
