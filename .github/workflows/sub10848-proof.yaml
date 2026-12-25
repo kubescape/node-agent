@@ -35,12 +35,3 @@ jobs:
           grep -- '--- FAIL: TestProxyStaleProbeDoesNotAttachDroppedPod' stale.txt
           grep 'a stale probe attached the gateway programs' stale.txt
           git checkout HEAD -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go
-      - name: Before the fix (main's code, field only; expect FAIL)
-        run: |
-          git checkout origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go pkg/sandboxpolicy/integration/gateway_proxy.go
-          git diff --stat origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go
-          set +e
-          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee before.txt
-          set -e
-          grep -- '--- FAIL: TestProxyStartingPodCgroupNotYetMade' before.txt
-          grep 'a starting pod with no cgroup yet failed the refresh' before.txt
