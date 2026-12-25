@@ -1100,6 +1100,36 @@ func TestProxyStaleProbeDoesNotAttachDroppedPod(t *testing.T) {
 	}
 }
 
+// TestProxyStaleProbeKeepsLimitedPod: a probe with an older snapshot whose only gateway pod was starting still
+// counts that pod as limited after a later refresh kept its links: the stale snapshot is not reported unlimited.
+func TestProxyStaleProbeKeepsLimitedPod(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(nil)
+	only := rel(p.cgroup) + "/proxy-only"
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{only}, Pods: map[string]string{"only-uid": only}, Starting: []string{only}, Deny: deny}, nil
+	}}}
+	ctx := context.Background()
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := m.proxyState.Load() // empty cgroups, the pod waiting
+	_, id := p.mkcgroup("proxy-only")
+	if !m.proxyReady(ctx) {
+		t.Fatal("the probe did not limit the cgroup that appeared")
+	}
+	// A later refresh keeps the pod's links and starts a new generation.
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(p.redirect.ProxyCgroups(), id) {
+		t.Fatal("the refresh released the pod's links: the case is not reached")
+	}
+	if !m.proxyAttached(stale) {
+		t.Error("a stale probe reports a limited gateway pod as unlimited")
+	}
+}
+
 // TestProxyLimitsTheStandbyPod: a gateway pod counts as limited for the handoff only once a refresh has seen it and
 // its limit is attached; a snapshot from before it started does not count.
 func TestProxyLimitsTheStandbyPod(t *testing.T) {
