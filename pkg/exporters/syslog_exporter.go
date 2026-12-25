@@ -469,7 +469,10 @@ func (se *SyslogExporter) reconnectLocked(cooldown time.Duration) error {
 	}
 	conn, err := net.DialTimeout(protocol, se.host, se.effectiveWriteTimeout())
 	if err != nil {
-		se.lastDialFailure = time.Now()
+		// Without a cooldown of its own, an alert must not start one for file alerts.
+		if cooldown > 0 {
+			se.lastDialFailure = time.Now()
+		}
 		return err
 	}
 	se.lastDialFailure = time.Time{}

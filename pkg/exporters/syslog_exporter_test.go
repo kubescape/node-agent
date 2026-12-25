@@ -811,7 +811,7 @@ func TestSyslogExporter_AlertsReconnectDuringCooldown(t *testing.T) {
 			require.NoError(t, ln.Close())
 			exporter := &SyslogExporter{protocol: "tcp", host: address, reconnectCooldown: time.Hour}
 
-			tc.send(exporter)
+			exporter.SendFimAlerts(fileAlert)
 			require.False(t, exporter.lastDialFailure.IsZero(), "the receiver is down, so the dial must fail")
 
 			ln, err = net.Listen("tcp", address)
@@ -890,4 +890,31 @@ func TestSyslogExporter_ReceiverWithOneConnection(t *testing.T) {
 	_, err = got.ReadFrom(conn)
 	require.NoError(t, err)
 	assert.Equal(t, "rule alert", string(got.Message))
+}
+
+// File alerts are lost during their cooldown, so a rule or malware alert that cannot
+// connect must not start it.
+func TestSyslogExporter_FileAlertAfterFailedAlert(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	exporter := &SyslogExporter{protocol: "tcp", host: address, reconnectCooldown: time.Hour}
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	require.False(t, exporter.hasRawConn(), "the receiver is down, so the dial must fail")
+
+	ln, err = net.Listen("tcp", address)
+	require.NoError(t, err)
+	frames := make(chan string, 1)
+	serveSyslogFrames(t, ln, frames)
+
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
+	select {
+	case frame := <-frames:
+		assert.Contains(t, frame, "/etc/passwd")
+	case <-time.After(2 * time.Second):
+		t.Fatal("file alert was not sent")
+	}
 }
