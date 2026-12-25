@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/node-agent/pkg/hostidentity"
 	"github.com/kubescape/node-agent/pkg/objectcache"
+	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
@@ -345,7 +346,7 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 	cw.unregisterIfUnbound(container, nil)
 }
 
-func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, stillBound func() bool) {
+func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) {
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
 	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
@@ -370,23 +371,16 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 			return
 		}
 		// If the pod is currently in ruleManagedPods, it should still be monitored
+		rebound := removal != nil && removal.StillBound != nil && removal.StillBound()
 		cw.bindingMu.Lock()
 		initialized := cw.ruleBindingsInitialized
 		// A rebind can commit while waiting for admission or removing a
 		// sibling. Restore membership before deferring this instance again.
-		if stillBound != nil && stillBound() {
+		if rebound {
 			cw.ruleManagedPods.Add(k8sPodID)
 		}
 		if cw.ruleManagedPods.Contains(k8sPodID) {
-			if _, active := cw.activeInstances[container]; active {
-				if cw.deferredEOL == nil {
-					cw.deferredEOL = make(map[string]map[*containercollection.Container]struct{})
-				}
-				if cw.deferredEOL[k8sPodID] == nil {
-					cw.deferredEOL[k8sPodID] = make(map[*containercollection.Container]struct{})
-				}
-				cw.deferredEOL[k8sPodID][container] = struct{}{}
-			}
+			cw.deferEOLLocked(k8sPodID, container)
 			cw.bindingMu.Unlock()
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (in ruleManagedPods)",
 				helpers.String("container ID", container.Runtime.ContainerID),
@@ -408,7 +402,31 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
+	if removal != nil && removal.RemoveIfUnbound != nil {
+		// A rebind can commit after the optimistic check. Serialize the
+		// final decision and removal without holding bindingMu across
+		// the synchronous collection callback.
+		if !removal.RemoveIfUnbound(func() { cw.removeContainer(container) }) {
+			cw.bindingMu.Lock()
+			cw.ruleManagedPods.Add(k8sPodID)
+			cw.deferEOLLocked(k8sPodID, container)
+			cw.bindingMu.Unlock()
+		}
+		return
+	}
 	cw.removeContainer(container)
+}
+
+func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {
+	if _, active := cw.activeInstances[container]; active {
+		if cw.deferredEOL == nil {
+			cw.deferredEOL = make(map[string]map[*containercollection.Container]struct{})
+		}
+		if cw.deferredEOL[k8sPodID] == nil {
+			cw.deferredEOL[k8sPodID] = make(map[*containercollection.Container]struct{})
+		}
+		cw.deferredEOL[k8sPodID][container] = struct{}{}
+	}
 }
 
 // removeContainer removes a container from monitoring unconditionally, releasing

@@ -26,15 +26,19 @@ import (
 )
 
 func TestRuleBindingRetryKeepsContainerMonitored(t *testing.T) {
-	t.Run("retry", func(t *testing.T) { testRuleBindingRetry(t, false, false) })
-	t.Run("delete and recreate", func(t *testing.T) { testRuleBindingRetry(t, true, false) })
+	t.Run("retry", func(t *testing.T) { testRuleBindingRetry(t, false, false, false) })
+	t.Run("delete and recreate", func(t *testing.T) { testRuleBindingRetry(t, true, false, false) })
 }
 
 func TestQueuedRemovalAfterRebind(t *testing.T) {
-	testRuleBindingRetry(t, false, true)
+	testRuleBindingRetry(t, false, true, false)
 }
 
-func testRuleBindingRetry(t *testing.T, deleted, rebind bool) {
+func TestRebindAfterLastRemovalCheck(t *testing.T) {
+	testRuleBindingRetry(t, false, true, true)
+}
+
+func testRuleBindingRetry(t *testing.T, deleted, rebind, duringRemoval bool) {
 	api := k8sfake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: "default", Labels: map[string]string{"team": "test"},
 	}})
@@ -148,13 +152,41 @@ func testRuleBindingRetry(t *testing.T, deleted, rebind bool) {
 		cache.ModifyHandler(t.Context(), unbound)
 	}
 	if rebind {
-		// Commit the rebind before the watcher consumes either event.
+		// Delay the rebind until the last pre-removal check has read false.
+		var removed rulebindingmanager.RuleBindingNotify
+		if duringRemoval {
+			select {
+			case removed = <-notifications:
+				require.Equal(t, rulebindingmanager.Removed, removed.Action)
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing removal notification")
+			}
+		}
 		ns.Labels["team"] = "test"
 		_, err = api.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{})
 		require.NoError(t, err)
 		unbound.ResourceVersion = "4"
-		cache.ModifyHandler(t.Context(), unbound)
-		events := drain()
+		var events []rulebindingmanager.RuleBindingNotify
+		if duringRemoval {
+			check := removed.StillBound
+			checks := 0
+			removed.StillBound = func() bool {
+				bound := check()
+				checks++
+				if checks == 2 {
+					require.False(t, bound)
+					cache.ModifyHandler(t.Context(), unbound)
+					require.True(t, check(), "the rebind must commit before removal")
+				}
+				return bound
+			}
+			cw.addRunningContainers(&removed)
+			require.Equal(t, 2, checks)
+			events = append(events, removed)
+		} else {
+			cache.ModifyHandler(t.Context(), unbound)
+		}
+		events = append(events, drain()...)
 		require.Len(t, events, 2)
 		require.Equal(t, rulebindingmanager.Removed, events[0].Action)
 		require.Equal(t, rulebindingmanager.Added, events[1].Action)

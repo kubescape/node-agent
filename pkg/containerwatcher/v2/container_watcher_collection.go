@@ -166,6 +166,9 @@ func (cw *ContainerWatcher) startRunningContainers() {
 // addRunningContainers handles rule binding notifications
 func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) {
 	pod := notf.GetPod()
+	// Removal calls back into the watcher with the cache locked. Never
+	// acquire that lock while holding bindingMu.
+	stale := notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil && notf.StillBound()
 
 	// Mark that we've received at least one rule binding notification
 	cw.bindingMu.Lock()
@@ -189,7 +192,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	case rulebindingmanager.Removed:
 		// Binding notifications can wait in two queues. A rebind may already
 		// have committed while the corresponding Added is still in flight.
-		if notf.StillBound != nil && notf.StillBound() {
+		if stale {
 			cw.bindingMu.Unlock()
 			return
 		}
@@ -201,7 +204,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 
 	// Removal can call back into the watcher. Never hold bindingMu here.
 	for container := range deferred {
-		cw.unregisterIfUnbound(container, notf.StillBound)
+		cw.unregisterIfUnbound(container, notf)
 	}
 }
 

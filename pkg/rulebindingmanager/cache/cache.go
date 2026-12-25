@@ -95,18 +95,16 @@ func (c *RBCache) processNotifications() {
 					event.StillBound = func() bool {
 						c.mutex.Lock()
 						defer c.mutex.Unlock()
-						if c.podToRBNames.Has(id) {
-							return true
+						return c.retainPodLocked(id)
+					}
+					event.RemoveIfUnbound = func(remove func()) bool {
+						c.mutex.Lock()
+						defer c.mutex.Unlock()
+						if c.retainPodLocked(id) {
+							return false
 						}
-						state := c.podToState.Get(id)
-						if state.incomplete && !state.pendingRemoval {
-							// A newer evaluation started after this removal was
-							// queued. If it stays unbound, the retry must notify
-							// the listener again for the skipped removal.
-							state.pendingRemoval = true
-							c.podToState.Set(id, state)
-						}
-						return state.pendingRemoval
+						remove()
+						return true
 					}
 				}
 				select {
@@ -123,6 +121,22 @@ func (c *RBCache) processNotifications() {
 			}
 		}
 	}
+}
+
+// retainPodLocked is called under the same mutex as binding changes.
+func (c *RBCache) retainPodLocked(id string) bool {
+	if c.podToRBNames.Has(id) {
+		return true
+	}
+	state := c.podToState.Get(id)
+	if state.incomplete && !state.pendingRemoval {
+		// A newer evaluation started after this removal was
+		// queued. If it stays unbound, the retry must notify
+		// the listener again for the skipped removal.
+		state.pendingRemoval = true
+		c.podToState.Set(id, state)
+	}
+	return state.pendingRemoval
 }
 
 // ----------------- watcher.WatchResources methods -----------------
