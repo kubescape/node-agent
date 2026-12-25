@@ -151,10 +151,14 @@ policy:
     after the hook).
   - `accept` is judged again on the listening socket, so a listener made
     before the binding, or before a change to a deny, stops accepting.
-  - `bind` is judged for every other socket type (UDP, UDP-Lite, raw, ping or
-    any other protocol), on an explicit port only: a stream bind is judged at
-    `listen`, and a bind to port 0 is not judged. UDP: a bind to an explicit
-    port is judged; receive itself is not (see Known limits).
+  - `bind` is judged for every socket type (TCP, UDP, UDP-Lite, raw, ping or
+    any other protocol), on an explicit port only: a bind to port 0 is not
+    judged. A stream bind is judged as well as its `listen`, because
+    `socket_listen` runs before the kernel locks the socket: another thread
+    that shares the socket could bind it after the check. A TCP client that
+    binds an explicit local port is therefore judged by the listen rules.
+    UDP: a bind to an explicit port is judged; receive itself is not (see
+    Known limits).
   - Families and protocols follow the egress hooks: only AF_INET and AF_INET6
     sockets are judged (AF_UNIX, AF_VSOCK, netlink and packet sockets are not,
     as an AF_UNIX `connect` is not), and a protocol other than TCP or UDP

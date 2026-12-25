@@ -374,18 +374,14 @@ static __always_inline int net_judge_listen(enum net_hook hook,
 		return 0;
 	ipproto = BPF_CORE_READ(sk, sk_protocol);
 	if (sa) {
-		// A stream or seqpacket socket (TCP, MPTCP, SCTP, any protocol)
-		// serves at listen, so its bind is not judged. Every other inet
-		// socket (UDP, UDP-Lite, raw, ping and any other protocol) is
-		// judged at bind, on a chosen port: a bind to port 0 (a
-		// client's ephemeral port) is not judged. An AF_INET socket
-		// binds AF_UNSPEC as AF_INET (inet_bind, with the any address);
-		// an AF_INET6 socket refuses it (inet6_bind), so it is not
-		// judged.
-		__u16 type = BPF_CORE_READ(sock, type);
-
-		if (type == SOCK_STREAM || type == SOCK_SEQPACKET)
-			return 0;
+		// Every inet socket is judged at bind, on a chosen port: a bind
+		// to port 0 (a client's ephemeral port) is not judged. A stream
+		// or seqpacket bind is judged too: socket_listen runs before
+		// the protocol locks the socket, so a bind from another thread
+		// that shares the socket can land between the listen check and
+		// the listen itself. An AF_INET socket binds AF_UNSPEC as
+		// AF_INET (inet_bind, with the any address); an AF_INET6 socket
+		// refuses it (inet6_bind), so it is not judged.
 		parsed = net_parse(sa, len, skfam, true, false, &d);
 		if (parsed == 0 || (parsed > 0 && d.port == 0))
 			return 0;

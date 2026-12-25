@@ -153,6 +153,11 @@ try:
     elif kind == "raw4-bind":
         # A raw socket: another datagram protocol, judged at bind.
         socket.socket(v4, socket.SOCK_RAW, socket.IPPROTO_UDP).bind((host, port))
+    elif kind == "tcp4-bind":
+        # A stream bind without a listen: judged at bind.
+        s = socket.socket(v4, tcp)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
     elif kind == "tcp4-listen-unbound":
         socket.socket(v4, tcp).listen(1)
     elif kind in ("udp4-bind", "udp6-bind"):
