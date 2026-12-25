@@ -17,17 +17,27 @@ jobs:
         run: uname -a
       - name: With the fix (expect PASS)
         run: |
-          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade|TestProxyReadiness|TestProxyLimitsTheStandbyPod|TestProxyTerminatingGoneSkipped|TestProxyProbeKickRateLimited' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee fixed.txt
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade|TestProxyStaleProbeDoesNotAttachDroppedPod|TestProxyReadiness|TestProxyLimitsTheStandbyPod|TestProxyTerminatingGoneSkipped|TestProxyProbeKickRateLimited' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee fixed.txt
           grep -q '^ok' fixed.txt
           grep -q -- '--- PASS: TestProxyStartingPodCgroupNotYetMade' fixed.txt
+          grep -q -- '--- PASS: TestProxyStaleProbeDoesNotAttachDroppedPod' fixed.txt
       - name: Full httpgateway package with the fix (expect PASS)
         run: go test -exec "sudo --preserve-env=CI" -count=1 ./pkg/sandboxpolicy/httpgateway/...
       - name: Spec test with the fix (expect PASS)
         continue-on-error: true
         run: go test -count=1 -run 'TestGatewayProxySpec' ./pkg/sandboxpolicy/integration/
+      - name: Before the stale-probe fix (7a462e9e code; expect FAIL)
+        run: |
+          git checkout 7a462e9e -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go
+          set +e
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStaleProbeDoesNotAttachDroppedPod' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee stale.txt
+          set -e
+          grep -- '--- FAIL: TestProxyStaleProbeDoesNotAttachDroppedPod' stale.txt
+          grep 'a stale probe attached the gateway programs' stale.txt
+          git checkout HEAD -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go
       - name: Before the fix (main's code, field only; expect FAIL)
         run: |
-          git checkout origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/integration/gateway_proxy.go
+          git checkout origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go pkg/sandboxpolicy/integration/gateway_proxy.go
           git diff --stat origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go
           set +e
           go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee before.txt
