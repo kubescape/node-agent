@@ -1481,7 +1481,7 @@ func (i *sharedInstance) RootStatus() (uint64, bool) {
 // when the refusal count is readable (RefusalsKnown) and moved within IG's
 // refusal window; TaskLimited is also set while IG holds an Audit binding past
 // its TASK limit (OverLimitHeld, readable or not), with the count of the
-// processes still running unchecked. Unreaped is meaningful only with the
+// tasks whose checks could not be verified. Unreaped is meaningful only with the
 // TASK share full. A report only, never a Fault.
 func (i *sharedInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak {
 	status := i.session.Inspect()
