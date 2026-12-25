@@ -233,11 +233,13 @@ a missing kube-proxy process still produces a sensor failure.
 Treat file information in `ControlPlaneInfo` as an observation of the file on
 disk at collection time. When present, `APIServerInfo.auditPolicyFile` and
 `APIServerInfo.encryptionProviderConfigFile` describe the files visible to the
-sensor. The sensor does not query the API server's in-memory configuration.
-Missing file information leaves the effective policy unknown.
+sensor. The current collector does not populate the encryption configuration
+field. Collection is proposed in [node-agent #1382](https://github.com/kubescape/node-agent/pull/1382).
+The sensor does not query the API server's in-memory configuration. Missing
+file information leaves the effective policy unknown.
 
-For example, start an API server with encryption configuration A and automatic
-reload disabled. Replace the file with configuration B at the same path. The
+For example, with a collector that reports the encryption configuration, start
+an API server with configuration A and automatic reload disabled. Replace the file with configuration B at the same path. The
 next successful sample can describe B while the running API server still uses
 A. With automatic reload enabled, a failed reload can also leave A active.
 
