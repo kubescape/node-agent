@@ -2,6 +2,7 @@ package sandboxpolicy
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -295,5 +296,23 @@ func TestKeptAuditPoliciesComparesRevision(t *testing.T) {
 	regenerated.Revision = "r2"
 	if kept := keptAuditPolicies(old, true, Plan{Policies: []CompiledPolicy{regenerated, strict}}, refusal); kept[audit.Identity] {
 		t.Fatalf("a policy at a new revision is reported as enforced by the old one: kept %v", kept)
+	}
+}
+
+// The section backend wraps the exec refusal ("exec section: %w"): it is
+// still only the switch's refusal, so the unchanged Audit policy keeps its
+// status. A wrapped error of anything else still fails it. Before the fix a
+// single wrapper made keptAuditOnly false and the Audit policy NotReady.
+func TestKeptAuditPoliciesThroughSectionWrapper(t *testing.T) {
+	audit := CompiledPolicy{Identity: PolicyIdentity{UID: "exec", Generation: 1}, Revision: "r1", Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}}
+	old := installed{plan: Plan{Policies: []CompiledPolicy{audit}}}
+	plan := Plan{Policies: []CompiledPolicy{audit}}
+	wrapped := errors.Join(fmt.Errorf("exec section: %w", errors.Join(&ExecKeepsAuditError{Err: errors.New("refused")})), &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true})
+	if kept := keptAuditPolicies(old, true, plan, wrapped); !kept[audit.Identity] {
+		t.Fatalf("wrapped switch refusal: kept %v", kept)
+	}
+	other := errors.Join(wrapped, fmt.Errorf("network section: %w", errors.New("map full")))
+	if kept := keptAuditPolicies(old, true, plan, other); len(kept) != 0 {
+		t.Fatalf("another section's failure spared the policy: kept %v", kept)
 	}
 }

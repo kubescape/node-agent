@@ -281,7 +281,7 @@ func keptAuditPolicies(old installed, hasOld bool, plan Plan, backendErr error) 
 }
 
 // keptAuditOnly reports whether err is only an Audit to Strict refusal that
-// keeps the last-good Audit route: keeps-Audit refusals that claim it, IG's
+// keeps the last-good Audit route, through joins and context wrappers: keeps-Audit refusals that claim it, IG's
 // census or drain refusals, and switch states that keep a last-good route.
 func keptAuditOnly(err error) bool {
 	found := false
@@ -305,6 +305,9 @@ func keptAuditOnly(err error) bool {
 				}
 			}
 			return true
+		case interface{ Unwrap() error }:
+			// A context wrapper ("exec section: %w", SectionBackend).
+			return walk(u.Unwrap())
 		}
 		return false
 	}
