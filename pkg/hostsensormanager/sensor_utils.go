@@ -12,12 +12,15 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 )
 
 const (
-	procDirName = "/proc"
+	procDirName    = "/proc"
+	passwdFileName = "/etc/passwd"
+	groupFileName  = "/etc/group"
 	// maxSensedFileSize bounds a file whose path can come from the command line or the environment of a process.
 	maxSensedFileSize = 1 << 20
 )
@@ -101,6 +104,30 @@ func readRegularFile(filePath string, limit int64) ([]byte, error) {
 	return content, nil
 }
 
+// hostIDName returns the name that a user or group ID has in the passwd or group file of the host.
+// Only ID 0 is root, also when the file has another name for it or gives the name root to another ID.
+// An ID without a name is returned as a number.
+func hostIDName(dbFile string, id int64) string {
+	if id == 0 {
+		return "root"
+	}
+	number := strconv.FormatInt(id, 10)
+	var content []byte
+	// the file can be an absolute symlink, which must stay in the filesystem of the host
+	if hostFile, err := securejoin.SecureJoin(HostFSPrefix(), dbFile); err == nil {
+		// without a readable file, only the ID is known
+		content, _ = readRegularFile(hostFile, maxSensedFileSize)
+	}
+	for line := range strings.Lines(string(content)) {
+		// name:password:ID:...
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if len(fields) > 2 && fields[2] == number && fields[0] != "" && fields[0] != "root" && !strings.ContainsAny(fields[0][:1], "#+-") {
+			return fields[0]
+		}
+	}
+	return number
+}
+
 // MakeFileInfo returns a FileInfo object for given path
 func MakeFileInfo(filePath string, readContent bool) (*FileInfo, error) {
 	ret := FileInfo{Path: filePath}
@@ -121,9 +148,8 @@ func MakeFileInfo(filePath string, readContent bool) (*FileInfo, error) {
 			UID: int64(asUnix.Uid),
 			GID: int64(asUnix.Gid),
 		}
-		// Simplified username/groupname - just stringify IDs for now
-		ret.Ownership.Username = strconv.FormatInt(ret.Ownership.UID, 10)
-		ret.Ownership.Groupname = strconv.FormatInt(ret.Ownership.GID, 10)
+		ret.Ownership.Username = hostIDName(passwdFileName, ret.Ownership.UID)
+		ret.Ownership.Groupname = hostIDName(groupFileName, ret.Ownership.GID)
 	}
 
 	// Content
@@ -235,11 +261,18 @@ func LocateProcessByExecSuffix(processSuffix string) (*ProcessDetails, error) {
 // --- Verbose Helpers ---
 
 func makeHostFileInfoVerbose(ctx context.Context, filePath string, readContent bool, failMsgs ...helpers.IDetails) *FileInfo {
-	fileInfo, err := MakeChangedRootFileInfo(HostFSPrefix(), filePath, readContent)
+	var fileInfo *FileInfo
+	// the file can be an absolute symlink, which must stay in the filesystem of the host
+	hostFile, err := securejoin.SecureJoin(HostFSPrefix(), filePath)
+	if err == nil {
+		fileInfo, err = MakeFileInfo(hostFile, readContent)
+	}
 	if err != nil {
 		logArgs := append([]helpers.IDetails{helpers.String("path", filePath), helpers.Error(err)}, failMsgs...)
 		logger.L().Ctx(ctx).Debug("failed to MakeHostFileInfo", logArgs...)
+		return nil
 	}
+	fileInfo.Path = filePath
 	return fileInfo
 }
 
