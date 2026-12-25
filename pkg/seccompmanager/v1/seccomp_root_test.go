@@ -53,7 +53,7 @@ func TestSeccompProfileRoot(t *testing.T) {
 	}
 }
 
-// Starting the manager must not depend on a temporarily unavailable kubelet directory.
+// Creating or opening the profiles directory is deferred until first use.
 func TestSeccompProfileRootUnavailableAtStartup(t *testing.T) {
 	kubelet := t.TempDir()
 	t.Setenv("KUBELET_ROOT", kubelet)
@@ -69,6 +69,20 @@ func TestSeccompProfileRootUnavailableAtStartup(t *testing.T) {
 	require.NoError(t, os.Mkdir(dir, 0755))
 	require.NoError(t, manager.AddSeccompProfile(obj))
 	require.FileExists(t, filepath.Join(dir, "ns", "profile.json"))
+}
+
+func TestSeccompProfilePathResolutionFailurePreventsInitialization(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can traverse a mode-000 directory")
+	}
+	kubelet := t.TempDir()
+	blocked := filepath.Join(kubelet, "blocked")
+	require.NoError(t, os.Mkdir(blocked, 0755))
+	require.NoError(t, os.Chmod(blocked, 0000))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(blocked, 0755)) })
+	t.Setenv("KUBELET_ROOT", filepath.Join(blocked, "nested"))
+	_, err := NewSeccompManager()
+	require.ErrorIs(t, err, os.ErrPermission)
 }
 
 func TestSeccompProfileDeleteRetriesAfterRepair(t *testing.T) {
