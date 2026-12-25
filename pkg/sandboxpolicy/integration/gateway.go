@@ -374,6 +374,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		ProcessorGID: o.ProcessorGID,
 		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
 		Proxy:        proxy.spec,
+		HostNetNS:    filepath.Join(host.HostProcFs, "1", "ns", "net"),
 		Skips:        s.meshProxyCgroups,
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)

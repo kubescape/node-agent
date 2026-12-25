@@ -4,7 +4,7 @@ This document describes how to configure File Integrity Monitoring (FIM) in the 
 
 ## Overview
 
-The FIM system monitors file system changes and can detect unauthorized modifications, creations, deletions, and other file operations. It supports both fanotify (primary) and fsnotify (fallback) implementations for optimal performance and compatibility.
+The FIM system monitors file system changes and can detect unauthorized modifications, creations, deletions, and other file operations. It has two backends: `fanotify` (default) and `periodic`. When fanotify cannot be used, node-agent logs a warning and uses the periodic scanner.
 
 ## Configuration Structure
 

@@ -804,13 +804,34 @@ type ExecRootReport struct {
 // class, or one leak kind). Used/Limit and Lead name the first binding (Used
 // may be below Limit during the refusal window); More is how many others;
 // Unreaped sums the exited-but-unreaped TASK slots of the bindings in it (own
-// TASK limit only).
+// TASK limit only). Held counts the Audit bindings held past an own TASK
+// limit (ExecLimitLeak.OverLimitHeld), also in StalledAudit when the binding is
+// stalled too; Running sums their known OverLimitRunning (tasks, each thread
+// counts), and RunningUnknown counts the held ones whose count could not be
+// read (unknown, never zero).
 type ExecLimitAgg struct {
-	Count       int
-	Used, Limit uint64
-	Unreaped    uint64
-	Lead        string
-	More        int
+	Count          int
+	Used, Limit    uint64
+	Unreaped       uint64
+	Lead           string
+	More           int
+	Held           int
+	Running        uint64
+	RunningUnknown int
+}
+
+// AddHeld counts one Audit binding held past its TASK limit; an unread count
+// is counted in RunningUnknown, never as 0.
+func (a *ExecLimitAgg) AddHeld(ll ExecLimitLeak) {
+	if !ll.OverLimitHeld {
+		return
+	}
+	a.Held++
+	if ll.OverLimitKnown {
+		a.Running += ll.OverLimitRunning
+	} else {
+		a.RunningUnknown++
+	}
 }
 
 func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
@@ -827,8 +848,16 @@ func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
 // from IG SharedBindingStatus, a report only. TaskLimited / WorkLimited are set
 // only when the refusal count is readable and moved within the IG refusal
 // window; LeakUnreadable only when a due leak check could not read.
+// OverLimitHeld (Audit only) keeps TaskLimited set past the refusal window,
+// also when the refusal count is unreadable, while tasks started over the
+// TASK limit or by a runtime exec still run unchecked; OverLimitRunning is
+// their number of tasks whose checks could not be verified (each thread counts,
+// and tasks IG could not attribute count too), valid only with OverLimitKnown.
 type ExecLimitLeak struct {
 	TaskLimited, WorkLimited bool
+	OverLimitHeld            bool
+	OverLimitRunning         uint64
+	OverLimitKnown           bool
 	// Stalled: refusals of this binding within the IG refusal window were
 	// made while the node reaper was stalled (the stall may be the cause).
 	Stalled              bool
