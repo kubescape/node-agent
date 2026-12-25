@@ -17,10 +17,11 @@ jobs:
         run: uname -a
       - name: With the fix (expect PASS)
         run: |
-          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade|TestProxyStaleProbeDoesNotAttachDroppedPod|TestProxyReadiness|TestProxyLimitsTheStandbyPod|TestProxyTerminatingGoneSkipped|TestProxyProbeKickRateLimited' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee fixed.txt
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade|TestProxyStaleProbeDoesNotAttachDroppedPod|TestProxyStaleProbeKeepsLimitedPod|TestProxyReadiness|TestProxyLimitsTheStandbyPod|TestProxyTerminatingGoneSkipped|TestProxyProbeKickRateLimited' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee fixed.txt
           grep -q '^ok' fixed.txt
           grep -q -- '--- PASS: TestProxyStartingPodCgroupNotYetMade' fixed.txt
           grep -q -- '--- PASS: TestProxyStaleProbeDoesNotAttachDroppedPod' fixed.txt
+          grep -q -- '--- PASS: TestProxyStaleProbeKeepsLimitedPod' fixed.txt
       - name: Full httpgateway package with the fix (expect PASS)
         run: go test -exec "sudo --preserve-env=CI" -count=1 ./pkg/sandboxpolicy/httpgateway/...
       - name: Spec test with the fix (expect PASS)
@@ -35,3 +36,11 @@ jobs:
           grep -- '--- FAIL: TestProxyStaleProbeDoesNotAttachDroppedPod' stale.txt
           grep 'a stale probe attached the gateway programs' stale.txt
           git checkout HEAD -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/httpgateway/loader_linux.go
+      - name: Before the stale-count fix (9441efda code; expect FAIL)
+        run: |
+          git checkout 9441efda -- pkg/sandboxpolicy/httpgateway/proxy_linux.go
+          set +e
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStaleProbeKeepsLimitedPod' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee count.txt
+          set -e
+          grep -- '--- FAIL: TestProxyStaleProbeKeepsLimitedPod' count.txt
+          grep 'a stale probe reports a limited gateway pod as unlimited' count.txt
