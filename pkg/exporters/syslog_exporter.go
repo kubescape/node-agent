@@ -407,6 +407,7 @@ func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
 
 // marshalRFC5424 frames message for the transport: a UDP datagram holds just the
 // record, a TCP stream needs the record's length in front (RFC 6587 octet counting).
+// A unix stream keeps the line break that log/syslog ended each message with.
 func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, error) {
 	payload, err := message.MarshalBinary()
 	if err != nil {
@@ -414,6 +415,9 @@ func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, erro
 	}
 	if strings.HasPrefix(se.protocol, "tcp") {
 		return []byte(fmt.Sprintf("%d %s", len(payload), payload)), nil
+	}
+	if se.protocol == "unix" {
+		return append(payload, '\n'), nil
 	}
 	return payload, nil
 }

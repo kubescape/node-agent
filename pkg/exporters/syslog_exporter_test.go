@@ -831,3 +831,32 @@ func TestSyslogExporter_AlertsReconnectDuringCooldown(t *testing.T) {
 		})
 	}
 }
+
+// A unix stream has no message borders either, and its receivers split on line breaks.
+func TestSyslogExporter_UnixStreamRecordsEndWithLineBreak(t *testing.T) {
+	// t.TempDir can be too long for a socket path.
+	dir, err := os.MkdirTemp("", "syslog")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", dir+"/s")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	exporter := &SyslogExporter{protocol: "unix", host: ln.Addr().String()}
+	exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
+
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	reader := bufio.NewReader(conn)
+	for _, want := range []string{"rule alert", "Malware ", "FIM "} {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err, "no line break after %q", line)
+		var got rfc5424.Message
+		require.NoError(t, got.UnmarshalBinary([]byte(strings.TrimSuffix(line, "\n"))), "%q", line)
+		assert.True(t, strings.HasPrefix(string(got.Message), want), "%q", got.Message)
+	}
+}
