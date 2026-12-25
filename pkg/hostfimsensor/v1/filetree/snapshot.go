@@ -12,6 +12,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"golang.org/x/sys/unix"
 )
 
 // SnapshotManager manages file tree snapshots with size constraints
@@ -58,7 +59,7 @@ func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 	}
 
 	// Build tree with node counting
-	err := sm.buildTreeRecursive(rootPath, tree, 0, nil, lastRoot)
+	err := sm.buildTreeRecursive(rootPath, tree, 0, nil, lastRoot, nil)
 	if err != nil {
 		logger.L().Error("Failed to build tree",
 			helpers.String("root", rootPath),
@@ -100,7 +101,7 @@ func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 
 // buildTreeRecursive recursively builds the file tree. lastNode is the node of the path in the last
 // snapshot, or nil.
-func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth int, parentNode, lastNode *FileNode) error {
+func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth int, parentNode, lastNode *FileNode, parent *os.File) error {
 	// Check depth limit
 	if depth > sm.config.MaxScanDepth {
 		return nil
@@ -111,33 +112,34 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 		return nil
 	}
 
-	// Get file info
-	info, err := os.Lstat(path)
+	// Inspect and traverse the same opened object, anchored to the sampled parent.
+	var handle *os.File
+	var err error
+	if parent == nil {
+		handle, err = openSnapshotPath(path, unix.O_PATH, sm.config.FollowSymlinks)
+	} else {
+		handle, err = openSnapshotAt(int(parent.Fd()), filepath.Base(path), unix.O_PATH, sm.config.FollowSymlinks)
+	}
 	if err != nil {
-		sm.keepLast(err, tree, parentNode, lastNode)
+		// Resource exhaustion affects the whole scan. A rejected root link or a root
+		// link loop is not evidence that the configured tree was deleted.
+		if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) ||
+			(depth == 0 && (errors.Is(err, unix.ELOOP) || (!sm.config.FollowSymlinks && errors.Is(err, unix.ENOTDIR)))) {
+			return fmt.Errorf("open %s: %w", path, err)
+		}
+		sm.keepLast(fmt.Errorf("open %s: %w", path, err), tree, parentNode, lastNode)
 		return nil
 	}
-
-	// Handle symlinks
+	defer handle.Close()
+	info, err := handle.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		if !sm.config.FollowSymlinks {
-			return nil
+		if depth == 0 {
+			return fmt.Errorf("configured FIM root %s is a symlink and following is disabled", path)
 		}
-		// Follow symlink
-		target, err := os.Readlink(path)
-		if err != nil {
-			sm.keepLast(err, tree, parentNode, lastNode)
-			return nil
-		}
-		// Resolve relative symlinks
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		info, err = os.Stat(target)
-		if err != nil {
-			sm.keepLast(err, tree, parentNode, lastNode)
-			return nil
-		}
+		return nil
 	}
 
 	// Check file size limit
@@ -152,12 +154,13 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 	}
 
 	node := NewFileNode(nodeName, path, info.IsDir())
+	node.followSymlinks = sm.config.FollowSymlinks
 
 	// Get detailed stat info
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 		node.SetMetadata(info, stat)
 		if info.IsDir() {
-			node.BirthTime = birthTime(path, node.Inode)
+			node.BirthTime = birthTime(handle)
 		}
 	} else {
 		// Fallback for non-Unix systems
@@ -175,35 +178,42 @@ func (sm *SnapshotManager) buildTreeRecursive(path string, tree *FileTree, depth
 
 	// Recurse into directories
 	if info.IsDir() {
-		entries, err := os.ReadDir(path)
+		dir, err := openSnapshotAt(int(handle.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY, false)
+		if err != nil {
+			if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+				return fmt.Errorf("open directory %s: %w", path, err)
+			}
+			var lastChildren []*FileNode
+			if lastNode != nil {
+				lastChildren = slices.Collect(maps.Values(lastNode.GetChildren()))
+			}
+			sm.keepLast(fmt.Errorf("open directory %s: %w", path, err), tree, node, lastChildren...)
+			return nil
+		}
+		entries, err := dir.Readdirnames(-1)
+		dir.Close()
 		if err != nil {
 			var lastChildren []*FileNode
 			if lastNode != nil {
 				lastChildren = slices.Collect(maps.Values(lastNode.GetChildren()))
 			}
-			sm.keepLast(err, tree, node, lastChildren...)
+			sm.keepLast(fmt.Errorf("read directory %s: %w", path, err), tree, node, lastChildren...)
 			return nil
 		}
-
+		slices.Sort(entries)
 		for _, entry := range entries {
-			// Check hidden files
-			if !sm.config.IncludeHidden && strings.HasPrefix(entry.Name(), ".") {
+			if !sm.config.IncludeHidden && strings.HasPrefix(entry, ".") {
 				continue
 			}
-
-			entryPath := filepath.Join(path, entry.Name())
-
-			// Check node count limit during building
+			entryPath := filepath.Join(path, entry)
 			if tree.GetNodeCount() >= sm.maxNodes {
 				return fmt.Errorf("reached maximum node limit %d during tree building", sm.maxNodes)
 			}
-
 			var lastChild *FileNode
 			if lastNode != nil {
-				lastChild = lastNode.GetChild(entry.Name())
+				lastChild = lastNode.GetChild(entry)
 			}
-			err := sm.buildTreeRecursive(entryPath, tree, depth+1, node, lastChild)
-			if err != nil {
+			if err := sm.buildTreeRecursive(entryPath, tree, depth+1, node, lastChild, handle); err != nil {
 				return err
 			}
 		}

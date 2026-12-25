@@ -81,7 +81,24 @@ fimConfig := config.HostFimConfig{
 - `IncludeHidden`: Whether to include hidden files (default: false)
 - `ExcludePatterns`: Glob patterns to exclude (default: `["*.tmp", "*.log.*", "*.swp", "*.bak"]`)
 - `MaxFileSize`: Maximum file size to track (default: 100MB)
-- `FollowSymlinks`: Whether to follow symbolic links (default: false)
+- `FollowSymlinks` defaults to `false`. The scanner skips symbolic links, including
+  intermediate components of a configured path. Configure the real directory
+  if your path includes a link. Enabling this option allows links to point
+  outside the configured directory. Only enable it for trusted paths.
+
+When a path cannot be inspected, the scanner logs the error and retains its
+last known state while continuing to scan other paths. An error that rejects
+the whole snapshot leaves the previous snapshot in place; other configured
+roots continue to be scanned. A missing path or a
+prefix that resolves to a non-directory is treated as absent, unless the
+prefix is a disallowed symlink. When following links, a descendant symlink
+loop or a target with a non-directory prefix is skipped; a loop at the
+configured root is an error. If the initial scan cannot inspect a configured
+root, the periodic sensor reports an error when starting.
+
+File hashes use the sampled object identity, size, modification time and
+status-change time. The comparison reduces stale hashes but cannot make a
+file that is being written into an atomic snapshot.
 
 #### PathConfig
 

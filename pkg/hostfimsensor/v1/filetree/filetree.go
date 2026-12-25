@@ -27,7 +27,9 @@ type FileNode struct {
 	Parent   *FileNode            // Parent node
 	mu       sync.RWMutex         // Mutex for thread-safe access
 
-	BirthTime time.Time // Creation time of a directory, zero if the filesystem does not store it
+	BirthTime      time.Time // Creation time of a directory, zero if the filesystem does not store it
+	followSymlinks bool      // Reopen with the same policy used during the scan
+	hashCtime      time.Time // Status-change time used only to validate hashes
 }
 
 // FileTree represents the complete file system tree
@@ -115,6 +117,7 @@ func (n *FileNode) SetMetadata(info os.FileInfo, stat *syscall.Stat_t) {
 	if stat != nil {
 		n.Inode = stat.Ino
 		n.Device = uint64(stat.Dev)
+		n.hashCtime = time.Unix(stat.Ctim.Unix())
 		n.Uid = stat.Uid
 		n.Gid = stat.Gid
 	}
