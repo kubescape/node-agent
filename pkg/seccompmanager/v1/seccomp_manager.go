@@ -2,11 +2,13 @@ package seccompmanager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	mapset "github.com/deckarep/golang-set/v2"
@@ -21,36 +23,62 @@ import (
 )
 
 type SeccompManager struct {
+	profilesDir   string
+	rootMu        sync.Mutex
 	root          *os.Root
+	closed        bool
 	profilesPaths maps.SafeMap[types.UID, mapset.Set[string]]
 }
 
 func NewSeccompManager() (*SeccompManager, error) {
-	seccompProfilesDir, err := ProfilesDir()
+	dir, err := ProfilesDir()
 	if err != nil {
 		return nil, err
 	}
-	// The kubelet may not have created the profiles directory yet. Keep the
-	// directory open so later lookups stay beneath this same root.
-	if err := os.MkdirAll(seccompProfilesDir, 0755); err != nil {
+	return &SeccompManager{profilesDir: dir}, nil
+}
+
+// profilesRoot opens the directory on first use, retrying if the kubelet
+// directory is temporarily unavailable during agent startup.
+func (s *SeccompManager) profilesRoot() (*os.Root, error) {
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	if s.root != nil {
+		return s.root, nil
+	}
+	if err := os.MkdirAll(s.profilesDir, 0755); err != nil {
 		return nil, fmt.Errorf("create seccomp profiles directory: %w", err)
 	}
-	root, err := os.OpenRoot(seccompProfilesDir)
+	root, err := os.OpenRoot(s.profilesDir)
 	if err != nil {
 		return nil, fmt.Errorf("open seccomp profiles directory: %w", err)
 	}
-	return &SeccompManager{root: root}, nil
+	s.root = root
+	return root, nil
 }
 
 // Close releases the profiles directory descriptor.
 func (s *SeccompManager) Close() error {
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	s.closed = true
+	if s.root == nil {
+		return nil
+	}
 	return s.root.Close()
 }
 
 var _ seccompmanager.SeccompManagerClient = (*SeccompManager)(nil)
 
 func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error {
-	// store the profile for each container
+	root, err := s.profilesRoot()
+	if err != nil {
+		return err
+	}
+	// Store the profile for each container.
 	var errs error
 	profilePaths := mapset.NewSet[string]()
 	for _, containerProfile := range slices.Concat(sp.Spec.Containers, sp.Spec.InitContainers, sp.Spec.EphemeralContainers) {
@@ -70,15 +98,21 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 			errs = multierr.Append(errs, fmt.Errorf("failed to marshal seccomp profile for %s: %w", containerProfile.Name, err))
 			continue
 		}
-		if err := s.root.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to make dirs: %w", err))
 			continue
 		}
-		if err := s.root.WriteFile(profilePath, profileBytes, 0644); err != nil {
+		if err := root.WriteFile(profilePath, profileBytes, 0644); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to write seccomp profile: %w", err))
 			continue
 		}
 		profilePaths.Add(profilePath)
+	}
+	// A failed refresh must not forget paths written by an earlier attempt.
+	if errs != nil {
+		if previous, ok := s.profilesPaths.Load(sp.GetUID()); ok {
+			profilePaths = profilePaths.Union(previous)
+		}
 	}
 	s.profilesPaths.Set(sp.GetUID(), profilePaths)
 	return errs
@@ -92,18 +126,29 @@ func (s *SeccompManager) DeleteSeccompProfile(obj *v1beta1api.SeccompProfile) er
 			helpers.String("namespace", obj.Namespace), helpers.String("name", obj.Name))
 		return nil
 	}
+	root, err := s.profilesRoot()
+	if err != nil {
+		return err
+	}
 	var errs error
+	remaining := mapset.NewSet[string]()
 	for _, path := range paths.ToSlice() {
 		if obj.Namespace == "" || !insideDir(obj.Namespace, path) {
 			errs = multierr.Append(errs, fmt.Errorf("refusing to delete %s: outside the profiles directory of namespace %q", path, obj.Namespace))
+			remaining.Add(path)
 			continue
 		}
 		logger.L().Debug("SeccompManager - deleting seccomp profile", helpers.String("path", path))
-		if err := s.root.Remove(path); err != nil {
+		if err := root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = multierr.Append(errs, fmt.Errorf("failed to delete seccomp profile: %w", err))
+			remaining.Add(path)
 		}
 	}
-	s.profilesPaths.Delete(uid)
+	if remaining.Cardinality() == 0 {
+		s.profilesPaths.Delete(uid)
+	} else {
+		s.profilesPaths.Set(uid, remaining)
+	}
 	return errs
 }
 
@@ -115,8 +160,12 @@ func (s *SeccompManager) GetSeccompProfile(name string, path *string) (v1beta1.S
 	if err != nil {
 		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("invalid seccomp profile path: %w", err)
 	}
+	root, err := s.profilesRoot()
+	if err != nil {
+		return v1beta1.SingleSeccompProfile{}, err
+	}
 	logger.L().Debug("SeccompManager - getting seccomp profile", helpers.String("path", profilePath))
-	profileBytes, err := s.root.ReadFile(profilePath)
+	profileBytes, err := root.ReadFile(profilePath)
 	if err != nil {
 		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("failed to read seccomp profile: %w", err)
 	}

@@ -52,3 +52,112 @@ func TestSeccompProfileRoot(t *testing.T) {
 		})
 	}
 }
+
+// Starting the manager must not depend on a temporarily unavailable kubelet directory.
+func TestSeccompProfileRootUnavailableAtStartup(t *testing.T) {
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	dir := filepath.Join(kubelet, "seccomp")
+	require.NoError(t, os.WriteFile(dir, nil, 0600))
+
+	manager, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	obj := seccompProfile("ns", "profile.json")
+	require.Error(t, manager.AddSeccompProfile(obj))
+	require.NoError(t, os.Remove(dir))
+	require.NoError(t, os.Mkdir(dir, 0755))
+	require.NoError(t, manager.AddSeccompProfile(obj))
+	require.FileExists(t, filepath.Join(dir, "ns", "profile.json"))
+}
+
+func TestSeccompProfileDeleteRetriesAfterRepair(t *testing.T) {
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	manager, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	obj := seccompProfile("ns", "profile.json")
+	require.NoError(t, manager.AddSeccompProfile(obj))
+
+	dir := filepath.Join(kubelet, "seccomp")
+	ns := filepath.Join(dir, "ns")
+	require.NoError(t, os.Rename(ns, ns+".old"))
+	require.NoError(t, os.Symlink(t.TempDir(), ns))
+	require.Error(t, manager.DeleteSeccompProfile(obj))
+	require.NoError(t, os.Remove(ns))
+	require.NoError(t, os.Rename(ns+".old", ns))
+	require.NoError(t, manager.DeleteSeccompProfile(obj))
+	require.NoFileExists(t, filepath.Join(ns, "profile.json"))
+}
+
+// os.Root accepts internal relative symlinks and refuses absolute symlinks,
+// including absolute targets that happen to point inside the root.
+func TestSeccompProfileRootInternalSymlinks(t *testing.T) {
+	for _, absolute := range []bool{false, true} {
+		t.Run(map[bool]string{false: "relative", true: "absolute"}[absolute], func(t *testing.T) {
+			kubelet := t.TempDir()
+			t.Setenv("KUBELET_ROOT", kubelet)
+			manager, err := NewSeccompManager()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, manager.Close()) })
+			dir := filepath.Join(kubelet, "seccomp")
+			dest := filepath.Join(dir, "real")
+			require.NoError(t, os.MkdirAll(dest, 0755))
+			target := "real"
+			if absolute {
+				target = dest
+			}
+			require.NoError(t, os.Symlink(target, filepath.Join(dir, "ns")))
+			err = manager.AddSeccompProfile(seccompProfile("ns", "profile.json"))
+			if absolute {
+				require.Error(t, err)
+				require.NoFileExists(t, filepath.Join(dest, "profile.json"))
+			} else {
+				require.NoError(t, err)
+				require.FileExists(t, filepath.Join(dest, "profile.json"))
+			}
+		})
+	}
+}
+
+func TestSeccompProfileFailedRefreshKeepsPreviouslyWrittenPath(t *testing.T) {
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	manager, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	obj := seccompProfile("ns", "profile.json")
+	require.NoError(t, manager.AddSeccompProfile(obj))
+
+	ns := filepath.Join(kubelet, "seccomp", "ns")
+	require.NoError(t, os.Rename(ns, ns+".old"))
+	require.NoError(t, os.Symlink(t.TempDir(), ns))
+	require.Error(t, manager.AddSeccompProfile(obj))
+	require.NoError(t, os.Remove(ns))
+	require.NoError(t, os.Rename(ns+".old", ns))
+	require.NoError(t, manager.DeleteSeccompProfile(obj))
+	require.NoFileExists(t, filepath.Join(ns, "profile.json"))
+}
+
+func TestSeccompProfileRootRejectsRelativeEscape(t *testing.T) {
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	dir := filepath.Join(kubelet, "seccomp")
+	require.NoError(t, os.Mkdir(dir, 0755))
+	outside := t.TempDir()
+	target, err := filepath.Rel(dir, outside)
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(target, filepath.Join(dir, "ns")))
+
+	manager, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	err = manager.AddSeccompProfile(seccompProfile("ns", "profile.json"))
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(outside, "profile.json"))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "profile.json"), []byte("{}"), 0600))
+	path := "ns/profile.json"
+	_, err = manager.GetSeccompProfile("profile", &path)
+	require.Error(t, err)
+}

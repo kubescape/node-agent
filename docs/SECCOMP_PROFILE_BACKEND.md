@@ -11,6 +11,22 @@ SeccompProfile resources can be stored in two different backends:
 | `crd` (default) | `kubescape.io/v1` | Native Kubernetes CRD (etcd) | Standard installations |
 | `storage` | `spdx.softwarecomposition.kubescape.io/v1beta1` | Aggregated API Server (file-based) | Legacy installations |
 
+## Kubelet profile files
+
+Node-agent stores profiles under the kubelet's `seccomp` directory. Profile
+paths may use relative symlinks that stay inside this directory. Absolute
+symlinks and links that leave the directory are refused, including absolute
+links whose target is inside the directory. Convert those links to relative
+ones before upgrading.
+
+The directory is opened when first needed. A missing or inaccessible directory
+does not stop node-agent from starting, but profile file operations can fail.
+Check the seccomp watcher logs and repair the path or permissions. A failed
+add or update is retried on a later profile event or agent restart. A failed
+delete remains tracked in memory for a later delete call, but the watcher does
+not automatically retry a deleted resource. After a delete failure, verify
+and remove any stale profile file once the directory is repaired.
+
 ## Architecture
 
 ```
