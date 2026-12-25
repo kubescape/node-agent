@@ -36,7 +36,7 @@ type nativeNetworkEngine struct{ nativeNodeEngine }
 
 func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netruntime.Config) (NodeInstance, error) {
 	instance := &nativeNodeInstance{manager: e.manager, id: id, section: "network", revision: config.Policy.Generation, faults: true}
-	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, 0)
+	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, config.Policy.ListenDefaultOrigins, 0)
 	events := simple.New("sandbox-network-verdict", simple.WithPriority(100), simple.OnInit(func(gc operators.GadgetContext) error {
 		ds := gc.GetDataSources()["verdict"]
 		if ds == nil {
@@ -57,7 +57,7 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 			if !ok {
 				return fmt.Errorf("a network publication holds a compiled network policy")
 			}
-			instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, slot)
+			instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, c.ListenDefaultOrigins, slot)
 			if err := publish(slot, c); err != nil {
 				instance.forgetTable(c.Generation)
 				return err
@@ -85,7 +85,7 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 				// No destination: the event's port and protocol are zero.
 				t = sandboxpolicy.NetworkTarget{Hook: hookFault, Fault: asFault(&v, 0, true)} // structural only
 			}
-			if origins, ok := instance.defaultOrigins(v); ok {
+			if origins, ok := instance.defaultOrigins(v, listenHooks[t.Hook]); ok {
 				v.Origins = origins
 			}
 			logger.L().Info("sandbox network verdict",
