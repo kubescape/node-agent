@@ -64,6 +64,10 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		return nil
 	}
 
+	// The writer only checks that the receiver can be reached. Alerts use conn, and an
+	// idle second connection can block a receiver that serves a limited number.
+	_ = writer.Close()
+
 	conn, err := net.DialTimeout(protocol, syslogHost, defaultSyslogWriteTimeout)
 	if err != nil {
 		logger.L().Warning("InitSyslogExporter - failed to initialize raw syslog connection", helpers.Error(err))

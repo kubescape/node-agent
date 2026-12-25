@@ -860,3 +860,34 @@ func TestSyslogExporter_UnixStreamRecordsEndWithLineBreak(t *testing.T) {
 		assert.True(t, strings.HasPrefix(string(got.Message), want), "%q", got.Message)
 	}
 }
+
+// A receiver may serve one connection at a time, so the connection that only checks
+// the address at startup must not stay open.
+func TestSyslogExporter_ReceiverWithOneConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	require.NoError(t, ln.(*net.TCPListener).SetDeadline(deadline))
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	exporter := InitSyslogExporter(ln.Addr().String())
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+
+	startup, err := ln.Accept()
+	require.NoError(t, err)
+	defer startup.Close()
+	require.NoError(t, startup.SetReadDeadline(deadline))
+	_, err = startup.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "the startup connection is still open")
+
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(deadline))
+	var got rfc5424.Message
+	_, err = got.ReadFrom(conn)
+	require.NoError(t, err)
+	assert.Equal(t, "rule alert", string(got.Message))
+}
