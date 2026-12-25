@@ -859,3 +859,52 @@ func TestDetachLastKnownBindingDuringIncompleteCheck(t *testing.T) {
 	assert.Equal(t, rulebindingmanager.Removed, events[0].Action, "the completed retry is unbound")
 	assert.Empty(t, c.addPod(t.Context(), replacement))
 }
+
+func TestQueuedRemovalDuringIncompleteEvaluation(t *testing.T) {
+	for _, rebind := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebind=%t", rebind), func(t *testing.T) {
+			c := testCache()
+			binding := testBinding("selected", "1", "app")
+			binding.Object["spec"].(map[string]any)["namespaceSelector"] = withoutLabel("excluded")
+			c.AddHandler(t.Context(), binding)
+			c.AddHandler(t.Context(), testPod("web", "A", "app"))
+			assertBindings(t, c, "web", "selected")
+
+			events := make(chan rulebindingmanager.RuleBindingNotify, 1)
+			c.AddNotifier(&events)
+			c.ModifyHandler(t.Context(), testPod("web", "A", "other"))
+			var removed rulebindingmanager.RuleBindingNotify
+			select {
+			case removed = <-events:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing queued removal")
+			}
+			require.Equal(t, rulebindingmanager.Removed, removed.Action)
+			require.NotNil(t, removed.StillBound)
+
+			// The next pod has the same name. Its first lookup fails before
+			// the watcher processes the previous pod's queued removal.
+			api := c.k8sClient.GetKubernetesClient().(*k8sfake.Clientset)
+			first := true
+			api.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+				if first {
+					first = false
+					return true, nil, k8serrors.NewServiceUnavailable("temporary failure")
+				}
+				return !rebind, &corev1.NamespaceList{}, nil
+			})
+			pod := testPod("web", "B", "app")
+			c.AddHandler(t.Context(), pod)
+			assert.True(t, removed.StillBound(), "defer removal until the new evaluation completes")
+			retry := c.addPod(t.Context(), pod)
+			require.Len(t, retry, 1)
+			if rebind {
+				assert.Equal(t, rulebindingmanager.Added, retry[0].Action)
+			} else {
+				assert.Equal(t, rulebindingmanager.Removed, retry[0].Action)
+			}
+			assert.Equal(t, rebind, removed.StillBound())
+			assert.Empty(t, c.addPod(t.Context(), pod))
+		})
+	}
+}

@@ -93,9 +93,20 @@ func (c *RBCache) processNotifications() {
 				if event.Action == rulebindingmanager.Removed {
 					id := uniqueName(&event.Pod)
 					event.StillBound = func() bool {
-						c.mutex.RLock()
-						defer c.mutex.RUnlock()
-						return c.podToRBNames.Has(id) || c.podToState.Get(id).pendingRemoval
+						c.mutex.Lock()
+						defer c.mutex.Unlock()
+						if c.podToRBNames.Has(id) {
+							return true
+						}
+						state := c.podToState.Get(id)
+						if state.incomplete && !state.pendingRemoval {
+							// A newer evaluation started after this removal was
+							// queued. If it stays unbound, the retry must notify
+							// the listener again for the skipped removal.
+							state.pendingRemoval = true
+							c.podToState.Set(id, state)
+						}
+						return state.pendingRemoval
 					}
 				}
 				select {

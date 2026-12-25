@@ -191,7 +191,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 
 	// Removal can call back into the watcher. Never hold bindingMu here.
 	for container := range deferred {
-		cw.unregisterContainer(container)
+		cw.unregisterIfUnbound(container, notf.StillBound)
 	}
 }
 

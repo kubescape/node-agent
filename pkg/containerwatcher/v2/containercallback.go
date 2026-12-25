@@ -342,6 +342,10 @@ func (cw *ContainerWatcher) getSharedWatchedContainerData(container *containerco
 
 // unregisterContainer unregisters a container from monitoring
 func (cw *ContainerWatcher) unregisterContainer(container *containercollection.Container) {
+	cw.unregisterIfUnbound(container, nil)
+}
+
+func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, stillBound func() bool) {
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
 	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
@@ -368,6 +372,11 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 		// If the pod is currently in ruleManagedPods, it should still be monitored
 		cw.bindingMu.Lock()
 		initialized := cw.ruleBindingsInitialized
+		// A rebind can commit while waiting for admission or removing a
+		// sibling. Restore membership before deferring this instance again.
+		if stillBound != nil && stillBound() {
+			cw.ruleManagedPods.Add(k8sPodID)
+		}
 		if cw.ruleManagedPods.Contains(k8sPodID) {
 			if _, active := cw.activeInstances[container]; active {
 				if cw.deferredEOL == nil {

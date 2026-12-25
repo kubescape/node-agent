@@ -222,3 +222,42 @@ func TestDeferredEOLDuringRemoval(t *testing.T) {
 	cw.unregisterContainer(old)
 	require.Same(t, current, cw.containerCollection.GetContainer("running"))
 }
+
+func TestDeferredEOLRebindDuringDrain(t *testing.T) {
+	cw := ContainerWatcher{
+		cfg:                     config.Config{EnableRuntimeDetection: true},
+		ruleManagedPods:         mapset.NewSet("default/web"),
+		ruleBindingsInitialized: true,
+		containerCollection:     &containercollection.ContainerCollection{},
+		objectCache:             &objectcache.ObjectCacheMock{},
+	}
+	bound := false
+	// The first removal commits a rebind before the watcher can consume
+	// Added. The test is independent of the order of the two containers.
+	require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(func(event containercollection.PubSubEvent) {
+		cw.containerCallback(event)
+		if event.Type == containercollection.EventTypeRemoveContainer {
+			bound = true
+		}
+	})))
+	t.Cleanup(cw.containerCollection.Close)
+	for _, id := range []string{"first", "second"} {
+		c := makeTestContainer(id, "default", "web", id, 1)
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+	}
+	require.Len(t, cw.deferredEOL["default/web"], 2)
+	removed := rulebindingmanager.RuleBindingNotify{
+		Action:     rulebindingmanager.Removed,
+		Pod:        corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web"}},
+		StillBound: func() bool { return bound },
+	}
+	cw.addRunningContainers(&removed)
+	require.Len(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}), 1)
+	require.Len(t, cw.deferredEOL["default/web"], 1)
+	cw.addRunningContainers(&rulebindingmanager.RuleBindingNotify{Action: rulebindingmanager.Added, Pod: removed.Pod})
+	bound = false
+	cw.addRunningContainers(&removed)
+	require.Empty(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}))
+	require.Empty(t, cw.deferredEOL)
+}
