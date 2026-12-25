@@ -324,20 +324,34 @@ func TestCheckRelease(t *testing.T) {
 	}
 }
 
-// The memory hook is the only optional one: its mismatch never refuses the
-// gadget, and without it its program is not an expected live link.
+// The memory hooks are the only optional ones: their mismatch never refuses
+// the gadget, and without them their programs are not expected live links.
 func TestMemoryHookOptional(t *testing.T) {
+	if len(memoryPrograms) != 2 || memoryPrograms["ig_file_traceme"] != "ptrace_traceme" {
+		t.Fatalf("memory programs %v", memoryPrograms)
+	}
 	required := requiredHooks()
-	if _, ok := required[memoryHook]; ok || len(required) != len(allHooks())-1 {
+	for program, hook := range memoryPrograms {
+		if _, ok := required[hook]; ok {
+			t.Fatalf("%s is required", hook)
+		}
+		if Programs[program] != hook {
+			t.Fatalf("%s attaches to %q", program, Programs[program])
+		}
+	}
+	if len(required) != len(allHooks())-len(memoryPrograms) {
 		t.Fatalf("required hooks %v", required)
 	}
-	if Programs[memoryProgram] != memoryHook {
-		t.Fatalf("%s attaches to %q", memoryProgram, Programs[memoryProgram])
-	}
 	if p := attachedPrograms(true); len(p) != len(Programs) {
-		t.Fatalf("attached with the memory hook: %v", p)
+		t.Fatalf("attached with the memory hooks: %v", p)
 	}
-	if p := attachedPrograms(false); len(p) != len(Programs)-1 || p[memoryProgram] != "" {
-		t.Fatalf("attached without the memory hook: %v", p)
+	p := attachedPrograms(false)
+	if len(p) != len(Programs)-len(memoryPrograms) {
+		t.Fatalf("attached without the memory hooks: %v", p)
+	}
+	for program := range memoryPrograms {
+		if p[program] != "" {
+			t.Fatalf("%s attached without the memory hooks", program)
+		}
 	}
 }

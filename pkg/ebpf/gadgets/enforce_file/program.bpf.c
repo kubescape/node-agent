@@ -128,6 +128,8 @@ enum file_hook : __u32 {
 	// An attach-mode ptrace access check of another process (its memory:
 	// /proc/<pid>/mem, process_vm_readv, ptrace attach).
 	FILE_HOOK_PTRACE,
+	// PTRACE_TRACEME: the caller offers its memory to its parent.
+	FILE_HOOK_PTRACE_TRACEME,
 };
 
 enum file_fault_kind : __u32 {
@@ -157,7 +159,8 @@ struct event {
 	// FILE_EVENT_PATH - 1 bytes; empty when it could not be resolved.
 	char path[FILE_EVENT_PATH];
 	// FILE_HOOK_PTRACE: the thread group (host pid) whose memory was asked
-	// for; 0 for the other hooks.
+	// for; FILE_HOOK_PTRACE_TRACEME: the parent's thread group, which
+	// becomes the tracer of the caller; 0 for the other hooks.
 	__u32 target_tgid;
 };
 
@@ -827,6 +830,34 @@ int BPF_PROG(ig_file_ptrace, struct task_struct *child, unsigned int mode,
 	e.x->evowner = e.me;
 	e.x->evpath[0] = 0;
 	return file_verdict(FILE_HOOK_PTRACE, &e);
+}
+
+// PTRACE_TRACEME makes the caller's parent its tracer, whose later
+// PTRACE_PEEKDATA and register reads ask no ptrace_access_check: the parent
+// reads the caller's memory with no attach. So the caller's binding judges
+// it with the same FILE_RULE_PROCESS_MEMORY rules, as a read of another
+// process by the parent. The kernel calls the hook under tasklist_lock with
+// interrupts off; the program takes no lock and does not sleep.
+SEC("lsm/ptrace_traceme")
+int BPF_PROG(ig_file_traceme, struct task_struct *parent, int ret)
+{
+	struct file_eval e = {};
+
+	FILE_KEEP_DENY(ret);
+	if (!file_bound(&e))
+		return file_no_scope(&e);
+	if (!file_armed(&e))
+		return file_no_scope(&e);
+	if (!e.s->memory.rank)
+		return 0;
+	e.target_tgid = BPF_CORE_READ(parent, tgid);
+	if (e.target_tgid == e.me >> 32)
+		return 0;
+	policy_take(&e.m, &e.s->memory, false);
+	e.access = FILE_ACCESS_READ;
+	e.x->evowner = e.me;
+	e.x->evpath[0] = 0;
+	return file_verdict(FILE_HOOK_PTRACE_TRACEME, &e);
 }
 
 SEC("lsm/path_truncate")

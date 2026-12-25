@@ -4398,26 +4398,25 @@ rule's own name, action, mode and origin:
   - an open of another process's procfs `environ` file, under any proc mount;
   - an open of `/proc/<pid>/mem`;
   - `process_vm_readv` (and `process_vm_writev`);
-  - ptrace attach and seize.
+  - ptrace attach and seize, and a child's `PTRACE_TRACEME`.
 
-  `pidfd_getfd` is judged under the same rule. The last three ways and
+  `pidfd_getfd` is judged under the same rule. The memory reads and
   `pidfd_getfd` are judged at the kernel's ptrace access check in an attach
-  mode (`ptrace_access_check`). A process can still read its own environ and
+  mode (`ptrace_access_check`). `PTRACE_TRACEME` is judged at
+  `ptrace_traceme`: it makes the parent the tracer, whose `PTRACE_PEEKDATA`
+  asks no ptrace access check, so the caller's binding judges it as a read of
+  the caller's memory by the parent. A process can still read its own environ and
   memory. Every other process is judged, a child too: under an enforce
-  envRead deny, an attach or seize to a child (`strace cmd`) is denied like
-  attaching to a running process (`gdb -p`). To trace there, use a policy
-  without that deny, or audit mode. Known limit: a child that calls
-  `PTRACE_TRACEME` (as `gdb ./prog` starts its program) lets its parent read
-  its memory with `PTRACE_PEEKDATA`, which asks no ptrace access check, so
-  envRead does not judge it. A privilege rule that denies the `ptrace`
-  syscall judges `PTRACE_TRACEME`. Reads in read mode only (`ps`, `top`,
+  envRead deny, tracing a child (`strace cmd` seizes it, `gdb ./prog` has it
+  call `PTRACE_TRACEME`) is denied like attaching to a running process
+  (`gdb -p`). To trace there, use a policy without that deny, or audit mode. Reads in read mode only (`ps`, `top`,
   `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
   rule lifts its whole target, the memory reads included. Audit records each
-  way as a verdict (hook `file_open` or `ptrace`, the latter with the
-  target's host pid in `TargetPID`) and blocks none. On a kernel whose
-  `ptrace_access_check` hook the gadget cannot use, the file gadget starts
-  without that program and keeps enforcing everything else, the environ
-  opens included. Each envRead rule with no effective `except` then gets a
+  way as a verdict (hook `file_open`, `ptrace` with the target's host pid in
+  `TargetPID`, or `ptrace_traceme` with the parent's) and blocks none. On a
+  kernel where the gadget cannot use the `ptrace_access_check` or the
+  `ptrace_traceme` hook, the file gadget starts without both programs and
+  keeps enforcing everything else, the environ opens included. Each envRead rule with no effective `except` then gets a
   `FileNotEnforced` note that names envRead memory access. Such a rule in an
   enforce deny is also degraded (reason `envread-memory-unavailable`), and
   the policy is not ready (`NotEnforceable`). A rule that an effective

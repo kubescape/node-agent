@@ -1350,13 +1350,16 @@ func memoryFixture(t *testing.T, f *kernelFixture) (filepolicy.Compiled, string,
 		return filepolicy.Document{Version: 1, Name: "identity",
 			Policy: filepolicy.Policy{Mode: mode, File: filepolicy.Section{Defaults: defaults, Rules: []filepolicy.Rule{env}}}}
 	}
-	compiled, err := filepolicy.CompileSlots([][]filepolicy.Document{{doc("enforce")}, {doc("audit")}}, 1)
+	// Slot 2: an enforce policy with no processMemory rule.
+	none := filepolicy.Document{Version: 1, Name: "none",
+		Policy: filepolicy.Policy{Mode: "enforce", File: filepolicy.Section{Defaults: defaults}}}
+	compiled, err := filepolicy.CompileSlots([][]filepolicy.Document{{doc("enforce")}, {doc("audit")}, {none}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Without the gadget every read of the init process is allowed: the
 	// denials below are the gadget's.
-	f.ok(t, f.id, "for t in 1 child; do for op in mem vm seize env; do /memread $op $t || exit 1; done; done && /memread self")
+	f.ok(t, f.id, "for t in 1 child; do for op in mem vm seize env; do /memread $op $t || exit 1; done; done && /memread self && /memread traceme child")
 	return compiled, "/memread", uint32(init)
 }
 
@@ -1373,18 +1376,22 @@ func (f *kernelFixture) hookSince(from int, hook string) bool {
 }
 
 // memoryReads are the reads of another process's memory the helper makes,
-// on the container's init (1) and on a child it starts, and the environ open
-// (judged at file_open). Each is judged: a child is another process.
+// on the container's init (1) and on a child it starts, the environ open
+// (judged at file_open), and a child's PTRACE_TRACEME that lets the helper
+// read its memory (judged at ptrace_traceme). Each is judged: a child is
+// another process.
 var memoryReads = []struct{ op, target, path string }{
 	{"mem", "1", ""}, {"vm", "1", ""}, {"seize", "1", ""}, {"env", "1", "/proc/1/environ"},
 	{"mem", "child", ""}, {"vm", "child", ""}, {"seize", "child", ""}, {"env", "child", ""},
+	{"traceme", "child", ""},
 }
 
 // TestGadgetProcessMemory checks the processMemory rule flag (envRead): an
 // enforce rule denies another process's environ, /proc/<pid>/mem,
-// process_vm_readv and ptrace attach, on a child too; an audit rule allows
-// them and reports each; the process's own memory and read-mode reads are
-// never judged, and an unbound container is not judged.
+// process_vm_readv, ptrace attach and a child's PTRACE_TRACEME, on a child
+// too; an audit rule allows them and reports each; the process's own memory
+// and read-mode reads are never judged, nor a policy with no such rule, and
+// an unbound container is not judged.
 func TestGadgetProcessMemory(t *testing.T) {
 	f := newKernelFixture(t)
 	compiled, helper, init := memoryFixture(t, f)
@@ -1399,8 +1406,11 @@ func TestGadgetProcessMemory(t *testing.T) {
 	checkHook := func(t *testing.T, from int, op string) {
 		t.Helper()
 		hook := "FILE_HOOK_PTRACE"
-		if op == "env" {
+		switch op {
+		case "env":
 			hook = "FILE_HOOK_FILE_OPEN"
+		case "traceme":
+			hook = "FILE_HOOK_PTRACE_TRACEME"
 		}
 		if !f.hookSince(from, hook) {
 			t.Errorf("%s: no verdict of %s", op, hook)
@@ -1434,12 +1444,9 @@ func TestGadgetProcessMemory(t *testing.T) {
 			checkHook(t, from, r.op)
 		}
 		// The process's own environ and memory, and read-mode reads (ps
-		// reads /proc/<pid>/stat), stay allowed with no verdict. So does the
-		// known limit: a parent reads the memory of a child that called
-		// PTRACE_TRACEME (PTRACE_PEEKDATA asks no ptrace_access_check).
+		// reads /proc/<pid>/stat), stay allowed with no verdict.
 		from := f.mark()
 		f.ok(t, f.id, helper+" self")
-		f.ok(t, f.id, helper+" traceme")
 		for _, probe := range []string{"cat /proc/1/stat >/dev/null", "cat /proc/1/cmdline >/dev/null", "ls -l /proc/1/fd >/dev/null"} {
 			f.ok(t, f.id, probe)
 		}
@@ -1447,6 +1454,20 @@ func TestGadgetProcessMemory(t *testing.T) {
 		f.mu.Lock()
 		if n := len(f.verdicts) - from; n != 0 {
 			t.Errorf("%d verdicts for the process's own memory or read-mode reads: %+v", n, f.verdicts[from:])
+		}
+		f.mu.Unlock()
+	})
+	t.Run("no memory rule", func(t *testing.T) {
+		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 2}); err != nil {
+			t.Fatal(err)
+		}
+		from := f.mark()
+		f.ok(t, f.id, helper+" traceme child")
+		f.ok(t, f.id, helper+" seize child")
+		time.Sleep(300 * time.Millisecond)
+		f.mu.Lock()
+		if n := len(f.verdicts) - from; n != 0 {
+			t.Errorf("%d verdicts under a policy with no processMemory rule: %+v", n, f.verdicts[from:])
 		}
 		f.mu.Unlock()
 	})
@@ -1460,28 +1481,32 @@ func TestGadgetProcessMemory(t *testing.T) {
 	})
 }
 
-// TestGadgetProcessMemoryStrictFault checks the hook's structural fault: a
+// TestGadgetProcessMemoryStrictFault checks the hooks' structural fault: a
 // Strict binding to a slot with no policy (PendingSlot) denies a ptrace
-// attach and reports a Strict fault; an Audit one allows it and reports an
-// Audit fault. The helper is started first and opens no file after its
-// signal, so the denial is the ptrace hook's.
+// attach and a child's PTRACE_TRACEME and reports a Strict fault; an Audit
+// one allows them and reports an Audit fault. The helper (and its traceme
+// child) is started first and opens no file after its signal, so the denial
+// is the ptrace hooks'.
 func TestGadgetProcessMemoryStrictFault(t *testing.T) {
 	f := newKernelFixture(t)
 	compiled, helper, _ := memoryFixture(t, f)
 	f.start(t, compiled)
 	t.Cleanup(func() { f.bindings.Unbind(f.container) })
 	for _, tc := range []struct {
-		name   string
-		strict bool
-		want   string
-		mode   uint32
+		name     string
+		op, args string
+		strict   bool
+		want     string
+		mode     uint32
 	}{
-		{"strict", true, "seize 1: Operation not permitted", 2},
-		{"audit", false, "ok", 1},
+		{"strict", "seize", "1", true, "seize 1: Operation not permitted", 2},
+		{"audit", "seize", "1", false, "ok", 1},
+		{"strict traceme", "traceme", "child", true, "traceme * Operation not permitted", 2},
+		{"audit traceme", "traceme", "child", false, "ok", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.bindings.Unbind(f.container) // the helper starts unbound; an error is "not bound"
-			cmd := exec.CommandContext(f.ctx, "docker", "exec", "-i", f.id, helper, "wait", "seize", "1")
+			cmd := exec.CommandContext(f.ctx, "docker", "exec", "-i", f.id, helper, "wait", tc.op, tc.args)
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -1507,18 +1532,20 @@ func TestGadgetProcessMemoryStrictFault(t *testing.T) {
 			}
 			rest, _ := io.ReadAll(stdout)
 			cmd.Wait()
-			if got := strings.TrimSpace(string(rest)); got != tc.want {
-				t.Errorf("seize under a %s pending binding: %q, want %q", tc.name, got, tc.want)
+			// "*" stands for the child's pid.
+			got := strings.TrimSpace(string(rest))
+			if pre, post, wild := strings.Cut(tc.want, "*"); (wild && !(strings.HasPrefix(got, pre) && strings.HasSuffix(got, post))) || (!wild && got != tc.want) {
+				t.Errorf("%s under a %s pending binding: %q, want %q", tc.op, tc.name, got, tc.want)
 			}
 			f.waitFaultSince(t, from, tc.mode)
 		})
 	}
 }
 
-// TestGadgetProcessMemoryHookUnavailable: on a kernel whose
-// ptrace_access_check does not match (forced here), the gadget starts
-// without its memory program; file rules keep enforcing (another process's
-// environ is denied) and memory reads are not judged.
+// TestGadgetProcessMemoryHookUnavailable: on a kernel whose memory hooks do
+// not match (forced here), the gadget starts without its memory programs;
+// file rules keep enforcing (another process's environ is denied) and memory
+// reads, PTRACE_TRACEME included, are not judged.
 func TestGadgetProcessMemoryHookUnavailable(t *testing.T) {
 	f := newKernelFixture(t)
 	check := memoryCheck
@@ -1531,7 +1558,9 @@ func TestGadgetProcessMemoryHookUnavailable(t *testing.T) {
 	}
 	defer f.bindings.Unbind(f.container)
 	f.denied(t, f.id, "cat /proc/1/environ")
-	f.ok(t, f.id, helper+" mem 1 && "+helper+" vm 1 && "+helper+" seize 1 && "+helper+" seize child")
+	for _, probe := range []string{"mem 1", "vm 1", "seize 1", "seize child", "traceme child"} {
+		f.ok(t, f.id, helper+" "+probe)
+	}
 }
 
 // attachPtrace adds a BPF LSM program on ptrace_access_check that refuses
@@ -1579,19 +1608,21 @@ func (d *denier) attachPtrace(t *testing.T, tgid uint32) {
 	t.Cleanup(func() { l.Close(); prog.Close() })
 }
 
-// TestGadgetProcessMemoryEarlierBPFDeny checks the ptrace hook next to another
-// BPF LSM program on ptrace_access_check, in both attach orders: an allow of
-// the gadget (audit) never replaces the other program's deny, and when both
-// deny, ptrace attach's errno tells which ran first (EACCES the other
-// program, EPERM the gadget; the kernel runs the newest program first and
-// stops at the first nonzero return).
+// TestGadgetProcessMemoryEarlierBPFDeny checks the ptrace hooks next to
+// other BPF LSM programs on ptrace_access_check and ptrace_traceme, in both
+// attach orders: an allow of the gadget (audit) never replaces the other
+// program's deny, and when both deny, the errno tells which ran first (EACCES
+// the other program, EPERM the gadget; the kernel runs the newest program
+// first and stops at the first nonzero return).
 func TestGadgetProcessMemoryEarlierBPFDeny(t *testing.T) {
 	f := newKernelFixture(t)
 	const eacces, eperm = "Permission denied", "Operation not permitted"
 	compiled, helper, init := memoryFixture(t, f)
 	d := newDenier(t, f.container.CgroupID)
 	d.attachPtrace(t, init)
+	d.attachTraceme(t)
 	f.errno(t, helper+" seize 1", eacces)
+	f.errno(t, helper+" traceme child", eacces)
 	f.start(t, compiled)
 
 	t.Run("other program attached before the gadget", func(t *testing.T) {
@@ -1600,21 +1631,26 @@ func TestGadgetProcessMemoryEarlierBPFDeny(t *testing.T) {
 		}
 		f.errno(t, helper+" seize 1", eacces)
 		f.errno(t, helper+" vm 1", eperm) // process_vm_readv turns EACCES into EPERM
+		f.errno(t, helper+" traceme child", eacces)
 		f.ok(t, f.id, helper+" seize child")
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 0}); err != nil {
 			t.Fatal(err)
 		}
 		// Both deny: the gadget ran first.
 		f.errno(t, helper+" seize 1", eperm)
+		f.errno(t, helper+" traceme child", eperm)
 	})
 	t.Run("other program attached after the gadget", func(t *testing.T) {
 		d.attachPtrace(t, init)
+		d.attachTraceme(t)
 		// Both deny: the other program ran first.
 		f.errno(t, helper+" seize 1", eacces)
+		f.errno(t, helper+" traceme child", eacces)
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 1}); err != nil {
 			t.Fatal(err)
 		}
 		f.errno(t, helper+" seize 1", eacces)
+		f.errno(t, helper+" traceme child", eacces)
 		f.ok(t, f.id, helper+" seize child && "+helper+" self")
 	})
 	t.Run("unbound", func(t *testing.T) {
@@ -1622,6 +1658,7 @@ func TestGadgetProcessMemoryEarlierBPFDeny(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.errno(t, helper+" seize 1", eacces)
+		f.errno(t, helper+" traceme child", eacces)
 		f.ok(t, f.id, helper+" seize child")
 	})
 }
@@ -1898,4 +1935,30 @@ func TestIoUringAttrIsJudged(t *testing.T) {
 	}
 	// A path outside the root file system is judged as an unresolved path.
 	f.waitVerdict(t, verdict{rule: "unresolved-path", deny: 1, mode: 2, access: accessChmod})
+}
+
+// attachTraceme denies every PTRACE_TRACEME of the container (EACCES), as
+// another BPF LSM program on ptrace_traceme; detached at the test's end.
+func (d *denier) attachTraceme(t *testing.T) {
+	t.Helper()
+	insns := asm.Instructions{
+		asm.FnGetCurrentCgroupId.Call(),
+		asm.LoadImm(asm.R1, int64(d.cgroupID), asm.DWord),
+		asm.JNE.Reg(asm.R0, asm.R1, "allow"),
+		asm.Mov.Imm(asm.R0, -int32(unix.EACCES)),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("allow"),
+		asm.Return(),
+	}
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{Name: "file_test_traceme", Type: ebpf.LSM, AttachType: ebpf.AttachLSMMac,
+		AttachTo: "ptrace_traceme", Instructions: insns, License: "GPL"})
+	if err != nil {
+		t.Fatalf("traceme denier: %v", err)
+	}
+	l, err := link.AttachLSM(link.LSMOptions{Program: prog})
+	if err != nil {
+		prog.Close()
+		t.Fatalf("attaching the traceme denier: %v", err)
+	}
+	t.Cleanup(func() { l.Close(); prog.Close() })
 }

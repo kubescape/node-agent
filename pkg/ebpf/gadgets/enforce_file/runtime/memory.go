@@ -5,39 +5,49 @@ package runtime
 
 import (
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/cilium/ebpf/btf"
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 )
 
-// The processMemory rules have one program, ig_file_ptrace on
-// ptrace_access_check. It is optional: on a kernel whose hook does not match
-// Hooks, the gadget starts without attaching it (the other hooks keep
-// enforcing) and the owner reports the processMemory rules as not enforced
+// The processMemory rules have two programs: ig_file_ptrace on
+// ptrace_access_check and ig_file_traceme on ptrace_traceme. They are one
+// optional unit: on a kernel where either hook does not match Hooks, the
+// gadget starts without attaching either (the other hooks keep enforcing)
+// and the owner reports the processMemory rules as not enforced
 // (ProcessMemoryUnavailable).
-const (
-	memoryHook    = "ptrace_access_check"
-	memoryProgram = "ig_file_ptrace"
-	// disabledProgram is Inspektor Gadget's attach_to value that loads a
-	// program and never attaches it (pkg/operators/ebpf, attach.go).
-	disabledProgram = "gadget_program_disabled"
-)
+var memoryPrograms = map[string]string{
+	"ig_file_ptrace":  "ptrace_access_check",
+	"ig_file_traceme": "ptrace_traceme",
+}
+
+// disabledProgram is Inspektor Gadget's attach_to value that loads a program
+// and never attaches it (pkg/operators/ebpf, attach.go).
+const disabledProgram = "gadget_program_disabled"
 
 var (
 	memoryOnce   sync.Once
 	memoryReason string
-	// memoryCheck returns why the memory hook cannot be used, or "";
+	// memoryCheck returns why the memory hooks cannot be used, or "";
 	// replaced in tests.
 	memoryCheck = func() string {
 		kernel, err := btf.LoadKernelSpec()
 		if err != nil {
 			return "kernel BTF: " + err.Error()
 		}
-		if err := enforcement.LSMHookArgMismatches(kernel, map[string][]int{memoryHook: {Hooks[memoryHook]}})[memoryHook]; err != nil {
-			return err.Error()
+		want := map[string][]int{}
+		for _, hook := range memoryPrograms {
+			want[hook] = []int{Hooks[hook]}
 		}
-		return ""
+		var reasons []string
+		for _, err := range enforcement.LSMHookArgMismatches(kernel, want) {
+			reasons = append(reasons, err.Error())
+		}
+		slices.Sort(reasons)
+		return strings.Join(reasons, "; ")
 	}
 )
 
@@ -50,19 +60,23 @@ func ProcessMemoryUnavailable() string {
 }
 
 // requiredHooks are the hooks whose mismatch refuses the gadget: all but the
-// optional memory hook.
+// optional memory hooks.
 func requiredHooks() map[string]int {
 	hooks := allHooks()
-	delete(hooks, memoryHook)
+	for _, hook := range memoryPrograms {
+		delete(hooks, hook)
+	}
 	return hooks
 }
 
 // attachedPrograms are the programs that must have a live link: all but the
-// memory program when it is not attached.
+// memory programs when they are not attached.
 func attachedPrograms(memory bool) map[string]string {
 	programs := maps.Clone(Programs)
 	if !memory {
-		delete(programs, memoryProgram)
+		for program := range memoryPrograms {
+			delete(programs, program)
+		}
 	}
 	return programs
 }
