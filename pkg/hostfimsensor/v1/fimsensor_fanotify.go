@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -16,21 +16,21 @@ import (
 	"github.com/kubescape/node-agent/pkg/exporters"
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/opcoder0/fanotify"
+	"golang.org/x/sys/unix"
 )
 
 // HostFimSensorFanotify implements HostFimSensor using fanotify for subdirectory monitoring
 type HostFimSensorFanotify struct {
 	hostPath       string
 	running        bool
-	listeners      []*fanotify.Listener
+	listeners      []*fanotifyListener
+	readers        sync.WaitGroup
 	pathConfigs    []HostFimPathConfig
 	batchConfig    HostFimBatchConfig
 	dedupConfig    HostFimDedupConfig
 	exporter       exporters.Exporter
 	batchCollector *batchCollector
 	dedupCache     *dedupCache
-	stopChan       chan struct{}
-	stopOnce       sync.Once
 }
 
 // NewHostFimSensorFanotify creates a new fanotify-based FIM sensor
@@ -55,28 +55,16 @@ func NewHostFimSensorFanotifyWithConfig(hostPath string, pathConfigs []HostFimPa
 	return &HostFimSensorFanotify{
 		hostPath:    hostPath,
 		running:     false,
-		listeners:   make([]*fanotify.Listener, 0),
 		pathConfigs: pathConfigs,
 		batchConfig: batchConfig,
 		dedupConfig: dedupConfig,
 		exporter:    exporter,
-		stopChan:    make(chan struct{}),
 	}
 }
 
 func (h *HostFimSensorFanotify) Start() error {
 	if h.running {
 		return fmt.Errorf("host FIM sensor is already running")
-	}
-
-	// Initialize batch collector
-	h.batchCollector = newBatchCollector(h.exporter, h.batchConfig.MaxBatchSize, h.batchConfig.BatchTimeout)
-	h.batchCollector.start()
-
-	// Initialize de-duplication cache if enabled
-	if h.dedupConfig.DedupEnabled {
-		h.dedupCache = newDedupCache(h.dedupConfig.DedupTimeWindow, h.dedupConfig.MaxCacheSize)
-		h.dedupCache.start()
 	}
 
 	// Create listeners for each path configuration
@@ -89,32 +77,37 @@ func (h *HostFimSensorFanotify) Start() error {
 			continue
 		}
 
-		// Create a new listener for this path
-		listener, err := fanotify.NewListener(fullPath, true, fanotify.PermissionNone)
+		eventTypes := h.getFanotifyEventTypes(pathConfig)
+		if eventTypes == 0 {
+			logger.L().Warning("FIM path has no event type enabled, skipping", helpers.String("path", fullPath))
+			continue
+		}
+
+		// A listener for the directory, because the kernel does not report created, deleted or
+		// moved files for a mount.
+		listener, err := newFanotifyListener(fullPath, eventTypes)
 		if err != nil {
-			// Clean up any existing listeners
-			h.cleanupListeners()
+			h.closeListeners()
 			return fmt.Errorf("failed to create fanotify listener for path %s: %w", fullPath, err)
 		}
-
-		// Add watch for the specific event types
-		eventTypes := h.getFanotifyEventTypes(pathConfig)
-		err = listener.AddWatch(fullPath, eventTypes)
-		if err != nil {
-			listener.Stop()
-			h.cleanupListeners()
-			return fmt.Errorf("failed to add watch for path %s: %w", fullPath, err)
-		}
-
-		// Start the listener
-		listener.Start()
 
 		h.listeners = append(h.listeners, listener)
 		logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
 	}
 
-	// Start watching
-	go h.watch()
+	// Initialize batch collector
+	h.batchCollector = newBatchCollector(h.exporter, h.batchConfig.MaxBatchSize, h.batchConfig.BatchTimeout)
+	h.batchCollector.start()
+
+	// Initialize de-duplication cache if enabled
+	if h.dedupConfig.DedupEnabled {
+		h.dedupCache = newDedupCache(h.dedupConfig.DedupTimeWindow, h.dedupConfig.MaxCacheSize)
+		h.dedupCache.start()
+	}
+
+	for _, listener := range h.listeners {
+		h.readers.Go(func() { listener.run(h.handleEvent) })
+	}
 
 	h.running = true
 	return nil
@@ -145,9 +138,6 @@ func (h *HostFimSensorFanotify) getFanotifyEventTypes(config HostFimPathConfig) 
 		eventTypes = eventTypes.Or(fanotify.FileMovedTo)
 	}
 
-	// Always include file access for tracking
-	eventTypes = eventTypes.Or(fanotify.FileAccessed)
-
 	return eventTypes
 }
 
@@ -165,49 +155,36 @@ func (h *HostFimSensorFanotify) stripHostPath(fullPath string) string {
 	return fullPath
 }
 
-// getFileMetadata retrieves detailed file metadata
-func (h *HostFimSensorFanotify) getFileMetadata(filePath string) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32) {
-	// Get the full path including host prefix
-	fullPath := filepath.Join(h.hostPath, filePath)
+// getFileMetadata retrieves detailed file metadata. The file is looked up in the watched directory
+// and not by its path, because another directory can be at that path now.
+func (h *HostFimSensorFanotify) getFileMetadata(event fanotify.Event) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32) {
+	var stat unix.Stat_t
+	if event.Fd <= 0 || unix.Fstatat(event.Fd, event.FileName, &stat, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return
+	}
+	return stat.Size, stat.Ino, uint64(stat.Dev), time.Unix(stat.Mtim.Unix()), time.Unix(stat.Ctim.Unix()), stat.Uid, stat.Gid, stat.Mode
+}
 
-	// Get file info
-	if info, err := os.Stat(fullPath); err == nil {
-		size = info.Size()
-		mtime = info.ModTime()
+// getProcessInfo returns the pid, name and arguments of the process that caused
+// an event. node-agent runs in the host pid namespace, so the pid that fanotify
+// reports is the one in /proc. The name and the arguments stay empty when the
+// process has already exited.
+func (h *HostFimSensorFanotify) getProcessInfo(eventPid int) (pid uint32, name string, args []string) {
+	if eventPid <= 0 {
+		return 0, "", nil
+	}
 
-		// Get detailed stat info for inode, device, etc.
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			inode = stat.Ino
-			device = uint64(stat.Dev)
-			uid = stat.Uid
-			gid = stat.Gid
-			mode = uint32(stat.Mode)
-			ctime = time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)
+	procDir := filepath.Join("/proc", strconv.Itoa(eventPid))
+	if comm, err := os.ReadFile(filepath.Join(procDir, "comm")); err == nil {
+		name = strings.TrimSpace(string(comm))
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil {
+		if trimmed := strings.Trim(string(cmdline), "\x00"); trimmed != "" {
+			args = strings.Split(trimmed, "\x00")
 		}
 	}
 
-	return
-}
-
-// getProcessInfo retrieves information about the current process
-func (h *HostFimSensorFanotify) getProcessInfo() (pid uint32, name string, args []string) {
-	pid = uint32(os.Getpid())
-
-	// Get process name from /proc/self/comm
-	if comm, err := os.ReadFile("/proc/self/comm"); err == nil {
-		name = strings.TrimSpace(string(comm))
-	} else {
-		name = "unknown"
-	}
-
-	// Get process args from /proc/self/cmdline
-	if cmdline, err := os.ReadFile("/proc/self/cmdline"); err == nil {
-		args = strings.Split(strings.Trim(string(cmdline), "\x00"), "\x00")
-	} else {
-		args = []string{name}
-	}
-
-	return
+	return uint32(eventPid), name, args
 }
 
 // getHostInfo retrieves basic host information
@@ -239,7 +216,7 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Path = hostPath
 
 	// Get enhanced file metadata
-	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode := h.getFileMetadata(hostPath)
+	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode := h.getFileMetadata(event)
 	fimEvent.FileSize = fileSize
 	fimEvent.FileInode = fileInode
 	fimEvent.FileDevice = fileDevice
@@ -249,8 +226,8 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Gid = gid
 	fimEvent.Mode = mode
 
-	// Get process information
-	processPid, processName, processArgs := h.getProcessInfo()
+	// Get information about the process that caused the event
+	processPid, processName, processArgs := h.getProcessInfo(event.Pid)
 	fimEvent.ProcessPid = processPid
 	fimEvent.ProcessName = processName
 	fimEvent.ProcessArgs = processArgs
@@ -283,60 +260,34 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	return fimEvent
 }
 
-func (h *HostFimSensorFanotify) watch() {
-	// Create a channel to receive events from all listeners
-	eventChan := make(chan fanotify.Event, 1000)
-
-	// Start goroutines to read from each listener
-	for _, listener := range h.listeners {
-		go func(l *fanotify.Listener) {
-			for {
-				select {
-				case <-h.stopChan:
-					return
-				case event := <-l.Events:
-					select {
-					case eventChan <- event:
-					case <-h.stopChan:
-						return
-					}
-				}
-			}
-		}(listener)
+// handleEvent adds an event to the batch, unless it is a duplicate
+func (h *HostFimSensorFanotify) handleEvent(event fanotify.Event) {
+	fimEvent := h.convertFanotifyEventToFimEvent(event)
+	if fimEvent == nil {
+		return
 	}
 
-	// Process events from all listeners
-	for {
-		select {
-		case <-h.stopChan:
-			logger.L().Debug("FIM fanotify watcher stopping")
-			return
-		case event := <-eventChan:
-			// Convert fanotify event to FIM event
-			fimEvent := h.convertFanotifyEventToFimEvent(event)
-			if fimEvent == nil {
-				continue
-			}
-
-			// Check for duplicates before adding to batch
-			if h.dedupCache.isDuplicate(fimEvent.GetPath(), fimEvent.GetEventType()) {
-				logger.L().Debug("FIM event duplicate detected, skipping",
-					helpers.String("path", fimEvent.GetPath()),
-					helpers.String("operation", string(fimEvent.GetEventType())))
-				continue
-			}
-
-			// Add event to batch collector
-			h.batchCollector.addEvent(fimEvent)
-		}
+	// Check for duplicates before adding to batch
+	if h.dedupCache.isDuplicate(fimEvent.GetPath(), fimEvent.GetEventType()) {
+		logger.L().Debug("FIM event duplicate detected, skipping",
+			helpers.String("path", fimEvent.GetPath()),
+			helpers.String("operation", string(fimEvent.GetEventType())))
+		return
 	}
+
+	h.batchCollector.addEvent(fimEvent)
 }
 
-func (h *HostFimSensorFanotify) cleanupListeners() {
+// closeListeners closes the listeners and waits until they no longer read
+func (h *HostFimSensorFanotify) closeListeners() {
 	for _, listener := range h.listeners {
-		listener.Stop()
+		listener.close()
 	}
-	h.listeners = h.listeners[:0]
+	h.readers.Wait()
+	for _, listener := range h.listeners {
+		listener.release()
+	}
+	h.listeners = nil
 }
 
 func (h *HostFimSensorFanotify) Stop() {
@@ -346,12 +297,7 @@ func (h *HostFimSensorFanotify) Stop() {
 
 	h.running = false
 
-	// Use sync.Once to ensure the channel is only closed once
-	h.stopOnce.Do(func() {
-		close(h.stopChan)
-	})
-
-	h.cleanupListeners()
+	h.closeListeners()
 
 	if h.batchCollector != nil {
 		h.batchCollector.stop()
