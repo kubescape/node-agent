@@ -1641,11 +1641,14 @@ published unchanged.
   leave out the same rules of a policy write one entry (the status CRD keys
   the list by rule). The fail-closed case above says "blocks
   more than written" and names the policies and their audit rules.
-- Refused (`ExecPolicyMergeUnsupported`, not Ready, the container runs without
-  exec enforcement from these policies): different root roles, more than one
+- Refused (`ExecPolicyMergeUnsupported`, not Ready): different root roles, more than one
   policy that uses roles (the engine keeps one role state per binding), or an
   audit rule that sets a role and would be left out. A merged policy larger than
-  the largest shared policy object is refused with `ExecPolicyTooLarge`.
+  the largest shared policy object is refused with `ExecPolicyTooLarge`. The
+  refusal comes before anything is published. On a container's first bind it
+  then runs without exec enforcement from these policies; on an update (a
+  policy added or edited next to a running route) the last-good exec route
+  stays enforced and the status says it is retained.
 - The executable-mapping gate is on when the merged policy is image-only (its
   default is `deny` and every allow rule of every policy is `fromImage`). An
   image-only policy merged with one that allows other files has no gate.

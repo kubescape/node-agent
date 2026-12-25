@@ -481,3 +481,27 @@ func TestMergeFullClassRuleNeedsNoImage(t *testing.T) {
 		t.Fatalf("class %d %v, want Strict", class, err)
 	}
 }
+
+// A refused merge on an update (a role-using policy added next to a running
+// route) publishes nothing: the last-good route of the first policy stays
+// bound, unchanged and not withdrawn (docs: refused merges).
+func TestSharedEngineRefusedMergeKeepsLastGood(t *testing.T) {
+	roleRule := rule5Rule("worker", "allow", "", "/bin/a")
+	roleRule.Target.SetRole = "worker"
+	a := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, roleRule)
+	f := newSharedFixture(t)
+	if result, err := f.backend.Replace(context.Background(), f.binding, sandboxpolicy.Plan{Revision: "a", Policies: []sandboxpolicy.CompiledPolicy{a}}); err != nil || !result.Committed {
+		t.Fatalf("bind a: %+v %v", result, err)
+	}
+	session := f.node.sessions[0]
+	inputs, route := len(session.inputs), session.route
+	b := rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil, roleRule)
+	_, err := f.backend.Replace(context.Background(), f.binding, sandboxpolicy.Plan{Revision: "ab", Policies: []sandboxpolicy.CompiledPolicy{a, b}})
+	var refused *sandboxpolicy.BindingRefusedError
+	if !errors.As(err, &refused) || refused.Reason != sandboxpolicy.ExecPolicyMergeUnsupported {
+		t.Fatalf("add b: %v", err)
+	}
+	if len(f.node.sessions) != 1 || session.withdrawn || len(session.inputs) != inputs || session.route != route || session.inputs[inputs-1].Source.ID != "uid-a" {
+		t.Fatalf("last-good route not kept: sessions %d withdrawn %v inputs %d/%d route %d/%d", len(f.node.sessions), session.withdrawn, len(session.inputs), inputs, session.route, route)
+	}
+}
