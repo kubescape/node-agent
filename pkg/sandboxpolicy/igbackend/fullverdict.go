@@ -112,8 +112,11 @@ type FullVerdictDecoder struct {
 	defaults       []fullpolicy.KernelPolicy
 	defaultOrigins [][]string
 	rules          []sandboxpolicy.RuleMatch
-	// rulePolicy is the policy index (into policies/defaults) of each rule.
+	// rulePolicy is the kernel policy index (into defaults) of each rule.
 	rulePolicy []int
+	// defaultOwner is the policy (into policies) whose default each kernel
+	// policy's default is, or -1 (a merged default of several policies).
+	defaultOwner []int
 	// sharedAuditFaults admits the shared engine's Audit fault (G020 D1:
 	// deny 1, mode 1, error 1) as a would-deny operational error. Only the
 	// shared node engine enables it. The flag gates only shared events:
@@ -143,17 +146,35 @@ func NewFullVerdictDecoder(binding sandboxpolicy.Binding, plan sandboxpolicy.Pla
 	if err != nil {
 		return nil, err
 	}
+	_, merged, err := fullPoliciesMerged(binding, plan)
+	if err != nil {
+		return nil, err
+	}
 	if !reflect.DeepEqual(expected, program) {
 		return nil, fmt.Errorf("full verdict program does not match plan")
 	}
 	policies := append([]sandboxpolicy.CompiledPolicy(nil), plan.Policies...)
 	sort.Slice(policies, func(i, j int) bool { return policies[i].Identity.UID < policies[j].Identity.UID })
 	d := &FullVerdictDecoder{binding: sandboxpolicy.Binding{ContainerID: binding.ContainerID, PodUID: binding.PodUID, PID: binding.PID, MountNamespace: binding.MountNamespace, CgroupID: binding.CgroupID}, generation: h.Generation, revision: plan.Revision}
-	for i, p := range policies {
+	for _, p := range policies {
 		d.policies = append(d.policies, sandboxpolicy.PolicyRevision{Policy: p.Identity, Revision: p.Revision})
+	}
+	for i := uint32(0); i < h.PolicyCount; i++ {
 		kp, _ := fullpolicy.Decode[fullpolicy.KernelPolicy](program.Entries[fullpolicy.KernelPolicyBase+i])
 		d.defaults = append(d.defaults, kp)
-		d.defaultOrigins = append(d.defaultOrigins, originList(p.Exec.DefaultOrigin))
+		if merged == nil {
+			d.defaultOwner = append(d.defaultOwner, int(i))
+			d.defaultOrigins = append(d.defaultOrigins, originList(policies[i].Exec.DefaultOrigin))
+			continue
+		}
+		// One merged policy: its default is that of the policies whose
+		// default it is (fullMerge.defaultOwners).
+		var origins []string
+		for _, owner := range merged.defaultOwners {
+			origins = append(origins, originList(policies[owner].Exec.DefaultOrigin)...)
+		}
+		d.defaultOwner = append(d.defaultOwner, merged.defaultOwner)
+		d.defaultOrigins = append(d.defaultOrigins, origins)
 	}
 	for i, m := range program.Rules {
 		r, _ := fullpolicy.Decode[fullpolicy.KernelRule](program.Entries[int(h.RuleBase)+i])
@@ -161,20 +182,30 @@ func NewFullVerdictDecoder(binding sandboxpolicy.Binding, plan sandboxpolicy.Pla
 		if r.Deny == 1 {
 			action = api.ActionDeny
 		}
+		// The source policy and rule name: the same in a plan of one
+		// policy, from the merge's attribution in a merged one.
+		policy, name, revision := int(m.PolicyIndex), m.Name, m.Revision
+		if merged != nil {
+			source, ok := merged.rules[m.Name]
+			if !ok {
+				return nil, fmt.Errorf("merged exec rule %q has no source", m.Name)
+			}
+			policy, name, revision = source.policy, source.name, policies[source.policy].Revision
+		}
 		var origins []string
 		authoredRule := false
-		for _, authored := range policies[m.PolicyIndex].Exec.Rules {
-			if authored.Name == m.Name {
+		for _, authored := range policies[policy].Exec.Rules {
+			if authored.Name == name {
 				origins, authoredRule = originList(authored.Origin), true
 				break
 			}
 		}
 		if !authoredRule && m.Origin != "" {
-			// A rule node-agent added (the loader deny) has no authored
-			// counterpart: it carries its own origin.
+			// A rule node-agent added (the loader deny, a merge's class
+			// rule) has no authored counterpart: it carries its own origin.
 			origins = []string{m.Origin}
 		}
-		d.rules = append(d.rules, sandboxpolicy.RuleMatch{Policy: d.policies[m.PolicyIndex].Policy, Revision: m.Revision, Name: m.Name, Origin: m.Origin, Origins: origins, Action: action, Mode: fullMode(r.Mode)})
+		d.rules = append(d.rules, sandboxpolicy.RuleMatch{Policy: d.policies[policy].Policy, Revision: revision, Name: name, Origin: m.Origin, Origins: origins, Action: action, Mode: fullMode(r.Mode)})
 		d.rulePolicy = append(d.rulePolicy, int(m.PolicyIndex))
 	}
 	return d, nil
@@ -386,8 +417,8 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		}
 		sort.Strings(out.Origins)
 		out.Origins = distinctOrigins(out.Origins)
-		if len(foreignDefaults) == 1 {
-			out.Policy = d.policies[foreignDefaults[0]].Policy
+		if len(foreignDefaults) == 1 && d.defaultOwner[foreignDefaults[0]] >= 0 {
+			out.Policy = d.policies[d.defaultOwner[foreignDefaults[0]]].Policy
 		}
 		return out, nil
 	}
@@ -424,8 +455,8 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 				index = i
 			}
 		}
-		if index >= 0 {
-			out.Policy = d.policies[index].Policy
+		if index >= 0 && d.defaultOwner[index] >= 0 {
+			out.Policy = d.policies[d.defaultOwner[index]].Policy
 		}
 	}
 	return out, nil
