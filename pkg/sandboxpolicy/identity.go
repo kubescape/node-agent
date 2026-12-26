@@ -25,9 +25,11 @@ import (
 // The split also keeps the explicit paths enforced when a class of the deny is
 // unresolved (the file translator then drops every path of that rule).
 //
-// It reports what cannot be expressed: a deny default (identity has no
-// universe of its own), a false imds or envRead, and an except entry whose
-// target cannot match its rule's events.
+// A deny default becomes deny rules at the default's mode and origin, one per
+// identity target that no identity allow rule allows (identityDefaultRules).
+//
+// It reports what cannot be expressed: a false imds or envRead, and an except
+// entry whose target cannot match its rule's events.
 func expandIdentity(spec api.PolicySpec) (api.PolicySpec, identityReport, error) {
 	var report identityReport
 	id := spec.Identity
@@ -39,21 +41,6 @@ func expandIdentity(spec api.PolicySpec) (api.PolicySpec, identityReport, error)
 	report.EnforceOverride = id.DefaultMode == api.RuleEnforce || slices.ContainsFunc(id.Rules, func(r api.IdentityRule) bool { return r.Mode == api.RuleEnforce })
 	if id.Default != api.ActionAllow && id.Default != api.ActionDeny {
 		return spec, report, fmt.Errorf("identity requires an allow/deny default")
-	}
-	// notEnforcedDeny reports a deny that nothing enforces; an enforce one
-	// is also degraded, as the file and network translators do.
-	notEnforcedDeny := func(rule string, mode api.RuleMode) {
-		if mode == "" {
-			mode = api.RuleMode(spec.Mode)
-		}
-		if mode == api.RuleEnforce {
-			report.Degraded = append(report.Degraded, api.DegradedRule{Rule: rule, Requested: api.RuleEnforce, Effective: "audit", Reason: "not-enforceable"})
-			report.NotReady = "NotEnforceable"
-		}
-	}
-	if id.Default == api.ActionDeny {
-		report.Notes = append(report.Notes, "default deny: identity has no default of its own; use deny rules")
-		notEnforcedDeny("default/identity", id.DefaultMode)
 	}
 	names := ruleNames(spec, id)
 	var provisioned []api.FileException
@@ -135,6 +122,10 @@ func expandIdentity(spec api.PolicySpec) (api.PolicySpec, identityReport, error)
 			report.OtherProcess[r.Name] = true
 		}
 	}
+	if id.Default == api.ActionDeny {
+		f, n := identityDefaultRules(id, provisioned, names, &report)
+		files, networks = append(files, f...), append(networks, n...)
+	}
 	if len(files) > 0 {
 		f := api.FileSection{Default: api.ActionAllow}
 		if spec.File != nil {
@@ -154,14 +145,52 @@ func expandIdentity(spec api.PolicySpec) (api.PolicySpec, identityReport, error)
 	return spec, report, nil
 }
 
+// identityPathClasses are the path classes of identity material: a deny
+// default denies their reads. The class catalog has no category marking, so
+// a new identity class is added here.
+var identityPathClasses = []string{"credentialStore", "sshKeys", "cloudConfig"}
+
+// serviceAccountToken is the container's provisioned token. It is in
+// credentialStore, so the deny default lifts it (with the aliases of an
+// except entry); an explicit identity deny of it still denies.
+const serviceAccountToken = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+// identityDefaultRules returns the deny rules of an identity deny default:
+// reads of identityPathClasses except the identity path allows and the
+// service account token, egress to imds, and envRead, each unless an identity
+// allow rule allows the whole target.
+func identityDefaultRules(id *api.IdentitySection, provisioned []api.FileException, names map[string]bool, report *identityReport) ([]api.FileRule, []api.NetworkRule) {
+	allowed := func(match func(api.IdentityTarget) bool) bool {
+		return slices.ContainsFunc(id.Rules, func(r api.IdentityRule) bool { return r.Action == api.ActionAllow && match(r.Target) })
+	}
+	rule := func(name string) api.Rule {
+		name = freeName(name, names)
+		names[name] = true
+		return api.Rule{Name: name, Action: api.ActionDeny, Mode: id.DefaultMode, Origin: id.DefaultOrigin}
+	}
+	excepts := append(slices.Clone(provisioned), api.FileException{Target: fileTarget([]string{serviceAccountToken}, nil)})
+	files := []api.FileRule{identityFileRule(rule("default/identity-paths"), nil, identityPathClasses, excepts)}
+	var networks []api.NetworkRule
+	if !allowed(func(t api.IdentityTarget) bool { return t.IMDS != nil && *t.IMDS }) {
+		networks = append(networks, api.NetworkRule{Rule: rule("default/identity-imds"), Target: api.NetworkTarget{DestClass: []string{"imds"}}})
+	}
+	if !allowed(func(t api.IdentityTarget) bool { return t.EnvRead != nil && *t.EnvRead }) {
+		r := rule("default/identity-envread")
+		files = append(files, identityFileRule(r, environPaths, nil, nil))
+		if report.OtherProcess == nil {
+			report.OtherProcess = map[string]bool{}
+		}
+		report.OtherProcess[r.Name] = true
+	}
+	return files, networks
+}
+
 // identityReport is what the status says about the identity section.
 type identityReport struct {
-	// Notes lists what cannot be expressed (IdentityNotEnforced).
+	// Notes lists what cannot be expressed (IdentityNotEnforced). None of
+	// them is an enforce deny that runs in part: readiness comes from the
+	// file and network rules identity generates.
 	Notes []string
-	// Degraded lists the enforce denies among them.
-	Degraded []api.DegradedRule
-	// NotReady is NotEnforceable when an enforce deny runs in audit.
-	NotReady string
 	// OtherProcess names the generated file rules of envRead.
 	OtherProcess map[string]bool
 	// Provisioned names the generated allow rules of provisioned files.

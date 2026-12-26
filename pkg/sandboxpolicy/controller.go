@@ -1169,7 +1169,8 @@ const agentStoppingWithdrawnMessage = "node-agent is stopping; enforcement is wi
 const AgentStoppingTimeout = 2500 * time.Millisecond
 
 // StopReporting ends status reporting without an armed-fence attestation.
-// It writes Ready False for exec policies, never claiming the fence is armed.
+// It writes Ready False for every active policy with a section, never
+// claiming the fence is armed.
 // A bounded final write waits for the controller lock after reconciliation.
 // With the fence dormant (Options.ExecRestartFence false) it writes
 // AgentStopping (enforcement withdrawn until the agent restarts), as before
@@ -1229,15 +1230,29 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 	if c.writer == nil {
 		return nil
 	}
-	var errs []error
+	// Exec policies first: the section-only writes share the one deadline
+	// and must not spend it before every exec policy has its stop report.
+	var execPolicies, sectionPolicies []desiredPolicy
 	for _, obj := range c.objects {
 		if obj.GetKind() == "SandboxPolicyClasses" {
 			continue
 		}
 		p := parsePolicy(obj)
-		if p.identity.UID == "" || !p.hasExec() {
-			continue
+		// Every active policy with a section, not only exec ones: an
+		// uninstall removes the section pins too (identity runs as file and
+		// network), and nothing attests the sections after the stop. An
+		// identity section counts even when it expanded to nothing.
+		sections := p.spec.Mode != api.ModeOff && (p.identityStatus.Section || p.spec.Privilege != nil || p.spec.Network != nil || p.spec.File != nil || p.spec.HTTP != nil)
+		switch {
+		case p.identity.UID == "":
+		case p.hasExec():
+			execPolicies = append(execPolicies, p)
+		case sections:
+			sectionPolicies = append(sectionPolicies, p)
 		}
+	}
+	var errs []error
+	for _, p := range append(execPolicies, sectionPolicies...) {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
@@ -1247,7 +1262,7 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}

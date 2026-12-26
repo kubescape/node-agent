@@ -429,7 +429,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			message, cut = appendBounded(message, composed)
 			status.Truncated = status.Truncated || cut || composedCut
 		}
-	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
+	} else if r, m := notReady(network, file); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
@@ -643,9 +643,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		degraded.ObservedGeneration, degraded.LastTransitionTime = p.identity.Generation, now
 		status.Conditions = append(status.Conditions, *degraded)
 	}
-	if network != nil || file != nil || len(p.identityStatus.Degraded) > 0 || len(mergeDegraded) > 0 {
+	if network != nil || file != nil || len(mergeDegraded) > 0 {
 		status.Compiled = &api.CompiledStatus{}
-		degraded := append(slices.Clone(p.identityStatus.Degraded), mergeDegraded...)
+		degraded := slices.Clone(mergeDegraded)
 		for _, section := range []struct {
 			report    *NetworkReport
 			condition string
@@ -767,7 +767,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 
 // notReady returns the Ready=False reason and message when a section rule
 // cannot be resolved or enforced, else "".
-func notReady(network, file *NetworkReport, identity string) (string, string) {
+func notReady(network, file *NetworkReport) (string, string) {
 	var reason string
 	var parts []string
 	if network != nil && network.NotReady == "NotEnforceable" {
@@ -782,12 +782,6 @@ func notReady(network, file *NetworkReport, identity string) (string, string) {
 			reason = file.NotReady
 		}
 		parts = append(parts, "file rule or except entry cannot be resolved or enforced; an unresolved class keeps enforcement, an unenforceable allow runs the defaults of its access kinds in audit, an enforce deny keeps its paths without what cannot be judged (it over-blocks) and drops the globs the gadget cannot express, and an enforce execMap deny is not enforced at all (FileNotEnforced)")
-	}
-	if identity != "" {
-		if reason == "" {
-			reason = identity
-		}
-		parts = append(parts, "identity enforce default deny cannot be enforced (identity has no default of its own) and runs in audit")
 	}
 	if reason == "" {
 		return "", ""
