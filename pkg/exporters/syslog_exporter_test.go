@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/crewjam/rfc5424"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/mcuadros/go-syslog.v2"
+	"gopkg.in/mcuadros/go-syslog.v2/format"
 	"k8s.io/utils/ptr"
 )
 
@@ -45,8 +47,8 @@ func setupServer() *syslog.Server {
 	go func(channel syslog.LogPartsChannel) {
 		for logParts := range channel {
 			if assert.NotNil(nil, logParts) {
-				if assert.NotNil(nil, logParts["content"]) {
-					assert.NotEmpty(nil, logParts["content"].(string))
+				if assert.NotNil(nil, logParts["message"]) {
+					assert.NotEmpty(nil, logParts["message"].(string))
 				}
 			} else {
 				os.Exit(1)
@@ -295,6 +297,167 @@ func TestSyslogExporter_NamesThatAreNoValidAppName(t *testing.T) {
 				assert.Contains(t, string(buf[:n]), want)
 			}
 		})
+	}
+}
+
+// TestSyslogExporter_AlertsAreRFC5424Records parses each complete record that a
+// receiver gets, so an extra header or length in or around the record fails it.
+func TestSyslogExporter_AlertsAreRFC5424Records(t *testing.T) {
+	// Quotes, brackets and backslashes are escaped in structured data. A line break
+	// must not end the record.
+	description := "Unexpected \"curl\" [a\\b]\nsecond line"
+	pid := strconv.Itoa(os.Getpid())
+	alerts := []struct {
+		name string
+		send func(*SyslogExporter)
+		want rfc5424.Message
+	}{
+		{
+			name: "rule alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendRuleAlert(&types.GenericRuleFailure{
+					BaseRuntimeAlert: armotypes.BaseRuntimeAlert{
+						AlertName:      "Unexpected process launched",
+						Severity:       5,
+						FixSuggestions: "check the image",
+						Timestamp:      time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+					},
+					RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{
+						PID: 4242, Comm: "curl", Uid: ptr.To(uint32(1000)), Gid: ptr.To(uint32(3000)),
+					}},
+					RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
+						ContainerID: "0123abcd", ContainerName: "nginx", Namespace: "shop", PodName: "web-0",
+					},
+					RuleAlert: armotypes.RuleAlert{RuleDescription: description},
+				})
+			},
+			want: rfc5424.Message{
+				ProcessID: "4242",
+				StructuredData: []rfc5424.StructuredData{{
+					ID: "kubecop@4242",
+					Parameters: []rfc5424.SDParam{
+						{Name: "rule", Value: "Unexpected process launched"},
+						{Name: "priority", Value: "5"},
+						{Name: "error", Value: description},
+						{Name: "fix_suggestion", Value: "check the image"},
+						{Name: "comm", Value: "curl"},
+						{Name: "uid", Value: "1000"},
+						{Name: "gid", Value: "3000"},
+						{Name: "namespace", Value: "shop"},
+						{Name: "pod_name", Value: "web-0"},
+						{Name: "container_name", Value: "nginx"},
+						{Name: "container_id", Value: "0123abcd"},
+					},
+				}},
+				Message: []byte(description),
+			},
+		},
+		{
+			name: "malware alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{
+					BasicRuntimeAlert: armotypes.BaseRuntimeAlert{
+						AlertName: "EICAR", MD5Hash: "aa", SHA1Hash: "bb", SHA256Hash: "cc", Size: "68B",
+					},
+					TriggerEvent: &utils.StructEvent{
+						Container: "nginx", ContainerID: "0123abcd", ContainerImage: "nginx:1", ContainerImageDigest: "sha256:dd",
+						Namespace: "shop", Pod: "web-0",
+					},
+					MalwareRuntimeAlert: armotypes.MalwareAlert{MalwareDescription: description},
+				})
+			},
+			want: rfc5424.Message{
+				ProcessID: pid,
+				StructuredData: []rfc5424.StructuredData{{
+					ID: "kubecop@" + pid,
+					Parameters: []rfc5424.SDParam{
+						{Name: "malware_name", Value: "EICAR"},
+						{Name: "description", Value: description},
+						{Name: "md5hash", Value: "aa"},
+						{Name: "sha1hash", Value: "bb"},
+						{Name: "sha256hash", Value: "cc"},
+						{Name: "size", Value: "68B"},
+						{Name: "namespace", Value: "shop"},
+						{Name: "pod_name", Value: "web-0"},
+						{Name: "container_name", Value: "nginx"},
+						{Name: "container_id", Value: "0123abcd"},
+						{Name: "container_image", Value: "nginx:1"},
+						{Name: "container_image_digest", Value: "sha256:dd"},
+					},
+				}},
+				Message: []byte("Malware 'EICAR' detected in namespace 'shop' pod 'web-0' description '" + description + "'"),
+			},
+		},
+	}
+
+	for _, protocol := range []string{"udp", "tcp"} {
+		t.Run(protocol, func(t *testing.T) {
+			address, next := receiveSyslogRecords(t, protocol)
+			t.Setenv("SYSLOG_PROTOCOL", protocol)
+			exporter := InitSyslogExporter(address)
+			require.NotNil(t, exporter)
+
+			// The second round shows that a TCP record ends where the next one starts.
+			for range 2 {
+				for _, alert := range alerts {
+					alert.send(exporter)
+				}
+			}
+			for range 2 {
+				for _, alert := range alerts {
+					record := next()
+
+					// go-syslog is a parser that the exporter does not share code with.
+					parser := (&format.RFC5424{}).GetParser(record)
+					require.NoError(t, parser.Parse(), "%s: %q", alert.name, record)
+					header := parser.Dump()
+					assert.Equal(t, 1, header["version"], alert.name)
+					assert.Equal(t, 3, header["priority"], alert.name)
+					assert.Equal(t, "web-0", header["hostname"], alert.name)
+					assert.Equal(t, "nginx", header["app_name"], alert.name)
+					assert.Equal(t, alert.want.ProcessID, header["proc_id"], alert.name)
+
+					var got rfc5424.Message
+					require.NoError(t, got.UnmarshalBinary(record), "%s: %q", alert.name, record)
+					// Every field below must arrive unchanged. An alert may carry more fields.
+					require.Len(t, got.StructuredData, 1, alert.name)
+					assert.Equal(t, alert.want.StructuredData[0].ID, got.StructuredData[0].ID, alert.name)
+					assert.Subset(t, got.StructuredData[0].Parameters, alert.want.StructuredData[0].Parameters, alert.name)
+					assert.Equal(t, string(alert.want.Message), string(got.Message), alert.name)
+				}
+			}
+		})
+	}
+}
+
+// receiveSyslogRecords starts a receiver and returns its address and a function
+// that returns the next record: a whole UDP datagram, or an octet-counted TCP frame.
+func receiveSyslogRecords(t *testing.T, protocol string) (string, func() []byte) {
+	t.Helper()
+	if protocol == "udp" {
+		receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = receiver.Close() })
+		return receiver.LocalAddr().String(), func() []byte {
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err)
+			return buf[:n]
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	frames := make(chan string, 8)
+	serveSyslogFrames(t, ln, frames)
+	return ln.Addr().String(), func() []byte {
+		select {
+		case frame := <-frames:
+			return []byte(frame)
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "no octet-counted record received")
+			return nil
+		}
 	}
 }
 
@@ -615,4 +778,176 @@ func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
 			assert.Contains(t, string(buf[:n]), " "+tc.wantGID)
 		})
 	}
+}
+
+// TestSyslogExporter_AlertsReconnectDuringCooldown checks that only file alerts wait
+// for the cooldown: the receiver may already be back, and a skipped alert is lost.
+func TestSyslogExporter_AlertsReconnectDuringCooldown(t *testing.T) {
+	fileAlert := []hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}}
+	for _, tc := range []struct {
+		name string
+		send func(*SyslogExporter)
+		want string
+	}{
+		{
+			name: "rule alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+			},
+			want: "rule alert",
+		},
+		{
+			name: "malware alert",
+			send: func(exporter *SyslogExporter) {
+				exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+			},
+			want: "Malware ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			address := ln.Addr().String()
+			require.NoError(t, ln.Close())
+			exporter := &SyslogExporter{protocol: "tcp", host: address, reconnectCooldown: time.Hour}
+
+			exporter.SendFimAlerts(fileAlert)
+			require.False(t, exporter.lastDialFailure.IsZero(), "the receiver is down, so the dial must fail")
+
+			ln, err = net.Listen("tcp", address)
+			require.NoError(t, err)
+			frames := make(chan string, 2)
+			serveSyslogFrames(t, ln, frames)
+
+			// The file alert is skipped, so the first record is the alert sent after it.
+			exporter.SendFimAlerts(fileAlert)
+			tc.send(exporter)
+			select {
+			case frame := <-frames:
+				assert.Contains(t, frame, tc.want)
+			case <-time.After(2 * time.Second):
+				t.Fatal("alert was not sent during the cooldown")
+			}
+		})
+	}
+}
+
+// A unix stream has no message borders either, and its receivers split on line breaks.
+func TestSyslogExporter_UnixStreamRecordsEndWithLineBreak(t *testing.T) {
+	// t.TempDir can be too long for a socket path.
+	dir, err := os.MkdirTemp("", "syslog")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", dir+"/s")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	exporter := &SyslogExporter{protocol: "unix", host: ln.Addr().String()}
+	exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
+
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	reader := bufio.NewReader(conn)
+	for _, want := range []string{"rule alert", "Malware ", "FIM "} {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err, "no line break after %q", line)
+		var got rfc5424.Message
+		require.NoError(t, got.UnmarshalBinary([]byte(strings.TrimSuffix(line, "\n"))), "%q", line)
+		assert.True(t, strings.HasPrefix(string(got.Message), want), "%q", got.Message)
+	}
+}
+
+// A receiver may serve one connection at a time, so the connection that only checks
+// the address at startup must not stay open.
+func TestSyslogExporter_ReceiverWithOneConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	require.NoError(t, ln.(*net.TCPListener).SetDeadline(deadline))
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	exporter := InitSyslogExporter(ln.Addr().String())
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{RuleAlert: armotypes.RuleAlert{RuleDescription: "rule alert"}})
+
+	startup, err := ln.Accept()
+	require.NoError(t, err)
+	defer startup.Close()
+	require.NoError(t, startup.SetReadDeadline(deadline))
+	_, err = startup.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "the startup connection is still open")
+
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(deadline))
+	var got rfc5424.Message
+	_, err = got.ReadFrom(conn)
+	require.NoError(t, err)
+	assert.Equal(t, "rule alert", string(got.Message))
+}
+
+// File alerts are lost during their cooldown, so a rule or malware alert that cannot
+// connect must not start it.
+func TestSyslogExporter_FileAlertAfterFailedAlert(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	exporter := &SyslogExporter{protocol: "tcp", host: address, reconnectCooldown: time.Hour}
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	require.False(t, exporter.hasRawConn(), "the receiver is down, so the dial must fail")
+
+	ln, err = net.Listen("tcp", address)
+	require.NoError(t, err)
+	frames := make(chan string, 1)
+	serveSyslogFrames(t, ln, frames)
+
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
+	select {
+	case frame := <-frames:
+		assert.Contains(t, frame, "/etc/passwd")
+	case <-time.After(2 * time.Second):
+		t.Fatal("file alert was not sent")
+	}
+}
+
+// An alert about the host has no pod, but the collector must still see where it comes from.
+func TestSyslogExporter_AlertWithoutPodHasHostname(t *testing.T) {
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+	address, receive := receiveSyslogRecords(t, "udp")
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(address)
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{})
+	exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{}})
+	for _, alert := range []string{"rule", "malware"} {
+		var got rfc5424.Message
+		require.NoError(t, got.UnmarshalBinary(receive()))
+		assert.Equal(t, hostname, got.Hostname, alert)
+	}
+}
+
+// The library refuses a record with an invalid host name, and the alert would be lost.
+func TestSyslogExporter_InvalidHostname(t *testing.T) {
+	address, receive := receiveSyslogRecords(t, "udp")
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(address)
+	require.NotNil(t, exporter)
+
+	exporter.SendRuleAlert(&types.GenericRuleFailure{
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{PodName: "my node"},
+	})
+	var got rfc5424.Message
+	require.NoError(t, got.UnmarshalBinary(receive()))
+	assert.Equal(t, "my_node", got.Hostname)
 }

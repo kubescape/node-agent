@@ -64,6 +64,10 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		return nil
 	}
 
+	// The writer only checks that the receiver can be reached. Alerts use conn, and an
+	// idle second connection can block a receiver that serves a limited number.
+	_ = writer.Close()
+
 	conn, err := net.DialTimeout(protocol, syslogHost, defaultSyslogWriteTimeout)
 	if err != nil {
 		logger.L().Warning("InitSyslogExporter - failed to initialize raw syslog connection", helpers.Error(err))
@@ -141,8 +145,7 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		Message: []byte(failedRule.GetRuleAlert().RuleDescription),
 	}
 
-	_, err := message.WriteTo(se.writer)
-	if err != nil {
+	if err := se.sendMessage(&message); err != nil {
 		logger.L().Warning("SyslogExporter - failed to send alert to syslog", helpers.Error(err))
 	}
 }
@@ -213,8 +216,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 		Message: []byte(fmt.Sprintf("Malware '%s' detected in namespace '%s' pod '%s' description '%s'", malwareResult.GetBasicRuntimeAlert().AlertName, malwareResult.GetTriggerEvent().GetNamespace(), malwareResult.GetTriggerEvent().GetPod(), malwareResult.GetMalwareRuntimeAlert().MalwareDescription)),
 	}
 
-	_, err := message.WriteTo(se.writer)
-	if err != nil {
+	if err := se.sendMessage(&message); err != nil {
 		logger.L().Warning("SyslogExporter - failed to send alert to syslog", helpers.Error(err))
 	}
 }
@@ -340,7 +342,7 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 				logger.L().Warning("SyslogExporter - failed to serialize FIM alert", helpers.Error(err))
 				continue
 			}
-			err = se.writeRawBytes(payload)
+			err = se.writeRawBytes(payload, se.effectiveReconnectCooldown())
 			if err != nil {
 				logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
 				// Avoid repeating dial/write timeouts for every remaining event in an outage batch.
@@ -367,13 +369,18 @@ func encodeSyslogValue(s string) (string, string) {
 // syslogAppName makes s valid as an RFC 5424 APP-NAME: at most 48 printable ASCII
 // characters without spaces. The full name is in the structured data.
 func syslogAppName(s string) string {
-	s = strings.Map(func(r rune) rune {
+	s = syslogPrintable(s)
+	return s[:min(len(s), 48)]
+}
+
+// syslogPrintable replaces the characters that RFC 5424 does not allow in a header field.
+func syslogPrintable(s string) string {
+	return strings.Map(func(r rune) rune {
 		if r < '!' || r > '~' {
 			return '_'
 		}
 		return r
 	}, s)
-	return s[:min(len(s), 48)]
 }
 
 func (se *SyslogExporter) hasRawConn() bool {
@@ -396,6 +403,25 @@ func (se *SyslogExporter) effectiveReconnectCooldown() time.Duration {
 	return defaultSyslogReconnectCooldown
 }
 
+// sendMessage sends message as one RFC 5424 record. It does not use se.writer,
+// which would put its own legacy syslog header in front of the record. Each alert
+// may reconnect: a cooldown would drop alerts after the receiver is back.
+func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
+	if message.Hostname == "" {
+		// An alert about the host has no pod. Name the sender, as log/syslog did.
+		message.Hostname, _ = os.Hostname()
+	}
+	message.Hostname = syslogPrintable(message.Hostname)
+	payload, err := se.marshalRFC5424(message)
+	if err != nil {
+		return err
+	}
+	return se.writeRawBytes(payload, 0)
+}
+
+// marshalRFC5424 frames message for the transport: a UDP datagram holds just the
+// record, a TCP stream needs the record's length in front (RFC 6587 octet counting).
+// A unix stream keeps the line break that log/syslog ended each message with.
 func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, error) {
 	payload, err := message.MarshalBinary()
 	if err != nil {
@@ -404,15 +430,20 @@ func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, erro
 	if strings.HasPrefix(se.protocol, "tcp") {
 		return []byte(fmt.Sprintf("%d %s", len(payload), payload)), nil
 	}
+	if se.protocol == "unix" {
+		return append(payload, '\n'), nil
+	}
 	return payload, nil
 }
 
-func (se *SyslogExporter) writeRawBytes(payload []byte) error {
+// writeRawBytes sends payload and reconnects if needed, but not within cooldown
+// after a failed dial. File alerts come in batches and use it to avoid a dial timeout each.
+func (se *SyslogExporter) writeRawBytes(payload []byte, cooldown time.Duration) error {
 	se.connMu.Lock()
 	defer se.connMu.Unlock()
 
 	if se.conn == nil {
-		if err := se.reconnectLocked(); err != nil {
+		if err := se.reconnectLocked(cooldown); err != nil {
 			return err
 		}
 	}
@@ -427,7 +458,7 @@ func (se *SyslogExporter) writeRawBytes(payload []byte) error {
 	if se.host == "" {
 		return errors.New("syslog host is empty, cannot reconnect")
 	}
-	if err := se.reconnectLocked(); err != nil {
+	if err := se.reconnectLocked(cooldown); err != nil {
 		return err
 	}
 	if err := se.writeBytesToConnLocked(payload); err != nil {
@@ -438,8 +469,8 @@ func (se *SyslogExporter) writeRawBytes(payload []byte) error {
 	return nil
 }
 
-func (se *SyslogExporter) reconnectLocked() error {
-	if !se.lastDialFailure.IsZero() && time.Since(se.lastDialFailure) < se.effectiveReconnectCooldown() {
+func (se *SyslogExporter) reconnectLocked(cooldown time.Duration) error {
+	if !se.lastDialFailure.IsZero() && time.Since(se.lastDialFailure) < cooldown {
 		return errors.New("syslog reconnect cooldown active")
 	}
 	protocol := se.protocol
@@ -448,7 +479,10 @@ func (se *SyslogExporter) reconnectLocked() error {
 	}
 	conn, err := net.DialTimeout(protocol, se.host, se.effectiveWriteTimeout())
 	if err != nil {
-		se.lastDialFailure = time.Now()
+		// Without a cooldown of its own, an alert must not start one for file alerts.
+		if cooldown > 0 {
+			se.lastDialFailure = time.Now()
+		}
 		return err
 	}
 	se.lastDialFailure = time.Time{}
