@@ -48,7 +48,7 @@ data:
   config.json: |
     {
       "applicationProfileServiceEnabled": true,
-      "runtimeDetectionEnabled": true,
+      "runtimeDetectionEnabled": true
     }
 ```
 
@@ -384,10 +384,10 @@ change does not configure other Kubescape components or modify the Helm chart.
 {
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
-      "headers": {
-        "Authorization": "Bearer <token>"
-      },
+      "url": "https://api.example.com",
+      "headers": [
+        {"key": "Authorization", "value": "Bearer <token>"}
+      ],
       "timeoutSeconds": 5,
       "method": "POST"
     }
@@ -397,8 +397,9 @@ change does not configure other Kubescape components or modify the Helm chart.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `exporters::httpExporterConfig::url` | string | - | HTTP endpoint URL |
-| `exporters::httpExporterConfig::headers` | map | `{}` | HTTP headers |
+| `exporters::httpExporterConfig::url` | string | - | Base URL of the endpoint |
+| `exporters::httpExporterConfig::path` | string | `/v1/runtimealerts` | Path that is added to `url` for alerts |
+| `exporters::httpExporterConfig::headers` | list | `[]` | HTTP headers, each with a `key` and a `value` |
 | `exporters::httpExporterConfig::timeoutSeconds` | int | `5` | Request timeout |
 | `exporters::httpExporterConfig::method` | string | `POST` | HTTP method |
 | `exporters::httpExporterConfig::tokenFile` | string | - | Path to a projected service-account token. When set, it is sent as `Authorization: Bearer <token>` to the `url` host on every synchronizer-bound post: runtime alerts, node profiles and network streams. The file is re-read when its mtime changes. While it is set, redirects from `https` to `http` are refused |
@@ -424,10 +425,12 @@ The exporter collapses repeated slashes and resolves `.` and `..` in the prefix 
 ```json
 {
   "exporters": {
-    "syslogExporterURL": "tcp://syslog.example.com:514"
+    "syslogExporterURL": "syslog.example.com:514"
   }
 }
 ```
+
+The address is `host:port` without a scheme. UDP is used, or the protocol in the `SYSLOG_PROTOCOL` environment variable (`udp` or `tcp`). If the address has a scheme or the host cannot be resolved, node-agent stops at the start.
 
 #### Stdout Exporter
 
@@ -473,9 +476,16 @@ Prevents alert fatigue by limiting how often the same rule fires:
 | `fim::periodicConfig::scanInterval` | duration | `5m` | Periodic scan interval |
 | `fim::periodicConfig::maxScanDepth` | int | `10` | Max directory depth |
 | `fim::periodicConfig::maxSnapshotNodes` | int | `100000` | Max snapshot nodes |
-| `fim::periodicConfig::maxFileSize` | int64 | `104857600` (100MB) | Max file size to hash |
+| `fim::periodicConfig::maxFileSize` | int64 | `104857600` (100MB) | Larger files are left out of the scan |
 | `fim::periodicConfig::includeHidden` | bool | `false` | Include hidden files |
 | `fim::periodicConfig::followSymlinks` | bool | `false` | Follow symlinks |
+
+`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`, or node-agent stops at the start. The events of an option that is not set for a directory are dropped.
+
+- `fanotify` sees a change at once, with the ID of the process that made it. It sees only the files directly in each `path`, not the subdirectories.
+- `periodic` also scans the subdirectories, but it compares two scans, so a file that is created and removed between them gives no event. By default it also leaves out hidden files and directories, symlinks, files over 100 MiB and entries more than 10 levels below the `path`.
+
+The FIM guide shows [which change gives which event](../pkg/fimmanager/FIM_CONFIGURATION.md#events-of-the-two-backends) and [what each backend does not report](../pkg/fimmanager/FIM_CONFIGURATION.md#limits-of-the-fanotify-backend).
 
 **Example FIM configuration:**
 ```json
@@ -495,7 +505,9 @@ Prevents alert fatigue by limiting how often the same rule fires:
       {
         "path": "/usr/bin",
         "onChange": true,
-        "onCreate": true
+        "onCreate": true,
+        "onRename": true,
+        "onMove": true
       }
     ],
     "backendConfig": {
@@ -683,7 +695,7 @@ These flags disable specific tracers (useful for debugging):
   "networkServiceEnabled": true,
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://kubescape-backend.example.com/v1/runtimealerts"
+      "url": "https://kubescape-backend.example.com"
     }
   }
 }
@@ -712,7 +724,7 @@ These flags disable specific tracers (useful for debugging):
   },
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
+      "url": "https://api.example.com",
       "enableAlertBulking": true,
       "bulkMaxAlerts": 100,
       "bulkTimeoutSeconds": 5
@@ -721,6 +733,22 @@ These flags disable specific tracers (useful for debugging):
       "alertmanager.monitoring.svc.cluster.local:9093"
     ],
     "stdoutExporter": true
+  },
+  "fim": {
+    "directories": [
+      {
+        "path": "/etc",
+        "onCreate": true,
+        "onChange": true,
+        "onRemove": true,
+        "onRename": true,
+        "onChmod": true,
+        "onMove": true
+      }
+    ],
+    "exporters": {
+      "stdoutExporter": true
+    }
   }
 }
 ```
@@ -762,7 +790,7 @@ These flags disable specific tracers (useful for debugging):
   },
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
+      "url": "https://api.example.com",
       "enableAlertBulking": true,
       "bulkMaxAlerts": 200,
       "bulkTimeoutSeconds": 3,
