@@ -182,7 +182,8 @@ jobs:
 
       - name: Install Helm and Kubectl
         run: |
-          curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+          # raw.githubusercontent.com sometimes answers 503; retry instead of failing the test job.
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
           chmod 700 get_helm.sh
           sudo ./get_helm.sh --version v3.22.1
 
