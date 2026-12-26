@@ -77,18 +77,19 @@ func fullPoliciesMerged(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) 
 }
 
 // mergeClassPath and mergeClassContainer are the predicates of the rule a
-// merge adds to keep the route Strict (mergeFull). The rule never matches
-// and never fails to decide:
-//   - mergeClassContainer is not a Kubernetes container name (a DNS-1123
-//     label has no '/' or '.'), and the binding's container name is compiled
-//     into the program, so the actor.container conjunct is known false for
-//     every exec. A rule with a known false conjunct is known false even
-//     when another conjunct is UNKNOWN (IG's Kleene AND), so an unknown
-//     target path (a deleted file, past 255 bytes) never makes it an
-//     enforced evaluation error.
+// merge adds to keep the route Strict (mergeFull). The rule never matches:
 //   - mergeClassPath ends in '/': the target path fact is the exec file's
 //     path built from its dentry names, which never ends in '/', so the
-//     target conjunct is false too whenever it is known.
+//     target conjunct is false whenever the path is known. This is what
+//     keeps a known path from matching on both evaluators.
+//   - mergeClassContainer is not a Kubernetes container name (a DNS-1123
+//     label has no '/' or '.'). In IG's reference evaluator the
+//     actor.container conjunct is then known false for every exec, so the
+//     rule is known false also when the target path is UNKNOWN (Kleene AND).
+//     On the shared product (IG at the current pin) container and uid
+//     predicates do not decide yet (an IG bug under investigation): there an
+//     exec whose target path is unknown is an UNKNOWN decision, which the
+//     Strict route blocks as an operational error, as on every Strict route.
 const (
 	mergeClassPath      = "/.kubescape-no-merge-exec/"
 	mergeClassContainer = "kubescape.io/no-merge-class"

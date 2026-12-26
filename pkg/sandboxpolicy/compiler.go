@@ -215,18 +215,20 @@ func validateShape(spec api.PolicySpec) error {
 // sourcePlaceholderRule is the one rule of a sources policy without an exec
 // section whose profiles resolve no exec rule. Such a policy has no default
 // action (no decision for an exec no rule matches), and the rule never
-// matches and never fails to decide, so it changes no decision:
-//   - sourcePlaceholderContainer is not a Kubernetes container name (a
-//     DNS-1123 label has no '/' or '.'), and the binding's container name is
-//     compiled into the program, so the actor.container conjunct is known
-//     false for every exec. A rule with a known false conjunct is known false
-//     even when another conjunct is UNKNOWN (IG's Kleene AND), so an exec
-//     whose target path is unknown (a deleted file, past 255 bytes, outside
-//     the container root) is not an evaluation error, which a Strict route
-//     would block.
+// matches, so it changes no decision:
 //   - sourcePlaceholderPath ends in '/': the target path fact is built from
 //     the exec file's dentry names and never ends in '/', so the target
-//     conjunct is false too whenever it is known.
+//     conjunct is false whenever the path is known. This is what keeps a known
+//     path from matching on both evaluators.
+//   - sourcePlaceholderContainer is not a Kubernetes container name (a
+//     DNS-1123 label has no '/' or '.'). In IG's reference evaluator the
+//     actor.container conjunct is then known false for every exec, so the
+//     rule is known false also when the target path is UNKNOWN (Kleene AND).
+//     On the shared product (IG at the current pin) container and uid
+//     predicates do not decide yet (an IG bug under investigation): there an
+//     exec whose target path is unknown (a deleted file, past 255 bytes,
+//     outside the container root) is an UNKNOWN decision, which a Strict
+//     route blocks as an operational error, as on every Strict route.
 //
 // Each call builds new slices: the compiled policy owns them, and later
 // steps write them in place.
