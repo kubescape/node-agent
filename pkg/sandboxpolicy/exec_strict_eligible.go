@@ -353,7 +353,7 @@ func (c *Controller) refreshStrictEligibility() {
 			continue
 		}
 		old, ok := c.active[key]
-		if exec := old.committedExec(); !ok || len(exec) != 1 || !ExecPlanAuditOnly(Plan{Policies: exec}) {
+		if exec := old.committedExec(); !ok || len(exec) == 0 || !ExecPlanAuditOnly(Plan{Policies: exec}) {
 			continue
 		}
 		entry := strictEligibility{policy: read.policy, census: read.census}

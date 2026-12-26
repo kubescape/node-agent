@@ -1827,14 +1827,18 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
+			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
 			for _, p := range selected {
 				uid := string(p.identity.UID)
+				if kept[p.identity] {
+					continue // still enforced as written by the kept Audit route
+				}
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 				failedHere[uid] = true
 			}
 			for _, p := range old.plan.Policies {
 				uid := string(p.Identity.UID)
-				if failedHere[uid] {
+				if failedHere[uid] || kept[p.Identity] {
 					continue // selected: already joined above
 				}
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)

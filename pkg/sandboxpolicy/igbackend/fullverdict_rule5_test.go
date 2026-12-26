@@ -41,19 +41,21 @@ func rule5Bits(t *testing.T, d *FullVerdictDecoder, matched ...[2]string) [4]uin
 // allows only /app/**; policy b audits exec of /bin/sh with an audit deny rule.
 // Before merge contract rule 5 the audit deny hid a's enforced default deny and
 // /bin/sh ran; the IG evaluator now denies it (IG #48), and the decoder must
-// accept that enforced denial and attribute it to a's default.
+// accept that enforced denial and attribute it to a's default. The policies
+// merge into one (mergeFull): b's audit deny is left out next to a's enforce
+// default deny, so a's default decides and no match is reported.
 func TestFullVerdictRule5AuditDenyKeepsForeignEnforcedDefault(t *testing.T) {
 	p := sandboxpolicy.Plan{Revision: "combined", Policies: []sandboxpolicy.CompiledPolicy{
 		rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, testOrigin("a/default"), rule5Rule("allow-app", "allow", "", "/app/**")),
 		rule5Policy("uid-b", api.ModeAudit, api.ActionAllow, nil, rule5Rule("flag-shell", "deny", "", "/bin/sh")),
 	}}
 	d := verdictDecoder(t, p)
-	shell := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/sh", PathResult: 8}, MatchedRules: rule5Bits(t, d, [2]string{"uid-b", "flag-shell"})}
+	shell := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/sh", PathResult: 8}}
 	v, err := d.Decode(shell)
 	if err != nil {
 		t.Fatalf("exec /bin/sh: enforced denial refused: %v", err)
 	}
-	if v.Verdict != api.ActionDeny || v.Mode != api.RuleEnforce || v.WouldDeny || v.Reason != "section_default" || v.Policy.UID != "uid-a" || v.Rule != "" || !reflect.DeepEqual(v.Origins, []string{"a/default"}) || len(v.Matches) != 1 || v.Matches[0].Name != "flag-shell" || v.TargetPath != "/bin/sh" {
+	if v.Verdict != api.ActionDeny || v.Mode != api.RuleEnforce || v.WouldDeny || v.Reason != "section_default" || v.Policy.UID != "uid-a" || v.Rule != "" || !reflect.DeepEqual(v.Origins, []string{"a/default"}) || len(v.Matches) != 0 || v.TargetPath != "/bin/sh" {
 		t.Fatalf("exec /bin/sh: %+v", v)
 	}
 	// The pre-rule-5 outcome (audit only, exec runs) is no longer a valid event.
@@ -112,12 +114,12 @@ func TestFullVerdictRule5Cases(t *testing.T) {
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, testOrigin("a/default")),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, testOrigin("c/default")),
-		}, [][2]string{{"uid-b", "flag"}}, 1, 2, "section_default", "", ""},
+		}, nil, 1, 2, "section_default", "", ""},
 		{"highest policy default kept", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, nil),
-		}, [][2]string{{"uid-a", "flag"}, {"uid-b", "flag"}}, 1, 2, "section_default", "uid-c", ""},
+		}, nil, 1, 2, "section_default", "uid-c", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := verdictDecoder(t, sandboxpolicy.Plan{Revision: "combined", Policies: tc.policies})
@@ -143,7 +145,7 @@ func TestFullVerdictRule5SharedEventAndMergedOrigins(t *testing.T) {
 		rule5Policy("uid-b", api.ModeAudit, api.ActionAllow, nil, rule5Rule("flag-shell", "deny", "", "/bin/sh")),
 	}}
 	d := verdictDecoder(t, p)
-	shared := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/sh", PathResult: 8}, MatchedRules: rule5Bits(t, d, [2]string{"uid-b", "flag-shell"}), Shared: true, ExecClass: 2, Pass: 5, ExecID: 3, LoadEpoch: 11}
+	shared := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/sh", PathResult: 8}, Shared: true, ExecClass: 2, Pass: 5, ExecID: 3, LoadEpoch: 11}
 	v, err := d.Decode(shared)
 	if err != nil || v.Reason != "section_default" || string(v.Policy.UID) != "uid-a" || v.Mode != api.RuleEnforce || v.ExecID == nil || *v.ExecID != 3 || v.LoadEpoch == nil || *v.LoadEpoch != 11 {
 		t.Fatalf("shared exec /bin/sh: %+v %v", v, err)
@@ -159,7 +161,7 @@ func TestFullVerdictRule5SharedEventAndMergedOrigins(t *testing.T) {
 		rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, testOrigin("c/default")),
 	}}
 	d = verdictDecoder(t, p)
-	v, err = d.Decode(RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/tool", PathResult: 10}, MatchedRules: rule5Bits(t, d, [2]string{"uid-b", "flag"})})
+	v, err = d.Decode(RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: 1, Mode: 2, Path: "/bin/tool", PathResult: 10}})
 	if err != nil || v.Reason != "section_default" || v.Policy.UID != "" || !reflect.DeepEqual(v.Origins, []string{"a/default", "c/default"}) {
 		t.Fatalf("two enforced foreign defaults: %+v %v", v, err)
 	}

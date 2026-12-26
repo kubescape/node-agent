@@ -196,6 +196,15 @@ type strictCase struct {
 // it to Strict, on a node that can switch it (capable engine and fence).
 func strictSetup(t *testing.T, extra ...Binding) *strictCase {
 	t.Helper()
+	s := strictAuditRunning(t, extra...)
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+	return s
+}
+
+// strictAuditRunning is strictSetup before the edit: the Audit exec policy
+// "exec" runs on the containers.
+func strictAuditRunning(t *testing.T, extra ...Binding) *strictCase {
+	t.Helper()
 	c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
 	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
 	c.backend = sr
@@ -214,7 +223,6 @@ func strictSetup(t *testing.T, extra ...Binding) *strictCase {
 			t.Fatal("Audit route not committed")
 		}
 	}
-	updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
 	return &strictCase{&switchCase{c, sr.switchRoutes, sf, writer, metrics, c.bindings[bindingKey(b)], client}, sr, fence}
 }
 
