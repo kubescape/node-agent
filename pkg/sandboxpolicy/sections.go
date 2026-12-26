@@ -826,8 +826,8 @@ func (s *SectionBackend) splitPlan(plan Plan) sectionPlans {
 	if !found {
 		out.exec = plan
 		// Only exec policies reach exec: a policy with no section, or with
-		// only http, would make a second policy on the binding, which the
-		// shared engine refuses (one policy per binding, D3).
+		// only http, would be merged into the binding's exec policy
+		// (igbackend mergeFull) and change its revision for nothing.
 		if exec := execPolicies(plan); len(exec) != len(plan.Policies) {
 			out.exec.Policies, out.exec.Revision = exec, ""
 			if len(exec) > 0 {

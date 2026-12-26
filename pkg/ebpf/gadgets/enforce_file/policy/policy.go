@@ -81,6 +81,13 @@ type Rule struct {
 	// own files, /proc/self/... included, do not match. Only opens judge it;
 	// the other hooks never match such a rule.
 	OtherProcess bool `yaml:"otherProcess,omitempty" json:"otherProcess,omitempty"`
+	// ProcessMemory also judges reading another process's memory with the
+	// rule: the kernel's ptrace access check in an attach mode, which an
+	// open of /proc/<pid>/mem, process_vm_readv/writev, ptrace attach and
+	// pidfd_getfd ask for. Only the caller's own process is not judged (a
+	// child is another process). Needs otherProcess, read access only and no
+	// except: the paths do not apply to it.
+	ProcessMemory bool `yaml:"processMemory,omitempty" json:"processMemory,omitempty"`
 	// Except lifts this deny rule for the paths it lists. The other rules
 	// and the defaults still apply there.
 	Except []string `yaml:"except,omitempty" json:"except,omitempty"`
@@ -195,6 +202,9 @@ func (r Rule) validate() error {
 	}
 	if len(r.Except) > 0 && r.Action != "deny" {
 		return fmt.Errorf("except is allowed on deny rules only")
+	}
+	if r.ProcessMemory && (!r.OtherProcess || len(r.Access) != 1 || r.Access[0] != AccessRead || len(r.Except) > 0) {
+		return fmt.Errorf("processMemory needs otherProcess, access [read] and no except")
 	}
 	for _, p := range r.Except {
 		if _, err := ParsePattern(p); err != nil {

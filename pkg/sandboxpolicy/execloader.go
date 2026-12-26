@@ -71,3 +71,18 @@ func LoaderAllowRule(exec api.ExecSection) (rule api.ExecRule, loaderPath string
 	}
 	return api.ExecRule{}, "", false
 }
+
+// LoaderDenyEnforced reports the mode of the generated loader deny of a
+// section that needs one (NeedsLoaderDeny): enforce when any deny it
+// protects is enforced (an enforce default deny, or a path deny rule in
+// enforce mode), else audit. The loader is never denied more or less
+// strongly than the denies it protects.
+func LoaderDenyEnforced(policyMode api.PolicyMode, exec api.ExecSection) bool {
+	enforce := exec.Default == api.ActionDeny && policyMode == api.ModeEnforce
+	for _, r := range exec.Rules {
+		if r.Action == api.ActionDeny && len(r.Target.Path) != 0 {
+			enforce = enforce || execRuleEnforced(policyMode, r)
+		}
+	}
+	return enforce
+}

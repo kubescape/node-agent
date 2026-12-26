@@ -860,19 +860,6 @@ func TestSharedEngineRateLimitsUnboundReports(t *testing.T) {
 	}
 }
 
-func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
-	f := newSharedFixture(t)
-	_, err := f.backend.Replace(context.Background(), f.binding, verdictPlan())
-	if !errors.Is(err, fullruntime.ErrSharedMultiPolicyUnsupported) {
-		t.Fatalf("multi-policy plan: %v", err)
-	}
-	// Refused before Bind: no binding (so no route slot) was taken, and the
-	// untransferred lease is closed by the backend.
-	if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
-		t.Fatalf("multi-policy plan bound %d sessions, records %d, lease closed %d", len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
-	}
-}
-
 // An argv predicate on an image that does not advertise argv facts
 // (SUB-10871, imageArgv false) is refused before Bind with IG's own error
 // type, so the refused container takes no route slot and the Ready reason
