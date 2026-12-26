@@ -15,6 +15,7 @@ import (
 // tests): for random plans of 1-4 policies with random modes, defaults and up
 // to two rules over three paths, every IG decision {deny, mode, matched rules}
 // is accepted with the same verdict and mode, and the flipped mode is refused.
+// A plan of several policies is the one merged policy the kernel binds.
 // The seed is fixed, so the case set is deterministic.
 func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
@@ -24,7 +25,7 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 	ruleModes := []api.RuleMode{"", api.RuleAudit, api.RuleEnforce}
 	actions := []api.Action{api.ActionAllow, api.ActionDeny}
 	yes := true
-	checked, foreignDefaults, uncertain, mayDeny := 0, 0, 0, 0
+	checked, foreignDefaults, uncertain, mayDeny, merged := 0, 0, 0, 0, 0
 	// rule4Kept counts foreign defaults kept under an audit allow (rule 4,
 	// kubescape/inspektor-gadget#57); rule4Lifted counts the same case with
 	// the default lifted, which the pinned evaluator must never do.
@@ -47,6 +48,9 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 		k, err := CompileFull(b, plan, 7, nil)
 		if err != nil {
 			continue
+		}
+		if len(policies) > 1 {
+			merged++
 		}
 		d, err := NewFullVerdictDecoder(b, plan, k)
 		if err != nil {
@@ -82,8 +86,10 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 				ruleDecides = ruleDecides || (m.Action == fullpolicy.Deny && m.Mode == dec.Mode)
 				allowMatched = allowMatched || m.Action == fullpolicy.Allow
 				enforcedRule = enforcedRule || m.Mode == fullpolicy.Enforce
-				for i, r := range d.rules {
-					if string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
+				// The kernel rule IG matched (a merged plan's rules are
+				// one policy's, under merged names).
+				for i, r := range k.Rules {
+					if r.PolicyID == m.PolicyID && r.Name == m.Rule {
 						bits[i/64] |= 1 << uint(i%64)
 						matchedPolicy[d.rulePolicy[i]] = true
 					}
@@ -156,8 +162,8 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 		}
 		var bits [4]uint64
 		for _, m := range dec.Matches {
-			for i, r := range d.rules {
-				if m.Rule != "" && string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
+			for i, r := range k.Rules {
+				if m.Rule != "" && r.PolicyID == m.PolicyID && r.Name == m.Rule {
 					bits[i/64] |= 1 << uint(i%64)
 				}
 			}
@@ -185,18 +191,17 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 		}
 		uncertain++
 	}
-	// The generator must reach foreign default attributions (rules 4 and 5)
-	// and uncertain passes that may deny.
-	if checked == 0 || foreignDefaults == 0 {
-		t.Fatalf("checked %d decisions, %d foreign default attributions: the generator does not cover rules 4 and 5", checked, foreignDefaults)
+	// A plan of several policies compiles to one merged policy (mergeFull),
+	// so no foreign default applies in the kernel: rules 4 and 5 across
+	// policies are the merge's (TestMergeFullMatchesMultiPolicyEvaluator).
+	if checked == 0 || foreignDefaults != 0 || merged == 0 {
+		t.Fatalf("checked %d decisions (%d merged plans), %d foreign default attributions", checked, merged, foreignDefaults)
 	}
 	if uncertain == 0 || mayDeny == 0 || mayDeny == uncertain {
 		t.Fatalf("%d uncertain decisions, %d may deny: the generator does not cover uncertain_deny", uncertain, mayDeny)
 	}
-	// The pinned evaluator must reach the rule 4 case and keep the foreign
-	// default there every time.
-	if rule4Kept == 0 || rule4Lifted > 0 {
-		t.Fatalf("%d rule 4 decisions kept the foreign default, %d lifted it: want only kept", rule4Kept, rule4Lifted)
+	if rule4Kept+rule4Lifted != 0 {
+		t.Fatalf("%d rule 4 decisions in merged plans", rule4Kept+rule4Lifted)
 	}
 	t.Logf("checked %d decisions, %d foreign default attributions, %d uncertain (%d may deny), %d rule 4 decisions", checked, foreignDefaults, uncertain, mayDeny, rule4Kept)
 }

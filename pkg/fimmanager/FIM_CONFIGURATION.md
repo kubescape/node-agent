@@ -8,12 +8,13 @@ The FIM system monitors file system changes and can detect unauthorized modifica
 
 ## Configuration Structure
 
-The FIM configuration is defined in the `fim` section of the main configuration file (`config.json`):
+FIM is enabled with `fimEnabled` and configured in the `fim` section of the main configuration file (`config.json`):
 
 ```json
 {
+  "fimEnabled": true,
   "fim": {
-    "enabled": true,
+    "backendConfig": {...},
     "directories": [...],
     "batchConfig": {...},
     "dedupConfig": {...},
@@ -28,13 +29,37 @@ The FIM configuration is defined in the `fim` section of the main configuration 
 
 ```json
 {
+  "fimEnabled": true,
   "fim": {
-    "enabled": true
+    "directories": [
+      {
+        "path": "/etc",
+        "onCreate": true,
+        "onChange": true,
+        "onRemove": true,
+        "onRename": true,
+        "onChmod": true,
+        "onMove": true
+      }
+    ],
+    "exporters": {
+      "stdoutExporter": true
+    }
   }
 }
 ```
 
-- **`enabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it.
+- **`fimEnabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it. It needs at least one directory and one exporter, or node-agent stops at the start.
+- **`backendConfig.backendType`** (string): `fanotify` (default) or `periodic`.
+
+| | `fanotify` | `periodic` |
+|---|---|---|
+| Sees a change | at once | at the next scan, every 5 minutes by default (`periodicConfig.scanInterval`) |
+| Subdirectories of a `path` | not monitored | monitored, 10 levels by default |
+| Event contains | the ID of the process that made the change, no file hash | the file hash, no process |
+| Needs | `CAP_SYS_ADMIN` and Linux 5.9 | read access to everything in the `path` |
+
+Use `fanotify` to see short-lived changes, and list each important subdirectory as its own `path`. Use `periodic` to monitor a whole directory tree. When fanotify cannot be used, or cannot watch one of the paths, node-agent logs a warning and uses `periodic` for all paths.
 
 ### 2. Directory Monitoring
 
@@ -58,9 +83,9 @@ Configure which directories to monitor and what events to track:
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
-        "onRename": false,
+        "onRename": true,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       }
     ]
   }
@@ -76,6 +101,49 @@ Configure which directories to monitor and what events to track:
 - **`onRename`** (boolean): Monitor file rename events
 - **`onChmod`** (boolean): Monitor file permission/attribute change events
 - **`onMove`** (boolean): Monitor file move events
+
+#### Events of the two backends
+
+An option that is not `true` drops the events of its type. `fanotify` has no `rename` event: `onRename` and `onMove` do the same there, and both give `move`. Set both, because a file that is moved into a directory or over another file can give no other event.
+
+| Change | `fanotify` | `periodic` |
+|--------|------------|------------|
+| File created | create, and change if it is written | create |
+| File written | change | change |
+| New permissions, owner or group of a file | chmod | chmod |
+| File written, and new permissions, owner or group | change and chmod | change and chmod |
+| New modification time only (`touch`) | chmod | change |
+| File removed | remove | remove |
+| File renamed in the same directory | move, for the old and the new name | rename, for the new name |
+| File moved to a subdirectory of the same `path` | move, for the old name | move, for the new name |
+| File moved from one `path` to another | move, for the old and the new name | remove and create |
+| File moved in from, or out to, a directory that is not monitored | move | create or remove |
+| File renamed over an existing file | move, for both names | remove for the old name, change for the other |
+| Directory created, removed, renamed or moved, or its permissions, owner or group changed | no event | create, remove, rename, move or chmod. The entries of the directory get their own events |
+| Directory replaced by a file | create | change, and chmod if the permissions differ |
+| Any of these in a subdirectory of the `path` | no event | as above |
+
+With `periodic`, a renamed or moved file also gives a chmod if its permissions or owner changed. If its size changed, or its modification time by more than 1 second, it is a remove and a create.
+
+#### Limits of the fanotify backend
+
+- **Only files directly in the `path`**: changes in subdirectories, and changes of the subdirectories themselves, give no event.
+- **Paths are opened at the start**: a `path` that does not exist then is skipped with a warning, also if it is created later. If a `path` is renamed or replaced, node-agent keeps watching the old directory and not the new one. Both last until node-agent restarts.
+- **Changes in quick succession**: the kernel can join events of the same file, and only one type of a joined event is reported: the first of create, change, remove, move and chmod. For example, a file that is written and removed at once can give no remove, and a chmod directly after a write can be missing.
+- **Process name and arguments**: they are read after the event, so they are empty if the process has already exited.
+- **Other ways to the file**: a file that is changed through `mmap`, or through a hard link in another directory, gives no event.
+- **Too many events**: when the queue of the kernel is full (`fs.fanotify.max_queued_events`), it drops events, and node-agent logs a warning.
+- **Repeated events**: a second event with the same path and type within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. This includes a file that is removed and created again.
+
+#### Limits of the periodic backend
+
+- **Between two scans**: only the difference between the two scans counts. A file that is created and removed between them gives no event, and several writes to one file give one event.
+- **Before the first scan**: the first scan after a start is only the starting point. Changes from the time when node-agent did not run are not reported.
+- **Same metadata**: the backend does not compare the content of a file, only its type, size, modification time, permissions, owner, group, inode and device. New content of the same size in the same file gives no event if the old modification time is set again.
+- **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). Names that match `excludePatterns` are left out too, there are none by default. The options are in `fim.periodicConfig`.
+- **Not readable**: if a part of a `path` cannot be read at the start, node-agent stops. Later, that part keeps its last known state and a warning is logged. Its changes are reported when it can be read again.
+- **Too many entries**: if a `path` reaches `maxSnapshotNodes` (100000) at the start, node-agent stops. Later, an error is logged and the scan is not used. The next good scan is compared with the last good one.
+- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time.
 
 ### 3. Batch Configuration
 
@@ -128,7 +196,7 @@ Configure which exporters to use for FIM events:
   "fim": {
     "exporters": {
       "stdoutExporter": true,
-      "syslogExporterURL": "udp://syslog:514",
+      "syslogExporterURL": "syslog:514",
       "alertManagerExporterUrls": ["http://alertmanager:9093"],
       "httpExporterConfig": {
         "url": "http://synchronizer:8089/apis/v1/kubescape.io/fim"
@@ -141,7 +209,7 @@ Configure which exporters to use for FIM events:
 #### Exporter Configuration Options
 
 - **`stdoutExporter`** (boolean): Enable stdout exporter for debugging
-- **`syslogExporterURL`** (string): Syslog server URL for FIM events
+- **`syslogExporterURL`** (string): Syslog server for FIM events, as `host:port` without a scheme. The host must resolve when node-agent starts
 - **`alertManagerExporterUrls`** (array): Array of AlertManager URLs
 - **`httpExporterConfig`** (object): HTTP exporter configuration
 
@@ -156,7 +224,7 @@ Here's a complete example configuration:
   "fullPathTracingEnabled": true,
   "networkServiceEnabled": true,
   "exporters": {
-    "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+    "syslogExporterURL": "syslog.kubescape.svc.cluster.local:514",
     "stdoutExporter": false,
     "alertManagerExporterUrls": [
       "http://alertmanager.kubescape.svc.cluster.local:9093",
@@ -166,8 +234,8 @@ Here's a complete example configuration:
       "url": "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io"
     }
   },
+  "fimEnabled": true,
   "fim": {
-    "enabled": true,
     "directories": [
       {
         "path": "/etc",
@@ -183,18 +251,18 @@ Here's a complete example configuration:
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
-        "onRename": false,
+        "onRename": true,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       },
       {
         "path": "/tmp",
         "onCreate": true,
         "onChange": false,
         "onRemove": true,
-        "onRename": false,
+        "onRename": true,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       }
     ],
     "batchConfig": {
@@ -208,7 +276,7 @@ Here's a complete example configuration:
     },
     "exporters": {
       "stdoutExporter": true,
-      "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+      "syslogExporterURL": "syslog.kubescape.svc.cluster.local:514",
       "alertManagerExporterUrls": ["http://alertmanager.kubescape.svc.cluster.local:9093"],
       "httpExporterConfig": {
         "url": "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io/fim"
@@ -280,7 +348,7 @@ Enable debug logging to troubleshoot issues:
 
 ```bash
 # Set log level to debug
-export LOG_LEVEL=debug
+export KS_LOGGER_LEVEL=debug
 
 # Run node-agent with debug output
 ./node-agent
@@ -347,7 +415,7 @@ Send FIM events to syslog for centralized logging:
 {
   "fim": {
     "exporters": {
-      "syslogExporterURL": "udp://syslog-server:514"
+      "syslogExporterURL": "syslog-server:514"
     }
   }
 }
@@ -357,7 +425,7 @@ Send FIM events to syslog for centralized logging:
 
 If upgrading from a version without FIM support:
 
-1. Add the `fim` section to your configuration
+1. Set `fimEnabled` to `true` and add the `fim` section to your configuration
 2. Start with conservative settings
 3. Monitor performance and adjust as needed
 4. Gradually expand monitoring scope

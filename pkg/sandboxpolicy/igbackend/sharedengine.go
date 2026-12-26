@@ -467,11 +467,11 @@ func (e *SharedEngine) startedNode() sharedNode {
 // refresh retries it, but it cannot bind until the policy changes.
 const ExecPolicyTooLarge = "ExecPolicyTooLarge"
 
-// checkPolicySize compares a single compiled policy with the largest object
-// in this image. IG builds the shared object from the same entries, clearing
+// checkPolicySize compares the compiled policy (one, or the merge of a
+// binding's exec policies) with the largest object in this image. IG builds the shared object from the same entries, clearing
 // the observation cell in place. The generated loader rule is already encoded.
 func (e *SharedEngine) checkPolicySize(plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) error {
-	if e.profile == nil || len(plan.Policies) != 1 {
+	if e.profile == nil || len(plan.Policies) == 0 {
 		return nil
 	}
 	for class := len(e.profile.PolicySlots) - 1; class >= 0; class-- {
@@ -484,13 +484,21 @@ func (e *SharedEngine) checkPolicySize(plan sandboxpolicy.Plan, program *fullpol
 		}
 		if cells := len(program.Entries); uint64(cells) > capacity {
 			policy := plan.Policies[0]
+			name := "exec policy " + string(policy.Identity.UID)
+			if len(plan.Policies) > 1 {
+				var uids []string
+				for _, p := range plan.Policies {
+					uids = append(uids, string(p.Identity.UID))
+				}
+				name = "merged exec policy of " + strings.Join(uids, ", ")
+			}
 			detail := ""
-			if sandboxpolicy.NeedsLoaderDeny(policy.Exec) {
+			if slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return sandboxpolicy.NeedsLoaderDeny(p.Exec) }) {
 				detail = " including the generated loader deny"
 			}
 			return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecPolicyTooLarge,
-				Detail: fmt.Sprintf("exec policy %s needs %d cells%s; largest shared policy object holds %d; "+
-					"the previous exec revision of this container, if any, stays enforced; it cannot bind until the policy is reduced", policy.Identity.UID, cells, detail, capacity)}
+				Detail: fmt.Sprintf("%s needs %d cells%s; largest shared policy object holds %d; "+
+					"the previous exec revision of this container, if any, stays enforced; it cannot bind until the policy is reduced", name, cells, detail, capacity)}
 		}
 		return nil
 	}
@@ -555,7 +563,7 @@ const execCapacityDetail = "the node's exec binding limit is reached (slots boun
 
 // sharedPublishInput runs the publication checks that need no binding
 // session: a valid kernel program, and a plan the shared engine can bind
-// (exactly one policy, D3, and no argv predicate, D1). Start runs them before
+// (its exec policies merge into one, fullPolicies, and no argv predicate, D1). Start runs them before
 // Bind, so a plan that would be refused at Activate never reserves one of the
 // node's route slots: IG keeps a removed, never-published binding's slot
 // until node teardown.
@@ -571,7 +579,7 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 	if err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}
-	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
+	source, err := fullruntime.SharedSinglePolicy(policies) // one policy: fullPolicies merged several
 	if err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}

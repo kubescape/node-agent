@@ -380,7 +380,9 @@ func TestFullVerdictOriginPresenceAndDefaultWinners(t *testing.T) {
 	p.Policies[0].Exec = api.ExecSection{Default: api.ActionDeny, DefaultOrigin: testOrigin("z")}
 	p.Policies[0].Mode = api.ModeEnforce
 	p.Policies[1].Exec = api.ExecSection{Default: api.ActionDeny, DefaultOrigin: testOrigin("")}
-	p.Policies[1].Mode = api.ModeAudit
+	// Enforce, as uid-one: the merged default is the deny of every policy
+	// with the merged default's mode (an audit default deny would not set it).
+	p.Policies[1].Mode = api.ModeEnforce
 	third := p.Policies[1]
 	third.Identity.UID = "uid-three"
 	third.Exec = api.ExecSection{Default: api.ActionAllow, DefaultOrigin: testOrigin("loser")}

@@ -46,12 +46,15 @@ func newIGRoutes() *igRoutes {
 	return &igRoutes{fakeBackend: &fakeBackend{plans: map[string]Plan{}}, withdrawn: map[string]bool{}, class: map[string]string{}, identity: map[string]string{}}
 }
 
+// routeIdentity is the published policy ID and root role: one policy, also
+// for several exec policies, which the exec backend merges into one under
+// ExecRouteID (igbackend mergeFull).
 func routeIdentity(plan Plan) string {
-	var ids []string
-	for _, p := range execPolicies(plan) {
-		ids = append(ids, string(nativeOf(p))+"/"+p.RootRole)
+	exec := execPolicies(plan)
+	if len(exec) == 0 {
+		return ""
 	}
-	return strings.Join(ids, ",")
+	return string(ExecRouteID(exec)) + "/" + exec[0].RootRole
 }
 
 func (r *igRoutes) Replace(ctx context.Context, b Binding, plan Plan) (ReplaceResult, error) {
