@@ -76,6 +76,7 @@ func TestContainerCallback_EmptyNamespaceExclusion(t *testing.T) {
 	} {
 		t.Run(tt.file, func(t *testing.T) {
 			t.Setenv("EXCLUDENAMESPACES", "")
+			t.Setenv("INCLUDENAMESPACES", "")
 			viper.Reset()
 			t.Cleanup(viper.Reset)
 			dir := t.TempDir()

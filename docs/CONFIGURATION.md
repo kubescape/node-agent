@@ -298,7 +298,7 @@ an enabled agent return.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `excludeNamespaces` | []string | `[]` | Namespaces to ignore. An empty entry, such as `[""]`, ignores containers without a Kubernetes namespace, but not the host. It works only in the file: blank entries of the environment variable are dropped |
-| `includeNamespaces` | []string | `[]` | Only monitor these namespaces. A list with only blank entries, such as `[""]` or `","`, monitors no namespace |
+| `includeNamespaces` | []string | `[]` | Only monitor these namespaces. A list with only blank entries, such as `[""]` or `","`, monitors no named namespace. An empty entry still matches containers without a Kubernetes namespace |
 | `namespaceFilterFile` | string | `""` | Optional mounted JSON file for live namespace filtering; overrides the two static namespace lists |
 | `excludeLabels` | map[string][]string | `{}` | Pod labels to exclude |
 | `excludeJsonPaths` | []string | `[]` | JSON paths to exclude from profiles |
