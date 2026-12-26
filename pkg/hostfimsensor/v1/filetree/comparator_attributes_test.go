@@ -26,6 +26,8 @@ func TestChangesOfAPathThatStays(t *testing.T) {
 		{"content of a file, same size", "shadow", func(_ *testing.T, n *FileNode) { n.Mtime = n.Mtime.Add(500 * time.Millisecond) }, []ChangeType{ChangeTypeModify}},
 		{"same size and modification time, other status change time", "shadow", func(_ *testing.T, n *FileNode) { n.Ctime = n.Ctime.Add(time.Second) }, []ChangeType{ChangeTypeModify}},
 		{"mode and status change time", "shadow", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022; n.Ctime = n.Ctime.Add(time.Second) }, []ChangeType{ChangeTypeChmod}},
+		{"hard link and status change time", "shadow", func(_ *testing.T, n *FileNode) { n.Nlink++; n.Ctime = n.Ctime.Add(time.Second) }, []ChangeType{ChangeTypeChmod}},
+		{"hard link and content of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Nlink++; n.Size++ }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
 		{"set-user-ID bit of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Mode |= uint32(os.ModeSetuid) }, []ChangeType{ChangeTypeChmod}},
 		{"file replaced by one of the same size and time", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
 		{"file replaced by one with another mode", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++; n.Mode ^= 0o022 }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
@@ -33,6 +35,7 @@ func TestChangesOfAPathThatStays(t *testing.T) {
 		{"mode of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022 }, []ChangeType{ChangeTypeChmod}},
 		{"owner of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Uid++ }, []ChangeType{ChangeTypeChmod}},
 		{"directory replaced by one with the same mode and owner", "cron.d", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
+		{"link count of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Nlink++ }, nil},
 		{"time and size of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mtime = n.Mtime.Add(time.Hour); n.Size++ }, nil},
 	}
 	for _, tt := range tests {
@@ -92,6 +95,7 @@ func TestEveryFieldOfAFileIsCompared(t *testing.T) {
 		"Mode":   func(n *FileNode) { n.Mode ^= 0o022 },
 		"Uid":    func(n *FileNode) { n.Uid++ },
 		"Gid":    func(n *FileNode) { n.Gid++ },
+		"Nlink":  func(n *FileNode) { n.Nlink++ },
 		"Mtime":  func(n *FileNode) { n.Mtime = n.Mtime.Add(time.Millisecond) },
 		"Ctime":  func(n *FileNode) { n.Ctime = n.Ctime.Add(time.Millisecond) },
 		"Inode":  func(n *FileNode) { n.Inode++ },
