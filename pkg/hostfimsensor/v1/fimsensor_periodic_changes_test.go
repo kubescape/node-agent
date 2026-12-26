@@ -227,3 +227,108 @@ func TestPeriodicDeduplicationOfAChangeBetweenTwoDirectories(t *testing.T) {
 		})
 	}
 }
+
+// A write in the time window is not reported, so it must not hide a change that is.
+func TestPeriodicDeduplicationKeepsAChangeAfterARepeatedWrite(t *testing.T) {
+	outer := HostFimPathConfig{Path: "/", OnChange: true}
+	inner := HostFimPathConfig{Path: "/etc", OnChange: true}
+	for _, tt := range []struct {
+		name  string
+		paths []HostFimPathConfig
+	}{
+		{"write first", []HostFimPathConfig{outer, inner}},
+		{"status change time first", []HostFimPathConfig{inner, outer}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hostPath := t.TempDir()
+			shadow := filepath.Join(hostPath, "etc", "shadow")
+			require.NoError(t, os.Mkdir(filepath.Join(hostPath, "etc"), 0o755))
+			require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
+			sensor, scan := periodicSensorWithCache(t, hostPath, 1000, tt.paths...)
+
+			require.NoError(t, os.WriteFile(shadow, []byte("ab"), 0o600))
+			assert.Equal(t, []string{"change /etc/shadow"}, scan(), "the first write")
+
+			require.NoError(t, os.WriteFile(shadow, []byte("abc"), 0o600))
+			require.NoError(t, sensor.createSnapshotForDirectory(inner, false))
+			hiddenWrite(t, shadow, "xyz")
+			assert.Equal(t, []string{"change /etc/shadow"}, scan(), "a repeated write and a hidden write")
+		})
+	}
+}
+
+func TestPeriodicDeduplicationKeepsAChangeDuringAScan(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		before func(t *testing.T, etc string)
+		during func(t *testing.T, etc string)
+		events []string
+	}{
+		{
+			"write after a hidden write",
+			func(t *testing.T, etc string) { hiddenWrite(t, filepath.Join(etc, "shadow"), "b") },
+			func(t *testing.T, etc string) {
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "shadow"), []byte("ab"), 0o600))
+			},
+			[]string{"change /etc/shadow", "change /etc/shadow"},
+		},
+		{
+			"permissions after a hard link",
+			func(t *testing.T, etc string) {
+				require.NoError(t, os.Link(filepath.Join(etc, "shadow"), filepath.Join(etc, "..", "link")))
+			},
+			func(t *testing.T, etc string) {
+				time.Sleep(20 * time.Millisecond)
+				require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666))
+			},
+			[]string{"chmod /etc/shadow", "chmod /etc/shadow"},
+		},
+		{
+			"new entry in a directory with other permissions",
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "ssh"), 0o777)) },
+			func(t *testing.T, etc string) {
+				time.Sleep(20 * time.Millisecond)
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "ssh", "key"), nil, 0o600))
+			},
+			[]string{"chmod /etc/ssh"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hostPath := t.TempDir()
+			etc := filepath.Join(hostPath, "etc")
+			require.NoError(t, os.MkdirAll(filepath.Join(etc, "ssh"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(etc, "shadow"), []byte("a"), 0o600))
+			paths := []HostFimPathConfig{{Path: "/etc", OnChange: true, OnChmod: true}, {Path: "/", OnChange: true, OnChmod: true}}
+			sensor, scan := periodicSensorWithCache(t, hostPath, 1000, paths...)
+			require.Empty(t, scan())
+
+			tt.before(t, etc)
+			for i, path := range paths {
+				if i == 1 {
+					tt.during(t, etc)
+				}
+				require.NoError(t, sensor.createSnapshotForDirectory(path, false))
+				snapshots := sensor.directorySnapshots[path.Path]
+				for _, change := range sensor.comparator.CompareSnapshots(snapshots.GetPreviousSnapshot(), snapshots.GetCurrentSnapshot()) {
+					sensor.reportChange(change, path)
+				}
+			}
+
+			events := []string{}
+			for _, event := range sensor.batchCollector.currentBatch {
+				events = append(events, string(event.GetEventType())+" "+event.GetPath())
+			}
+			assert.Equal(t, tt.events, events)
+		})
+	}
+}
+
+// hiddenWrite writes content of the same size and sets the old modification time again
+func hiddenWrite(t *testing.T, path, content string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	time.Sleep(20 * time.Millisecond) // the kernel clock of the status change time moves every few milliseconds
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+}

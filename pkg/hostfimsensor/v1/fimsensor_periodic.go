@@ -287,16 +287,21 @@ func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirCon
 // per time window. The scanner finds every other change only once, so that change is a duplicate
 // only if another configured directory has it in the same scan.
 func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
-	if change.Type == filetree.ChangeTypeModify {
-		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
-		// Another directory can have the same file with an older or a newer last snapshot. Then one
-		// has a write or a replaced file, and the other one only a new status change time.
-		modified := eventKey(file, event.GetEventType())
-		_, seen := h.scanEvents[modified]
-		h.scanEvents[modified] = struct{}{}
-		if change.IsWrite() {
-			return h.dedupCache.isDuplicate(file, event.GetEventType()) || seen
+	if change.Type == filetree.ChangeTypeModify || change.Type == filetree.ChangeTypeChmod {
+		node := change.NewNode
+		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), node.Device, node.Inode)
+		if change.IsWrite() && h.dedupCache.isDuplicate(file, event.GetEventType()) {
+			return true
 		}
+		// Another directory can have the same version of the file, also when it has an older or a newer
+		// last snapshot. A version from later in the scan is another change. A new entry in a directory
+		// also changes the size and the times of the directory, so these are not part of its version.
+		version := eventKey(file, event.GetEventType())
+		if !node.IsDir {
+			version += fmt.Sprintf("\x00%d:%d:%d", node.Size, node.Mtime.UnixNano(), node.Ctime.UnixNano())
+		}
+		_, seen := h.scanEvents[version]
+		h.scanEvents[version] = struct{}{}
 		return seen
 	}
 	key := eventKey(event.GetPath(), event.GetEventType())
