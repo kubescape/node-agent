@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
+	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -666,13 +667,14 @@ func (p *NetworkPlan) deepCopy() *NetworkPlan {
 		return nil
 	}
 	out := *p
-	e := &out.Egress.Policy.Egress
-	e.DefaultOrigin = clonePtr(e.DefaultOrigin)
-	e.Rules = slices.Clone(e.Rules)
-	for i := range e.Rules {
-		r := &e.Rules[i]
-		r.Origin = clonePtr(r.Origin)
-		r.CIDRs, r.Except, r.Ports = slices.Clone(r.CIDRs), slices.Clone(r.Except), slices.Clone(r.Ports)
+	for _, e := range []*netpolicy.Section{&out.Egress.Policy.Egress, &out.Egress.Policy.Listen} {
+		e.DefaultOrigin = clonePtr(e.DefaultOrigin)
+		e.Rules = slices.Clone(e.Rules)
+		for i := range e.Rules {
+			r := &e.Rules[i]
+			r.Origin = clonePtr(r.Origin)
+			r.CIDRs, r.Except, r.Ports = slices.Clone(r.CIDRs), slices.Clone(r.Except), slices.Clone(r.Ports)
+		}
 	}
 	out.Report.Degraded = slices.Clone(out.Report.Degraded)
 	out.Report.NotEnforced = slices.Clone(out.Report.NotEnforced)

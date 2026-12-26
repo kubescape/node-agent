@@ -10,14 +10,14 @@ import (
 func TestPublicationTablesStayBounded(t *testing.T) {
 	now := time.Unix(1000, 0)
 	i := &nativeNodeInstance{section: "network", revision: 1, now: func() time.Time { return now }}
-	i.remember(1, nil, nil, nil, 0)
+	i.remember(1, nil, nil, nil, nil, 0)
 	count := func() (n int) {
 		i.tables.Range(func(any, any) bool { n++; return true })
 		return n
 	}
 	for g := uint64(2); g < 202; g++ {
 		slot := uint32(g % 2)
-		i.remember(g, nil, nil, nil, slot)
+		i.remember(g, nil, nil, nil, nil, slot)
 		i.published(slot, g)
 		now = now.Add(time.Second)
 		i.collectTables()
@@ -33,7 +33,7 @@ func TestPublicationTablesStayBounded(t *testing.T) {
 		t.Fatalf("after the grace: %d tables, want the start and the two live slots", n)
 	}
 	// A verdict still in flight finds the replaced table during the grace.
-	i.remember(500, nil, nil, nil, 0)
+	i.remember(500, nil, nil, nil, nil, 0)
 	i.published(0, 500)
 	if _, ok := i.tables.Load(uint64(200)); !ok {
 		t.Fatal("a replaced table must stay for its grace")

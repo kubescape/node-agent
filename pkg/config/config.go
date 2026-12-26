@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -631,6 +633,12 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
+	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
+
+	// The default above only applies when the key is absent, not when it is set to "".
+	if httpExporter := config.Exporters.HTTPExporterConfig; httpExporter != nil && httpExporter.Method == "" {
+		httpExporter.Method = exporterconfig.DefaultMethod
+	}
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
@@ -710,6 +718,64 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
+// in the config file. Viper lowercases map keys, but Kubernetes label keys are
+// case-sensitive, so a key with an uppercase letter would match no pod.
+// It only does so when the file has excludeLabels as one object. Viper merges the
+// other forms by its own rules, so they stay as Viper decoded them.
+func (c *Config) restoreExcludeLabelKeys(path string) {
+	if len(c.ExcludeLabels) == 0 || path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var file map[string]any
+	if err := json.Unmarshal(data, &file); err != nil {
+		return
+	}
+	var written map[string]any
+	for setting, value := range file {
+		name, _, _ := strings.Cut(setting, "::")
+		if !strings.EqualFold(name, "excludeLabels") {
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok || name != setting || written != nil {
+			return
+		}
+		written = object
+	}
+	spellings := map[string]int{}
+	for key := range written {
+		spellings[strings.ToLower(key)]++
+	}
+	labels := maps.Clone(c.ExcludeLabels)
+	for key := range written {
+		delete(labels, strings.ToLower(key))
+	}
+	for key, value := range written {
+		values, ok := c.ExcludeLabels[strings.ToLower(key)]
+		if !ok {
+			continue
+		}
+		if spellings[strings.ToLower(key)] > 1 {
+			// Viper keeps one value for keys that differ only in case, so read each
+			// one on its own. An environment variable still wins over the file.
+			v := viper.NewWithOptions(viper.KeyDelimiter("::"))
+			v.AutomaticEnv()
+			v.SetDefault("excludeLabels::"+key, value)
+			values = nil
+			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+				return
+			}
+		}
+		labels[key] = values
+	}
+	c.ExcludeLabels = labels
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {

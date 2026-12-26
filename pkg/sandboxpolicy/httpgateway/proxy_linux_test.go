@@ -430,7 +430,9 @@ func (p *proxyEnv) putConn(src netip.AddrPort, orig netip.AddrPort) {
 // TestProxyOriginalDst: SO_ORIGINAL_DST is answered from the peer's conns
 // entry, else EPERM. With the default limit, redirected in-cluster traffic is
 // forwarded (the gateway reaches a ClusterIP, a pod and a node), and the
-// metadata address stays unreached.
+// metadata address stays unreached. The fixed source ports are below the
+// range that Linux takes ports from (32768 and up), or another connection
+// can hold one of them.
 func TestProxyOriginalDst(t *testing.T) {
 	p := newProxyEnv(t)
 	if err := p.redirect.SetGateway(proxyListen, netip.Addr{}); err != nil {
@@ -472,7 +474,7 @@ func TestProxyOriginalDst(t *testing.T) {
 			}
 		}
 		// A recorded connection to the metadata address: the gateway's dial is refused.
-		meta, src := netip.AddrPortFrom(metadataHost, 80), netip.MustParseAddrPort("127.0.0.1:40010")
+		meta, src := netip.AddrPortFrom(metadataHost, 80), netip.MustParseAddrPort("127.0.0.1:20010")
 		p.putConn(src, meta)
 		if got := p.role(p.sibling, "dial,"+src.String()+","+proxyListen.String()); !strings.HasPrefix(got, "dial: ") || !strings.Contains(got, eperm) {
 			t.Errorf("gateway to the metadata address: %q, want the gateway's dial refused", got)
@@ -485,20 +487,20 @@ func TestProxyOriginalDst(t *testing.T) {
 	// The key is the accepted socket's peer address and port.
 	{
 		pub := netip.AddrPortFrom(publicHost, 443)
-		src := netip.MustParseAddrPort("127.0.0.1:40001")
+		src := netip.MustParseAddrPort("127.0.0.1:20001")
 		p.putConn(src, pub)
 		if got := p.role(p.sibling, "dial,"+src.String()+","+proxyListen.String()); got != "reached "+pub.String() {
 			t.Errorf("entry for %s: %q", src, got)
 		}
-		if got := p.role(p.sibling, "dial,127.0.0.1:40002,"+proxyListen.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		if got := p.role(p.sibling, "dial,127.0.0.1:20002,"+proxyListen.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 			t.Errorf("no entry: %q, want SO_ORIGINAL_DST refused", got)
 		}
-		other := netip.MustParseAddrPort("127.0.0.1:40003")
+		other := netip.MustParseAddrPort("127.0.0.1:20003")
 		p.putConn(other, pub)
 		if got := p.role(p.sibling, "dial,"+other.String()+","+proxyOther.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 			t.Errorf("entry, but another listener port: %q, want SO_ORIGINAL_DST refused", got)
 		}
-		v6 := netip.MustParseAddrPort("127.0.0.1:40004")
+		v6 := netip.MustParseAddrPort("127.0.0.1:20004")
 		p.putConn(v6, netip.MustParseAddrPort("[2001:db8::1]:443"))
 		if got := p.role(p.sibling, "dial,"+v6.String()+","+proxyListen.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 			t.Errorf("entry with an IPv6 destination: %q, want SO_ORIGINAL_DST refused", got)
@@ -860,12 +862,12 @@ func TestProxyOrigDstDualStack(t *testing.T) {
 	}
 	p.limit()
 	p.startPassthrough("[::]:18453")
-	src := netip.MustParseAddrPort("127.0.0.1:40005")
+	src := netip.MustParseAddrPort("127.0.0.1:20005")
 	p.putConn(src, netip.AddrPortFrom(publicHost, 443))
 	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); got != "reached "+netip.AddrPortFrom(publicHost, 443).String() {
 		t.Errorf("IPv4 peer on an AF_INET6 listener: %q", got)
 	}
-	src6 := netip.MustParseAddrPort("[2001:db8::10]:40006")
+	src6 := netip.MustParseAddrPort("[2001:db8::10]:20006")
 	p.putConn(src6, netip.AddrPortFrom(public6Host, 443))
 	gw6 := netip.AddrPortFrom(node6Host, gw.Port())
 	if got := p.role(p.sibling, "dial,"+src6.String()+","+gw6.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
@@ -875,7 +877,7 @@ func TestProxyOrigDstDualStack(t *testing.T) {
 	if err := p.redirect.SetGateway(netip.AddrPortFrom(gw.Addr(), 18454), node6Host); err != nil {
 		t.Fatal(err)
 	}
-	src6b := netip.MustParseAddrPort("[2001:db8::10]:40007")
+	src6b := netip.MustParseAddrPort("[2001:db8::10]:20007")
 	p.putConn(src6b, netip.AddrPortFrom(public6Host, 443))
 	if got := p.role(p.sibling, "dial,"+src6b.String()+",[2001:db8::10]:18454"); got != "reached "+netip.AddrPortFrom(public6Host, 443).String() {
 		t.Errorf("IPv6 peer asked at SOL_IPV6: %q", got)
@@ -1272,12 +1274,12 @@ func TestProxyOrigDstOnlyOnTheGatewayAddress(t *testing.T) {
 	p.limit()
 	p.startPassthrough("0.0.0.0:18455")
 	pub := netip.AddrPortFrom(publicHost, 443)
-	src := netip.MustParseAddrPort("127.0.0.1:40011")
+	src := netip.MustParseAddrPort("127.0.0.1:20011")
 	p.putConn(src, pub)
 	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); got != "reached "+pub.String() {
 		t.Errorf("on the gateway address: %q", got)
 	}
-	other := netip.MustParseAddrPort("127.0.0.1:40012")
+	other := netip.MustParseAddrPort("127.0.0.1:20012")
 	p.putConn(other, pub)
 	if got := p.role(p.sibling, "dial,"+other.String()+",127.0.0.1:18455"); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 		t.Errorf("on another local address: %q, want SO_ORIGINAL_DST refused", got)
@@ -1332,11 +1334,11 @@ func TestProxyOrigDstDrainingListener(t *testing.T) {
 		t.Errorf("no draining port: %q, want SO_ORIGINAL_DST refused", got)
 	}
 	// A destination that is the draining listener itself would loop: refused.
-	p.putConn(netip.MustParseAddrPort("127.0.0.1:40025"), proxyListen)
+	p.putConn(netip.MustParseAddrPort("127.0.0.1:20025"), proxyListen)
 	if err := p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0, proxyListen.Port()); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.role(p.sibling, "dial,127.0.0.1:40025,"+proxyOther.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+	if got := p.role(p.sibling, "dial,127.0.0.1:20025,"+proxyOther.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 		t.Errorf("destination is the draining listener: %q, want SO_ORIGINAL_DST refused", got)
 	}
 }

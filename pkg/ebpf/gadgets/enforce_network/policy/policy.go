@@ -33,9 +33,14 @@ type Policy struct {
 	// mode take it.
 	Mode   string  `yaml:"mode" json:"mode"`
 	Egress Section `yaml:"egress" json:"egress"`
+	// Listen judges the local address of a bind (UDP, a chosen port), a
+	// listen and an accept. An absent section (default "") allows and has
+	// no rules.
+	Listen Section `yaml:"listen,omitempty" json:"listen,omitempty"`
 }
 
-// Section holds the rules of one direction (egress: connect and send).
+// Section holds the rules of one direction (egress: connect and send, the
+// destination; listen: bind, listen and accept, the local address and port).
 type Section struct {
 	Default string `yaml:"default" json:"default"`
 	// DefaultMode is the mode of the default (audit or enforce); empty takes
@@ -59,7 +64,8 @@ type Rule struct {
 	// Except lifts this deny rule for prefixes inside its CIDRs. The other
 	// rules and the default still apply there.
 	Except []string `yaml:"except,omitempty" json:"except,omitempty"`
-	// Ports are destination port ranges; none means every port.
+	// Ports are destination port ranges (egress) or local port ranges
+	// (listen); none means every port.
 	Ports []PortRange `yaml:"ports,omitempty" json:"ports,omitempty"`
 	// Proto is tcp, udp or any (the default).
 	Proto string `yaml:"proto,omitempty" json:"proto,omitempty"`
@@ -107,27 +113,40 @@ func (d Document) Validate() error {
 	if p.Mode != "off" && !validMode(p.Mode, false) {
 		return fmt.Errorf("policy mode must be audit, enforce or off")
 	}
-	s := p.Egress
-	if !validAction(s.Default) {
+	if !validAction(p.Egress.Default) {
 		return fmt.Errorf("egress default must be allow or deny")
 	}
-	if !validMode(s.DefaultMode, true) {
-		return fmt.Errorf("egress defaultMode must be audit or enforce")
+	if p.Listen.Default == "" && (p.Listen.DefaultMode != "" || p.Listen.DefaultOrigin != nil || len(p.Listen.Rules) > 0) {
+		return fmt.Errorf("a listen section needs a default")
 	}
-	if p.Mode == "off" && len(s.Rules) > 0 {
-		return fmt.Errorf("an off policy cannot carry rules")
+	if p.Listen.Default != "" && !validAction(p.Listen.Default) {
+		return fmt.Errorf("listen default must be allow or deny")
 	}
-	if len(s.Rules) > MaxRules {
-		return fmt.Errorf("too many egress rules (max %d)", MaxRules)
-	}
+	// Rule names are unique over both directions: events name the rule
+	// only.
 	names := map[string]bool{}
-	for _, r := range s.Rules {
-		if strings.TrimSpace(r.Name) == "" || names[r.Name] {
-			return fmt.Errorf("rule names must be unique and non-empty")
+	for _, dir := range []struct {
+		name string
+		s    Section
+	}{{"egress", p.Egress}, {"listen", p.Listen}} {
+		s := dir.s
+		if !validMode(s.DefaultMode, true) {
+			return fmt.Errorf("%s defaultMode must be audit or enforce", dir.name)
 		}
-		names[r.Name] = true
-		if err := r.validate(); err != nil {
-			return fmt.Errorf("rule %q: %w", r.Name, err)
+		if p.Mode == "off" && len(s.Rules) > 0 {
+			return fmt.Errorf("an off policy cannot carry rules")
+		}
+		if len(s.Rules) > MaxRules {
+			return fmt.Errorf("too many %s rules (max %d)", dir.name, MaxRules)
+		}
+		for _, r := range s.Rules {
+			if strings.TrimSpace(r.Name) == "" || names[r.Name] {
+				return fmt.Errorf("rule names must be unique and non-empty")
+			}
+			names[r.Name] = true
+			if err := r.validate(); err != nil {
+				return fmt.Errorf("rule %q: %w", r.Name, err)
+			}
 		}
 	}
 	return nil

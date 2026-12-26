@@ -25,7 +25,7 @@ var (
 		"path_unlink", "path_rmdir", "path_rename", "path_chmod", "path_chown", "inode_setxattr", "inode_set_acl",
 		"root_barrier", "fault", "inode_setattr", "inode_removexattr", "inode_remove_acl", "ptrace", "ptrace_traceme"}
 	fileAccessNames = []string{"read", "write", "create", "delete", "rename", "chmod", "move_source", "new_name"}
-	netHookNames    = []string{"socket_connect", "socket_sendmsg", "fault"}
+	netHookNames    = []string{"socket_connect", "socket_sendmsg", "fault", "socket_bind", "socket_listen", "socket_accept"}
 	capabilityNames = func() map[uint32]string {
 		names := make(map[uint32]string, len(privpolicy.Capabilities))
 		for name, n := range privpolicy.Capabilities {
