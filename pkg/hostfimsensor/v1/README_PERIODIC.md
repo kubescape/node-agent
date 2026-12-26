@@ -121,9 +121,14 @@ defer sensor.Stop()
 The periodic scanner detects the following types of changes:
 
 - **Create**: New files or directories
-- **Modify**: Changes to file content, permissions, or metadata
+- **Modify**: Changes to the content of a file, and a file or directory that is replaced by another one
+- **Chmod**: Changes to the permissions, the owner or the group of a file or directory
 - **Delete**: Removed files or directories
 - **Move**: Files that appear to have been moved (based on size and timestamp heuristics)
+
+If the content and the permissions or the owner change between two scans, both a modify and a chmod event are reported. A file that is moved or renamed and also gets other permissions or another owner is reported as moved or renamed and as chmod. If the file is also written, it can be reported as deleted and created.
+
+Deduplication reports repeated writes to the same file once per time window. A file that replaces it is another file. All other changes are reported each time. If two configured directories contain the same path, a change that both see in one scan is reported once.
 
 ### Event Data
 
@@ -151,9 +156,9 @@ Each FIM event includes:
 
 ### Error Handling
 
-- **Snapshot Limits**: If snapshot exceeds `MaxSnapshotNodes`, current snapshot is cleared and error is logged
-- **Scan Failures**: Failed scans are logged and retried on the next cycle
-- **File Access**: Files that cannot be accessed are logged and skipped
+- **First Scan**: The sensor does not start if it cannot read a path in a configured directory. A path that does not exist is not an error. Use `ExcludePatterns` for a path that node-agent cannot read
+- **Later Scans**: A path that cannot be read keeps its last known state and a warning is logged. The other paths are compared as usual
+- **Snapshot Limits**: If a snapshot exceeds `MaxSnapshotNodes`, an error is logged and the directory is not compared. The next scan compares with the last snapshot that was accepted
 
 ## Comparison with Real-time Backends
 
@@ -187,7 +192,7 @@ Each FIM event includes:
 ### Log Messages
 
 - **"Snapshot exceeds maximum node limit"**: Increase `MaxSnapshotNodes` or reduce scan scope
-- **"Could not stat file, skipping"**: Normal for inaccessible files, check permissions if unexpected
+- **"FIM cannot read some paths and keeps their last known state"**: Check the permissions of node-agent for the path in the message
 - **"File too large, skipping"**: File exceeds `MaxFileSize`, adjust if needed
 
 ## Future Enhancements

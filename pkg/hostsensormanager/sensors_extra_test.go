@@ -122,6 +122,11 @@ func TestProcessDetailsAndEtcdHelpers(t *testing.T) {
 	_, ok = p.GetArg("--missing")
 	assert.False(t, ok)
 
+	repeated := ProcessDetails{CmdLine: []string{"etcd", "--data-dir", "--data-dir=/active"}}
+	val, ok = repeated.GetArg("--data-dir")
+	assert.True(t, ok)
+	assert.Equal(t, "--data-dir=/active", val)
+
 	flagVal, ok := etcdFlag(&p, "name")
 	assert.True(t, ok)
 	assert.Equal(t, "etcd-0", flagVal)
