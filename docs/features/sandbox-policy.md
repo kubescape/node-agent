@@ -4504,8 +4504,9 @@ is not a required check yet.
 Each kernel is a `ghcr.io/inspektor-gadget/ci-kernels` image pinned by
 digest, booted with vimto (v0.4.0), one VM per suite. `scripts/kernel-tests/build.sh`
 builds the three gadget images, exports them, compiles the test binaries
-(`go test -c`) and the static file test helper
-(`pkg/ebpf/gadgets/enforce_file/runtime/testdata/file-helper.c`).
+(`go test -c`) and the static file test helpers
+(`file-helper.c` and `memread.c` in
+`pkg/ebpf/gadgets/enforce_file/runtime/testdata/`).
 `scripts/kernel-tests/vm-run.sh` runs one suite in the VM:
 
 - It mounts cgroup v2 and a tmpfs on `/dev/shm`, then moves into a mount

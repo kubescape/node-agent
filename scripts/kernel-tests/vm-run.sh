@@ -64,7 +64,7 @@ file | file-default-caps)
 	ids=("$(docker run -d "${caps[@]}")" "$(docker run -d)")
 	env FILE_KERNEL_TEST=1 FILE_IMAGE_ARCHIVE="$dir/file.tar" FILE_IMAGE="enforce_file:$tag" \
 		FILE_CONTAINER_ID="${ids[0]}" FILE_CGROUP_PATH="/kernel-test/${ids[0]}" \
-		FILE_OTHER_CONTAINER_ID="${ids[1]}" FILE_HELPER_BINARY="$dir/file-helper" \
+		FILE_OTHER_CONTAINER_ID="${ids[1]}" FILE_HELPER_BINARY="$dir/file-helper" FILE_MEMORY_HELPER="$dir/memread" \
 		"$dir/file.test" -test.v -test.count=1 -test.timeout=10m "${sel[@]}" "$@" ;;
 privilege)
 	# Excluded: TestTaskAllocCoexistence needs a container whose /bin/sh is
