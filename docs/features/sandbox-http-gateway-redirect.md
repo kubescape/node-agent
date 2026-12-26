@@ -1012,6 +1012,22 @@ lists nothing. A probe that finds the gateway unlimited asks for a reconcile,
 at most once per reconcile interval, and a new gateway pod is seen at the next
 reconcile (one runs on every pod change).
 
+One exception: the kubelet makes a new pod's cgroup a moment after the pod is
+listed on the node. A gateway pod with no container started yet (none running,
+terminated or restarted) whose cgroup does not exist yet holds no process, so
+it does not count the gateway as down. The reconcile skips it, and each probe
+checks for its cgroup and attaches the limit as soon as it exists, before it
+answers. A probe attaches only for the latest reconcile: a probe that read an
+older result does not attach to a pod that a later reconcile dropped (for
+example, a pod that no longer matches the selector). It still counts such a
+pod as limited while the pod has all the programs, so it does not report a
+limited gateway as down. Without this exception, a probe in that moment of a blue/green handoff
+failed the node open for `HealthyFor`, while the old pod still served; the
+recovery then closed the streams opened direct meanwhile. The handoff does not
+move to such a pod until its limit is attached. A missing cgroup of a pod with
+a started container is still an error, so a wrong cgroup path is never
+skipped.
+
 The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
 `openat2`, and the socket kill needs 6.5. These are technical limits: sandbox
 policies are supported on Linux 6.12 or later (see
