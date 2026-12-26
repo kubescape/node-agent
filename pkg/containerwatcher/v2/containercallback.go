@@ -10,6 +10,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/utils-k8s-go/wlid"
 	"github.com/cenkalti/backoff"
+	lru "github.com/hashicorp/golang-lru/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -18,6 +19,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/node-agent/pkg/hostidentity"
 	"github.com/kubescape/node-agent/pkg/objectcache"
+	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
@@ -42,6 +44,11 @@ func (cw *ContainerWatcher) resolveHostID() (string, error) {
 	return hostID, nil
 }
 
+// A late removal callback must finish before a re-admission rebuilds shared data.
+func (cw *ContainerWatcher) orderedLifecycle() bool {
+	return cw.cfg.NamespaceFilterFile != "" || cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings
+}
+
 // containerCallback handles container events synchronously
 func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEvent) {
 	logger.L().Debug("ContainerWatcher.containerCallback - received container event", helpers.String("event", fmt.Sprintf("%+v", notif)), helpers.String("container", fmt.Sprintf("%+v", notif.Container)))
@@ -64,6 +71,26 @@ func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEv
 		cw.removeContainer(notif.Container)
 		return
 	}
+	// The collection publishes removal before deleting its lookup. Retire
+	// the instance synchronously so a late EOL cannot put it back.
+	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+		cw.bindingMu.Lock()
+		switch notif.Type {
+		case containercollection.EventTypeAddContainer:
+			if cw.activeInstances == nil {
+				cw.activeInstances = make(map[*containercollection.Container]struct{})
+			}
+			cw.activeInstances[notif.Container] = struct{}{}
+		case containercollection.EventTypeRemoveContainer:
+			delete(cw.activeInstances, notif.Container)
+			podID := utils.CreateK8sPodID(notif.Container.K8s.Namespace, notif.Container.K8s.PodName)
+			delete(cw.deferredEOL[podID], notif.Container)
+			if len(cw.deferredEOL[podID]) == 0 {
+				delete(cw.deferredEOL, podID)
+			}
+		}
+		cw.bindingMu.Unlock()
+	}
 	// scale up the pool size if needed pkg/config/config.go:66
 	logger.L().Info("ContainerWatcher.containerCallback - processing container",
 		helpers.String("containerID", notif.Container.Runtime.ContainerID),
@@ -71,7 +98,7 @@ func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEv
 		helpers.String("podName", notif.Container.K8s.PodName),
 		helpers.Int("callbackCount", len(cw.callbacks)))
 	for i, callback := range cw.callbacks {
-		if cw.cfg.NamespaceFilterFile != "" {
+		if cw.orderedLifecycle() {
 			// Preserve add/remove/re-add order for each receiver. Different
 			// receivers run independently: one may wait for another's metadata.
 			key := fmt.Sprintf("%d/%s", i, notif.Container.Runtime.ContainerID)
@@ -121,7 +148,7 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 		}
 
 		// Set shared watched container data
-		if cw.cfg.NamespaceFilterFile != "" {
+		if cw.orderedLifecycle() {
 			// The per-receiver lifecycle queue orders this write before removal,
 			// preventing an old async lookup from resurrecting deleted metadata.
 			cw.setSharedWatchedContainerData(notif.Container)
@@ -145,8 +172,8 @@ func (cw *ContainerWatcher) setSharedWatchedContainerData(container *containerco
 	// don't start monitoring until we have the instanceID - need to retry until the Pod is updated
 	var sharedWatchedContainerData *objectcache.WatchedContainerData
 	err := backoff.Retry(func() error {
-		if cw.cfg.NamespaceFilterFile != "" &&
-			(cw.ctx.Err() != nil || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
+		if cw.orderedLifecycle() &&
+			(cw.ctx != nil && cw.ctx.Err() != nil || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
 				cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels)) {
 			return backoff.Permanent(fmt.Errorf("container no longer monitored"))
 		}
@@ -322,8 +349,18 @@ func (cw *ContainerWatcher) getSharedWatchedContainerData(container *containerco
 
 // unregisterContainer unregisters a container from monitoring
 func (cw *ContainerWatcher) unregisterContainer(container *containercollection.Container) {
+	cw.unregisterIfUnbound(container, nil)
+}
+
+func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		return
+	}
 	k8sPodID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
 
+	var removeIfUnbound func(string, func()) bool
 	// When runtime detection is enabled, we need to determine if the container should continue to be monitored.
 	// ruleManagedPods tracks pods that have active rule bindings. However, when there are no rule bindings at all,
 	// ruleManagedPods will be empty, and we should still keep containers monitored for potential future rules.
@@ -341,7 +378,18 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 			return
 		}
 		// If the pod is currently in ruleManagedPods, it should still be monitored
+		rebound := removal != nil && removal.StillBound != nil && removal.StillBound()
+		cw.bindingMu.Lock()
+		initialized := cw.ruleBindingsInitialized
+		removeIfUnbound = cw.removeIfUnbound
+		// A rebind can commit while waiting for admission or removing a
+		// sibling. Restore membership before deferring this instance again.
+		if rebound {
+			cw.ruleManagedPods.Add(k8sPodID)
+		}
 		if cw.ruleManagedPods.Contains(k8sPodID) {
+			cw.deferEOLLocked(k8sPodID, container)
+			cw.bindingMu.Unlock()
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (in ruleManagedPods)",
 				helpers.String("container ID", container.Runtime.ContainerID),
 				helpers.String("namespace", container.K8s.Namespace), helpers.String("PodName", container.K8s.PodName), helpers.String("ContainerName", container.K8s.ContainerName),
@@ -350,7 +398,8 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 		}
 		// If rule bindings haven't been initialized yet, we should keep monitoring all containers
 		// because we don't know yet which pods will have matching rules
-		if !cw.ruleBindingsInitialized {
+		cw.bindingMu.Unlock()
+		if !initialized {
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (rule bindings not initialized yet)",
 				helpers.String("container ID", container.Runtime.ContainerID),
 				helpers.String("namespace", container.K8s.Namespace), helpers.String("PodName", container.K8s.PodName), helpers.String("ContainerName", container.K8s.ContainerName),
@@ -361,7 +410,43 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
-	cw.removeContainer(container)
+	remove := func() {
+		if cw.cfg.EnableRuntimeDetection {
+			// A removed instance may exit without any further callback.
+			// Eviction conservatively lets a later admission profile to EOL.
+			if cw.removedAfterEOL == nil {
+				const maxRemovedContainers = 4096
+				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+			}
+			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
+		}
+		cw.removeContainer(container)
+	}
+	if removeIfUnbound != nil {
+		// A rebind can commit after the optimistic check. Serialize the
+		// final decision and removal without holding bindingMu across
+		// the synchronous collection callback.
+		if !removeIfUnbound(k8sPodID, remove) {
+			cw.bindingMu.Lock()
+			cw.ruleManagedPods.Add(k8sPodID)
+			cw.deferEOLLocked(k8sPodID, container)
+			cw.bindingMu.Unlock()
+		}
+		return
+	}
+	remove()
+}
+
+func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {
+	if _, active := cw.activeInstances[container]; active {
+		if cw.deferredEOL == nil {
+			cw.deferredEOL = make(map[string]map[*containercollection.Container]struct{})
+		}
+		if cw.deferredEOL[k8sPodID] == nil {
+			cw.deferredEOL[k8sPodID] = make(map[*containercollection.Container]struct{})
+		}
+		cw.deferredEOL[k8sPodID][container] = struct{}{}
+	}
 }
 
 // removeContainer removes a container from monitoring unconditionally, releasing

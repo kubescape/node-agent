@@ -121,17 +121,27 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 		if utils.IsHostContainer(container) || !previous.SkipNamespace(container.K8s.Namespace) || cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels) {
 			continue
 		}
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
-			continue
-		}
-		cw.lateAdmissions.Store(container, struct{}{})
-		cw.containerCollection.AddContainer(container)
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
-			cw.lateAdmissions.Delete(container)
-		}
+		cw.admitRunningContainer(container)
 		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == nil {
 			err = fmt.Errorf("container %s could not be admitted; retrying discovery", container.Runtime.ContainerID)
 		}
 	}
 	return err
+}
+
+// admitRunningContainer reports whether this admission restored a runtime
+// instance that the watcher previously removed at the end of profiling.
+func (cw *ContainerWatcher) admitRunningContainer(container *containercollection.Container) bool {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
+		return false
+	}
+	cw.lateAdmissions.Store(container, struct{}{})
+	cw.containerCollection.AddContainer(container)
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		cw.lateAdmissions.Delete(container)
+		return false
+	}
+	return cw.removedAfterEOL != nil && cw.removedAfterEOL.Remove(container.Runtime.ContainerID)
 }

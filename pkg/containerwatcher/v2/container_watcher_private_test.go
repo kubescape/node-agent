@@ -271,20 +271,11 @@ func TestUnregisterContainer(t *testing.T) {
 				}
 			}
 
-			c := &containercollection.Container{
-				Runtime: containercollection.RuntimeMetadata{
-					BasicRuntimeMetadata: types.BasicRuntimeMetadata{
-						ContainerID: tt.unregisterContainer,
-					},
-				},
-				K8s: containercollection.K8sMetadata{
-					BasicK8sMetadata: types.BasicK8sMetadata{
-						PodName:   tt.unregisterContainersPod,
-						Namespace: "test",
-					},
-				},
+			c := ncw.containerCollection.GetContainer(tt.unregisterContainer)
+			if !assert.NotNil(t, c) {
+				return
 			}
-
+			assert.Equal(t, tt.unregisterContainersPod, c.K8s.PodName)
 			ncw.unregisterContainer(c)
 
 			var s []string
