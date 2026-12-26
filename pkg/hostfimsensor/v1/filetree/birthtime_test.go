@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // A new directory can have the inode, the size and the modification time of a deleted one.
@@ -33,23 +34,45 @@ func TestDirectoryWithAReusedInode(t *testing.T) {
 func TestBirthTimeStaysWithTheDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a")
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	inode := func(path string) uint64 {
-		tree, err := NewSnapshotManager(10, SnapshotConfig{MaxScanDepth: 1}).CreateSnapshot(path)
+	readBirthTime := func(path string) time.Time {
+		handle, err := os.Open(path)
 		require.NoError(t, err)
-		return tree.GetRoot().Inode
+		defer func() { assert.NoError(t, handle.Close()) }()
+		return birthTime(handle)
 	}
-	first := birthTime(dir, inode(dir))
+	first := readBirthTime(dir)
 	if first.IsZero() {
 		t.Skip("the filesystem of the test directory has no birth time")
 	}
-	assert.True(t, birthTime(dir, inode(dir)+1).IsZero(), "another inode")
-
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "entry"), nil, 0o600))
 	require.NoError(t, os.Chtimes(dir, time.Unix(1, 0), time.Unix(1, 0)))
 	require.NoError(t, os.Rename(dir, dir+".old"))
-	assert.True(t, first.Equal(birthTime(dir+".old", inode(dir+".old"))))
+	assert.True(t, first.Equal(readBirthTime(dir+".old")))
 
 	require.NoError(t, os.RemoveAll(dir+".old"))
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	assert.False(t, first.Equal(birthTime(dir, inode(dir))))
+	// Different objects may have equal birth times on filesystems with
+	// coarse timestamp resolution, so equality is not an identity proof.
+	assert.False(t, readBirthTime(dir).IsZero())
+}
+
+func TestBirthTimeStaysWithOpenedSnapshotObject(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "directory")
+	require.NoError(t, os.Mkdir(path, 0700))
+	handle, err := os.OpenFile(path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, handle.Close()) }()
+	first := birthTime(handle)
+	if first.IsZero() {
+		t.Skip("the filesystem of the test directory has no birth time")
+	}
+
+	// Replace the sampled path with a symlink before collecting birth time.
+	// The snapshot must continue to describe the opened directory.
+	require.NoError(t, os.Rename(path, filepath.Join(root, "moved")))
+	other := filepath.Join(root, "other")
+	require.NoError(t, os.Mkdir(other, 0700))
+	require.NoError(t, os.Symlink(other, path))
+	require.Equal(t, first, birthTime(handle))
 }

@@ -378,7 +378,7 @@ func (tc *TreeComparator) populateEventMetadata(event *fimtypes.FimEventImpl, no
 func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
 	filePath := node.Path
 	// the file can have become a pipe after the scan
-	file, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := openSnapshotHash(node)
 	if err != nil {
 		logger.L().Debug("Could not open file for hashing",
 			helpers.String("path", filePath),
@@ -406,6 +406,15 @@ func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
 		return ""
 	}
 
+	// A writer may have modified the open file during the read.
+	info, err = file.Stat()
+	if err != nil || info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+		return ""
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !time.Unix(stat.Ctim.Unix()).Equal(node.hashCtime) {
+		return ""
+	}
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
 
