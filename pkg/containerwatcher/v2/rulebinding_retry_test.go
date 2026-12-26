@@ -207,6 +207,22 @@ func testRuleBindingRetry(t *testing.T, deleted, rebind, duringRemoval bool) {
 	assert.Empty(t, drain(), "replaying an unbound state must not announce removal again")
 	assert.False(t, cw.ruleManagedPods.Contains("default/web"))
 	assert.False(t, isMonitoring(), "one EOL must suffice after removal is confirmed")
+	if !deleted && !rebind {
+		// The cache can commit an Added for another pod before the watcher
+		// receives it. EOL must consult that pod's binding, not the last event.
+		ns.Labels = map[string]string{"team": "test"}
+		_, err := api.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		next := pod.DeepCopy()
+		next.Name, next.UID = "other", "other"
+		running := makeTestContainer("next", "default", "other", "app", 1)
+		cw.containerCollection.AddContainer(running)
+		cache.AddHandler(t.Context(), next)
+		require.Len(t, cache.ListRulesForPod("default", "other"), 1)
+		cw.unregisterContainer(running)
+		require.Same(t, running, cw.containerCollection.GetContainer("next"), "EOL raced a queued Added")
+		require.Len(t, drain(), 1)
+	}
 	if deleted {
 		c.Runtime.ContainerID = "recreated"
 		cw.containerCollection.AddContainer(c)

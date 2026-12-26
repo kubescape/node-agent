@@ -49,23 +49,12 @@ func (cw *ContainerWatcher) runningContainersForNamespace(ctx context.Context, p
 			continue
 		}
 		if client == nil {
-			if cw.runtime == nil {
-				return nil, fmt.Errorf("namespace discovery requires a container runtime")
-			}
-			client, err = containerutils.NewContainerRuntimeClient(cw.runtime)
+			var closeClient func()
+			client, closeClient, err = cw.discoveryRuntime(ctx)
 			if err != nil {
 				return nil, err
 			}
-			// Kubernetes uses CRI. Do not claim cancellation for an alternative
-			// implementation whose Close does not interrupt pending requests.
-			if _, ok := client.(*cri.CRIClient); !ok {
-				client.Close()
-				return nil, fmt.Errorf("namespace discovery requires a CRI runtime client")
-			}
-			var closeOnce sync.Once
-			closeClient := func() { closeOnce.Do(func() { _ = client.Close() }) }
-			stop := context.AfterFunc(ctx, closeClient)
-			defer func() { stop(); closeClient() }()
+			defer closeClient()
 		}
 		discovered, err := runningNamespacePodContainers(ctx, client, pod)
 		containers = append(containers, discovered...)
@@ -77,6 +66,26 @@ func (cw *ContainerWatcher) runningContainersForNamespace(ctx context.Context, p
 		}
 	}
 	return containers, errors.Join(discoveryErrors...)
+}
+
+// Each discovery owns its connection so cancellation interrupts even the
+// runtime client's context.Background RPCs, including sandbox lookups.
+func (cw *ContainerWatcher) discoveryRuntime(ctx context.Context) (runtimeclient.ContainerRuntimeClient, func(), error) {
+	if cw.runtime == nil {
+		return nil, nil, fmt.Errorf("container discovery requires a runtime")
+	}
+	client, err := containerutils.NewContainerRuntimeClient(cw.runtime)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, ok := client.(*cri.CRIClient); !ok {
+		_ = client.Close()
+		return nil, nil, fmt.Errorf("container discovery requires a CRI runtime client")
+	}
+	var closeOnce sync.Once
+	closeClient := func() { closeOnce.Do(func() { _ = client.Close() }) }
+	stop := context.AfterFunc(ctx, closeClient)
+	return client, func() { stop(); closeClient() }, nil
 }
 
 // Build the same runtime/Kubernetes metadata as IG's GetRunningContainers,
@@ -95,6 +104,9 @@ func runningNamespacePodContainers(ctx context.Context, client runtimeclient.Con
 			details, err := client.GetContainerDetails(status.ContainerID)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("container %s: %w", status.ContainerID, err))
+				continue
+			}
+			if details.Runtime.State == runtimeclient.StateExited {
 				continue
 			}
 			if details.Pid <= 0 || uint64(details.Pid) > math.MaxUint32 {

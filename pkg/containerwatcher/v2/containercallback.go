@@ -43,6 +43,11 @@ func (cw *ContainerWatcher) resolveHostID() (string, error) {
 	return hostID, nil
 }
 
+// A late removal callback must finish before a re-admission rebuilds shared data.
+func (cw *ContainerWatcher) orderedLifecycle() bool {
+	return cw.cfg.NamespaceFilterFile != "" || cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings
+}
+
 // containerCallback handles container events synchronously
 func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEvent) {
 	logger.L().Debug("ContainerWatcher.containerCallback - received container event", helpers.String("event", fmt.Sprintf("%+v", notif)), helpers.String("container", fmt.Sprintf("%+v", notif.Container)))
@@ -92,7 +97,7 @@ func (cw *ContainerWatcher) containerCallback(notif containercollection.PubSubEv
 		helpers.String("podName", notif.Container.K8s.PodName),
 		helpers.Int("callbackCount", len(cw.callbacks)))
 	for i, callback := range cw.callbacks {
-		if cw.cfg.NamespaceFilterFile != "" {
+		if cw.orderedLifecycle() {
 			// Preserve add/remove/re-add order for each receiver. Different
 			// receivers run independently: one may wait for another's metadata.
 			key := fmt.Sprintf("%d/%s", i, notif.Container.Runtime.ContainerID)
@@ -142,7 +147,7 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 		}
 
 		// Set shared watched container data
-		if cw.cfg.NamespaceFilterFile != "" {
+		if cw.orderedLifecycle() {
 			// The per-receiver lifecycle queue orders this write before removal,
 			// preventing an old async lookup from resurrecting deleted metadata.
 			cw.setSharedWatchedContainerData(notif.Container)
@@ -166,8 +171,8 @@ func (cw *ContainerWatcher) setSharedWatchedContainerData(container *containerco
 	// don't start monitoring until we have the instanceID - need to retry until the Pod is updated
 	var sharedWatchedContainerData *objectcache.WatchedContainerData
 	err := backoff.Retry(func() error {
-		if cw.cfg.NamespaceFilterFile != "" &&
-			(cw.ctx.Err() != nil || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
+		if cw.orderedLifecycle() &&
+			(cw.ctx != nil && cw.ctx.Err() != nil || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
 				cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels)) {
 			return backoff.Permanent(fmt.Errorf("container no longer monitored"))
 		}
@@ -354,6 +359,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 	}
 	k8sPodID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
 
+	var removeIfUnbound func(string, func()) bool
 	// When runtime detection is enabled, we need to determine if the container should continue to be monitored.
 	// ruleManagedPods tracks pods that have active rule bindings. However, when there are no rule bindings at all,
 	// ruleManagedPods will be empty, and we should still keep containers monitored for potential future rules.
@@ -374,6 +380,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		rebound := removal != nil && removal.StillBound != nil && removal.StillBound()
 		cw.bindingMu.Lock()
 		initialized := cw.ruleBindingsInitialized
+		removeIfUnbound = cw.removeIfUnbound
 		// A rebind can commit while waiting for admission or removing a
 		// sibling. Restore membership before deferring this instance again.
 		if rebound {
@@ -402,11 +409,11 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
-	if removal != nil && removal.RemoveIfUnbound != nil {
+	if removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
 		// the synchronous collection callback.
-		if !removal.RemoveIfUnbound(func() { cw.removeContainer(container) }) {
+		if !removeIfUnbound(k8sPodID, func() { cw.removeContainer(container) }) {
 			cw.bindingMu.Lock()
 			cw.ruleManagedPods.Add(k8sPodID)
 			cw.deferEOLLocked(k8sPodID, container)

@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"k8s.io/client-go/util/workqueue"
 )
 
 // prepareHostFilesystems mounts bpffs, debugfs and tracefs when they are not
@@ -143,7 +144,11 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}
 
 	// Start monitoring for rule bindings notifications
-	go cw.startRunningContainers()
+	cw.bindingWatchDone = make(chan struct{})
+	go func() {
+		defer close(cw.bindingWatchDone)
+		cw.startRunningContainers()
+	}()
 
 	return nil
 }
@@ -158,8 +163,34 @@ func (cw *ContainerWatcher) StopContainerCollection() {
 
 // startRunningContainers monitors for rule binding notifications
 func (cw *ContainerWatcher) startRunningContainers() {
-	for n := range *cw.ruleBindingPodNotify {
-		cw.addRunningContainers(&n)
+	var queue workqueue.TypedRateLimitingInterface[boundPod]
+	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+		queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
+		ctx, cancel := context.WithCancel(cw.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cw.restoreBoundPods(ctx, queue)
+		}()
+		defer func() {
+			cancel()
+			queue.ShutDown()
+			<-done
+		}()
+	}
+	for {
+		select {
+		case <-cw.ctx.Done():
+			return
+		case n, ok := <-*cw.ruleBindingPodNotify:
+			if !ok {
+				return
+			}
+			cw.addRunningContainers(&n)
+			if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
+				queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+			}
+		}
 	}
 }
 
@@ -173,6 +204,9 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	// Mark that we've received at least one rule binding notification
 	cw.bindingMu.Lock()
 	cw.ruleBindingsInitialized = true
+	if notf.RemoveIfUnbound != nil {
+		cw.removeIfUnbound = notf.RemoveIfUnbound
+	}
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.

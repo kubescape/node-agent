@@ -55,6 +55,7 @@ type ContainerWatcher struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	namespaceFilterDone chan struct{}
+	bindingWatchDone    chan struct{}
 	lateAdmissions      sync.Map // keyed by container pointer to distinguish readmissions
 	clusterName         string
 	agentStartTime      time.Time
@@ -131,6 +132,7 @@ type ContainerWatcher struct {
 	activeInstances         map[*containercollection.Container]struct{}
 	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
+	removeIfUnbound         func(podID string, remove func()) bool
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
 	metrics                 metricsmanager.MetricsManager
 	ruleBindingPodNotify    *chan rulebindingmanager.RuleBindingNotify
@@ -558,6 +560,10 @@ func (cw *ContainerWatcher) Stop() {
 	// Finish reload/reconciliation before closing the container collection.
 	if cw.namespaceFilterDone != nil {
 		<-cw.namespaceFilterDone
+	}
+
+	if cw.bindingWatchDone != nil {
+		<-cw.bindingWatchDone
 	}
 
 	// Stop container manager

@@ -90,21 +90,15 @@ func (c *RBCache) processNotifications() {
 	for pn := range c.notificationQueue {
 		for _, n := range pn.notifiers {
 			for _, event := range pn.events {
+				// The watcher also needs this guard for an ordinary EOL
+				// while another pod's Added is still in the queue.
+				event.RemoveIfUnbound = c.removeIfUnbound
 				if event.Action == rulebindingmanager.Removed {
 					id := uniqueName(&event.Pod)
 					event.StillBound = func() bool {
 						c.mutex.Lock()
 						defer c.mutex.Unlock()
 						return c.retainPodLocked(id)
-					}
-					event.RemoveIfUnbound = func(remove func()) bool {
-						c.mutex.Lock()
-						defer c.mutex.Unlock()
-						if c.retainPodLocked(id) {
-							return false
-						}
-						remove()
-						return true
 					}
 				}
 				select {
@@ -121,6 +115,16 @@ func (c *RBCache) processNotifications() {
 			}
 		}
 	}
+}
+
+func (c *RBCache) removeIfUnbound(id string, remove func()) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.retainPodLocked(id) {
+		return false
+	}
+	remove()
+	return true
 }
 
 // retainPodLocked is called under the same mutex as binding changes.
