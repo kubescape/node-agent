@@ -23,7 +23,9 @@ import (
 // three paths, plus the generated loader denies; about one in six a sources
 // policy with only Compile's placeholder rule, judged by the reference as no
 // rule, also for a file written at its path; also a file at the merge's
-// class rule path and an exec with an unknown target path), IG's reference
+// class rule path and an exec with an unknown target path; about one rule in
+// three with an argv predicate, judged on execs with matching, non-matching,
+// incomplete and over-bound argv and known or unknown stdin), IG's reference
 // evaluator
 // judges every path both with the policies as IG's multi-policy merge
 // (fullpolicy.Compile of every policy: merge contract rules 1-5) and with the
@@ -59,7 +61,31 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 	}
 	placeholderPath := placeholder[api.ModeAudit].Exec.Rules[0].Target.Path[0]
 	facts = append(facts, placeholderPath)
-	var checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver, placeholders int
+	// A separate source, so the path-only cases are those of the seed alone.
+	argvRng := rand.New(rand.NewSource(10871))
+	no := false
+	argvPredicates := []*api.ArgvPredicate{
+		{Contains: []string{"-c"}}, {Contains: []string{"-c", "x"}}, {Prefix: []string{"sh"}}, {Prefix: []string{"--", "x"}},
+		{Contains: []string{"-c"}, Prefix: []string{"sh"}}, {StdinIsPipe: &yes}, {Contains: []string{"x"}, StdinIsPipe: &no},
+	}
+	overBound := make([]string, fullpolicy.MaxArgc+1)
+	for i := range overBound {
+		overBound[i] = "a"
+	}
+	type argvFact struct {
+		argv     []string
+		complete bool
+		stdin    *bool
+	}
+	argvFacts := []argvFact{
+		{argv: []string{"sh", "-c", "x"}, complete: true, stdin: &yes},
+		{argv: []string{"tool", "--v"}, complete: true, stdin: &no},
+		{argv: []string{"run"}, complete: true, stdin: &yes},
+		{argv: nil, complete: false, stdin: &no},       // incomplete
+		{argv: overBound, complete: true, stdin: &yes}, // over the count bound
+		{argv: []string{"sh", "-c"}, complete: true},   // stdin unknown
+	}
+	var checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver, placeholders, argvRules, argvChecked, argvUnknown int
 	for iter := 0; iter < 20000; iter++ {
 		var policies []sandboxpolicy.CompiledPolicy
 		for i, n := 0, 2+rng.Intn(3); i < n; i++ {
@@ -72,7 +98,12 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 			}
 			var rules []api.ExecRule
 			for j := rng.Intn(4); j > 0; j-- {
-				rules = append(rules, rule5Rule(fmt.Sprintf("r%d", j), actions[rng.Intn(2)], ruleModes[rng.Intn(3)], paths[rng.Intn(3)]))
+				r := rule5Rule(fmt.Sprintf("r%d", j), actions[rng.Intn(2)], ruleModes[rng.Intn(3)], paths[rng.Intn(3)])
+				if argvRng.Intn(3) == 0 {
+					r.Target.Argv = argvPredicates[argvRng.Intn(len(argvPredicates))]
+					argvRules++
+				}
+				rules = append(rules, r)
 			}
 			policies = append(policies, rule5Policy(fmt.Sprintf("uid-%d", i), modes[rng.Intn(2)], defaults[rng.Intn(3)], nil, rules...))
 		}
@@ -119,10 +150,12 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 			inexact++
 		}
 		over := false
-		no := false
-		cases := make([]fullpolicy.Facts, 0, len(facts)+1)
+		cases := make([]fullpolicy.Facts, 0, len(facts)*(1+len(argvFacts))+3)
 		for _, path := range facts {
 			cases = append(cases, fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+			for _, a := range argvFacts {
+				cases = append(cases, fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app", Argv: a.argv, ArgvComplete: a.complete, StdinIsPipe: a.stdin})
+			}
 		}
 		// Files written at the placeholder path and at the merge's class
 		// rule path (not from the image), and an exec whose target path is
@@ -137,15 +170,26 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 			path := f.TargetPath
 			want, wantErr := multiProg.Evaluate(f)
 			got, gotErr := mergedProg.Evaluate(f)
-			if path != "" && (wantErr != nil || gotErr != nil) {
+			// Facts an enforced rule may fail to decide on: an unknown
+			// target, argv incomplete or over the bound, unknown stdin.
+			// The path-only facts carry no argv: unknown to an argv rule.
+			unknownFact := path == "" || !f.ArgvComplete || len(f.Argv) > fullpolicy.MaxArgc || f.StdinIsPipe == nil
+			if !unknownFact && (wantErr != nil || gotErr != nil) {
 				t.Fatalf("iter %d %s: %v / %v", iter, path, wantErr, gotErr)
 			}
 			if path == "" {
 				path = "<unknown target>"
-				if wantErr != nil || gotErr != nil {
-					// Only Block is defined on an evaluation error.
-					want.Action, want.Mode, got.Action, got.Mode = "", "", "", ""
+			}
+			if f.Argv != nil || f.StdinIsPipe != nil {
+				path = fmt.Sprintf("%s argv=%q complete=%v stdin=%v", path, f.Argv, f.ArgvComplete, f.StdinIsPipe)
+				argvChecked++
+				if unknownFact {
+					argvUnknown++
 				}
+			}
+			if wantErr != nil || gotErr != nil {
+				// Only Block is defined on an evaluation error.
+				want.Action, want.Mode, got.Action, got.Mode = "", "", "", ""
 			}
 			checked++
 			switch {
@@ -170,10 +214,10 @@ func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
 	if underBlocks != 0 || checked == 0 || inexact == 0 || overBlocks == 0 || flaggedOver == 0 || reachedOver == 0 {
 		t.Fatalf("checked %d, inexact plans %d, under-blocks %d, over-blocks %d (%d flagged plans, %d reached)", checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver)
 	}
-	if placeholders == 0 {
-		t.Fatal("no placeholder policy generated")
+	if placeholders == 0 || argvRules == 0 || argvUnknown == 0 {
+		t.Fatalf("placeholder policies %d, argv rules %d, argv decisions with an unknown fact %d", placeholders, argvRules, argvUnknown)
 	}
-	t.Logf("checked %d decisions, %d inexact plans, %d under-blocks, %d over-blocks in %d of %d flagged plans, %d placeholder policies", checked, inexact, underBlocks, overBlocks, reachedOver, flaggedOver, placeholders)
+	t.Logf("checked %d decisions (%d with argv facts, %d of them unknown), %d inexact plans, %d under-blocks, %d over-blocks in %d of %d flagged plans, %d placeholder policies, %d argv rules", checked, argvChecked, argvUnknown, inexact, underBlocks, overBlocks, reachedOver, flaggedOver, placeholders, argvRules)
 }
 
 // An over-block report needs every enforce default-deny policy (two or more)
@@ -726,6 +770,66 @@ func TestMergeFullClassRuleNeverDecides(t *testing.T) {
 		}
 		if slices.ContainsFunc(got.Matches, func(m fullpolicy.Match) bool { return m.Origin == mergeOrigin }) {
 			t.Errorf("target %q: the class rule matched: %+v", f.TargetPath, got.Matches)
+		}
+	}
+}
+
+// Two Enforce exec policies with argv rules on one path merge exactly: for
+// matching, non-matching, incomplete and over-bound argv, the merged policy
+// decides as IG's multi-policy merge (Block on an evaluation error).
+func TestMergeFullArgvMatchesMultiPolicy(t *testing.T) {
+	a := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("dash-c", api.ActionAllow, "", "/bin/sh"))
+	a.Exec.Rules[0].Target.Argv = &api.ArgvPredicate{Contains: []string{"-c"}}
+	b := rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("sh-or-x", api.ActionAllow, "", "/bin/sh"))
+	b.Exec.Rules[0].Target.Argv = &api.ArgvPredicate{Prefix: []string{"sh", "x"}}
+	plan := sandboxpolicy.Plan{Revision: "combined", Policies: []sandboxpolicy.CompiledPolicy{a, b}}
+	merged, report, err := mergeFull(plan)
+	// DropAudit is set (each has the other's enforce default deny) but
+	// neither has an audit rule, so nothing is left out.
+	if err != nil || slices.Contains(report.merge.OverBlock, true) || slices.Contains(report.merge.Shadows, true) {
+		t.Fatalf("merge %+v: %v", report, err)
+	}
+	var multi []fullpolicy.Policy
+	for _, p := range report.merge.Policies {
+		fp, err := fullPolicy(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		multi = append(multi, fp)
+	}
+	multiProg, err := fullpolicy.Compile(multi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedProg, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	overBound := make([]string, fullpolicy.MaxArgc+1)
+	for _, tc := range []struct {
+		name     string
+		path     string
+		argv     []string
+		complete bool
+		block    bool
+	}{
+		{"both match", "/bin/sh", []string{"sh", "-c", "id"}, true, false},
+		{"only a matches", "/bin/sh", []string{"bash", "-c"}, true, false},
+		{"only b matches", "/bin/sh", []string{"xterm"}, true, false},
+		{"neither matches", "/bin/sh", []string{"bash", "-l"}, true, true},
+		{"argv incomplete", "/bin/sh", nil, false, true},
+		{"argv over bound", "/bin/sh", overBound, true, true},
+		{"other path", "/bin/ls", []string{"sh", "-c"}, true, true},
+	} {
+		f := fullpolicy.Facts{TargetPath: tc.path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app", Argv: tc.argv, ArgvComplete: tc.complete, StdinIsPipe: &yes}
+		want, wantErr := multiProg.Evaluate(f)
+		got, gotErr := mergedProg.Evaluate(f)
+		if (wantErr != nil) != (gotErr != nil) || want.Block != got.Block || want.Block != tc.block {
+			t.Fatalf("%s: merged block %v (%v), multi-policy block %v (%v), want %v", tc.name, got.Block, gotErr, want.Block, wantErr, tc.block)
+		}
+		if wantErr == nil && (want.Action != got.Action || want.Mode != got.Mode) {
+			t.Fatalf("%s: merged %s/%s, multi-policy %s/%s", tc.name, got.Action, got.Mode, want.Action, want.Mode)
 		}
 	}
 }
