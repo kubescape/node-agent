@@ -228,6 +228,23 @@ error status. Orphan cleanup still removes records for missing Nodes, including
 excluded kinds. Other sensors continue running and reporting failures normally. Without an explicit exclusion,
 a missing kube-proxy process still produces a sensor failure.
 
+#### Interpreting control-plane files
+
+Treat file information in `ControlPlaneInfo` as an observation of the file on
+disk at collection time. When present, `APIServerInfo.auditPolicyFile` and
+`APIServerInfo.encryptionProviderConfigFile` describe the files visible to the
+sensor. The sensor does not query the API server's in-memory configuration.
+Missing file information leaves the effective policy unknown.
+
+For example, start an API server with configuration A and automatic reload
+disabled. Replace the file with configuration B at the same path. The
+next successful sample can describe B while the running API server still uses
+A. With automatic reload enabled, a failed reload can also leave A active.
+
+Check each API server's startup or successful reload against the expected
+configuration before relying on a change. A new file or a successful reload
+alone cannot establish that existing objects were rewritten with a new key.
+
 ### Orphan Cleanup
 
 When `hostSensorEnabled` is enabled, each agent senses its own Node. One agent,
