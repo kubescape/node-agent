@@ -31,7 +31,8 @@ type HostFimSensorPeriodic struct {
 	comparator         *filetree.TreeComparator
 	scanTicker         *time.Ticker
 	lastScanTime       time.Time
-	scanEvents         map[string]struct{} // non-write events that the running scan has reported
+	scanEvents         map[string]struct{}           // non-write events that the running scan has reported
+	scanNodes          map[string]*filetree.FileNode // last reported version of the changed files in the running scan
 	scanMutex          sync.Mutex
 }
 
@@ -211,6 +212,7 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 	var totalChanges int
 	h.scanEvents = make(map[string]struct{})
+	h.scanNodes = make(map[string]*filetree.FileNode)
 
 	// Scan each configured directory individually
 	for _, dirConfig := range h.config.PathConfigs {
@@ -288,21 +290,20 @@ func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirCon
 // only if another configured directory has it in the same scan.
 func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
 	if change.Type == filetree.ChangeTypeModify || change.Type == filetree.ChangeTypeChmod {
-		node := change.NewNode
-		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), node.Device, node.Inode)
-		if change.IsWrite() && h.dedupCache.isDuplicate(file, event.GetEventType()) {
+		if change.IsWrite() {
+			file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
+			if h.dedupCache.isDuplicate(file, event.GetEventType()) {
+				return true
+			}
+		}
+		// The directories are scanned one after the other, so the file can change again in between.
+		// Compare with the version that was reported, not with one that was left out as a duplicate.
+		changed := eventKey(event.GetPath(), event.GetEventType())
+		if reported, exists := h.scanNodes[changed]; exists && !change.IsNewSince(reported) {
 			return true
 		}
-		// Another directory can have the same version of the file, also when it has an older or a newer
-		// last snapshot. A version from later in the scan is another change. A new entry in a directory
-		// also changes the size and the times of the directory, so these are not part of its version.
-		version := eventKey(file, event.GetEventType())
-		if !node.IsDir {
-			version += fmt.Sprintf("\x00%d:%d:%d", node.Size, node.Mtime.UnixNano(), node.Ctime.UnixNano())
-		}
-		_, seen := h.scanEvents[version]
-		h.scanEvents[version] = struct{}{}
-		return seen
+		h.scanNodes[changed] = change.NewNode
+		return false
 	}
 	key := eventKey(event.GetPath(), event.GetEventType())
 	_, exists := h.scanEvents[key]

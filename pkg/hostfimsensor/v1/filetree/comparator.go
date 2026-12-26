@@ -309,6 +309,14 @@ func (c *FileChange) IsWrite() bool {
 		(c.OldNode.Size != c.NewNode.Size || !c.OldNode.Mtime.Equal(c.NewNode.Mtime))
 }
 
+// IsNewSince checks if a modify or chmod change is still one when compared with another version of the file
+func (c *FileChange) IsNewSince(node *FileNode) bool {
+	if c.Type == ChangeTypeChmod {
+		return attributesAreDifferent(node, c.NewNode)
+	}
+	return contentIsDifferent(node, c.NewNode)
+}
+
 // ConvertToFimEvents converts file changes to FIM events
 func (tc *TreeComparator) ConvertToFimEvents(changes []*FileChange, hostPath string) []fimtypes.FimEvent {
 	var events []fimtypes.FimEvent

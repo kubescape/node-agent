@@ -257,7 +257,8 @@ func TestPeriodicDeduplicationKeepsAChangeAfterARepeatedWrite(t *testing.T) {
 	}
 }
 
-func TestPeriodicDeduplicationKeepsAChangeDuringAScan(t *testing.T) {
+// The directories are scanned one after the other. Only what changes in between is reported again.
+func TestPeriodicDeduplicationOfAChangeDuringAScan(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		before func(t *testing.T, etc string)
@@ -282,6 +283,38 @@ func TestPeriodicDeduplicationKeepsAChangeDuringAScan(t *testing.T) {
 				require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666))
 			},
 			[]string{"chmod /etc/shadow", "chmod /etc/shadow"},
+		},
+		{
+			"write after other permissions",
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666)) },
+			func(t *testing.T, etc string) {
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "shadow"), []byte("ab"), 0o600))
+			},
+			[]string{"chmod /etc/shadow", "change /etc/shadow"},
+		},
+		{
+			"permissions after a replaced file",
+			func(t *testing.T, etc string) {
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "..", "new"), []byte("b"), 0o600))
+				require.NoError(t, os.Rename(filepath.Join(etc, "..", "new"), filepath.Join(etc, "shadow")))
+			},
+			func(t *testing.T, etc string) {
+				time.Sleep(20 * time.Millisecond)
+				require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666))
+			},
+			[]string{"change /etc/shadow", "chmod /etc/shadow"},
+		},
+		{
+			"other permissions for a directory twice",
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "ssh"), 0o777)) },
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "ssh"), 0o700)) },
+			[]string{"chmod /etc/ssh", "chmod /etc/ssh"},
+		},
+		{
+			"new subdirectory in a directory with other permissions",
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "ssh"), 0o777)) },
+			func(t *testing.T, etc string) { require.NoError(t, os.Mkdir(filepath.Join(etc, "ssh", "conf"), 0o755)) },
+			[]string{"chmod /etc/ssh"},
 		},
 		{
 			"new entry in a directory with other permissions",
