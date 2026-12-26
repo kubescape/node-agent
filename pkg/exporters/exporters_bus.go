@@ -28,13 +28,13 @@ type ExporterBus struct {
 // InitExporters initializes all exporters.
 func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager) *ExporterBus {
 	var exporters []Exporter
-	alertManagerRefused := false
+	exporterRefused := false
 	for _, url := range exportersConfig.AlertManagerExporterUrls {
 		alertMan := InitAlertManagerExporter(url)
 		if alertMan != nil {
 			exporters = append(exporters, alertMan)
 		} else {
-			alertManagerRefused = true
+			exporterRefused = true
 		}
 	}
 	stdoutExp := InitStdoutExporter(exportersConfig.StdoutExporter, cloudMetadata)
@@ -58,8 +58,16 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 			if exportersConfig.HTTPExporterConfig != nil {
 				httpConfig = *exportersConfig.HTTPExporterConfig
 			}
-			httpConfig.URL = httpURL
-			exportersConfig.HTTPExporterConfig = &httpConfig
+			// Arbitrary headers and query parameters can carry credentials too.
+			// Require their destination to be configured alongside them.
+			if httpConfig.TokenFile != "" || len(httpConfig.Headers) > 0 || len(httpConfig.QueryParams) > 0 {
+				logger.L().Error("InitExporters - HTTP exporter disabled: set httpExporterConfig.url explicitly when using tokenFile, headers or queryParams with HTTP_ENDPOINT_URL")
+				exporterRefused = true
+				exportersConfig.HTTPExporterConfig = nil
+			} else {
+				httpConfig.URL = httpURL
+				exportersConfig.HTTPExporterConfig = &httpConfig
+			}
 		}
 	}
 	if exportersConfig.HTTPExporterConfig != nil {
@@ -74,7 +82,7 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 	switch {
 	case len(exporters) > 0:
 		logger.L().Info("exporters initialized")
-	case alertManagerRefused:
+	case exporterRefused:
 		// Runtime detection and FIM have a bus each. A wrong address in one of them
 		// must not end the process, and with it the monitoring of the other.
 		logger.L().Error("InitExporters - no usable exporter, the alerts of this configuration are not sent")
