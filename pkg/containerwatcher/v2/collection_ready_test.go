@@ -2,16 +2,271 @@ package containerwatcher
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
+	"github.com/kubescape/node-agent/pkg/ebpf/events"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) {
+	cw := &ContainerWatcher{
+		cfg:                             config.Config{EnableFIM: true},
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+	}
+	cw.startCollection = func(context.Context) error { return errors.New("collection initialization failed") }
+
+	err := cw.Start(context.Background())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "collection initialization failed")
+	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after failed collection initialization")
+
+	cw.startCollection = func(context.Context) error { return nil }
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return cw.workerPool.Invoke(&events.EnrichedEvent{})
+	}
+	var retryErr error
+	assert.NotPanics(t, func() { retryErr = cw.Start(context.Background()) })
+	require.Error(t, retryErr)
+	assert.ErrorContains(t, retryErr, "current lifecycle state")
+}
+
+func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing.T) {
+	cw := &ContainerWatcher{
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+	}
+	cw.startCollection = func(context.Context) error {
+		cw.containerCollectionInitAttempted = true
+		return cw.containerCollection.Initialize(
+			containercollection.WithPubSub(func(containercollection.PubSubEvent) {}),
+			func(*containercollection.ContainerCollection) error {
+				return errors.New("later initialization option failed")
+			},
+		)
+	}
+
+	require.Error(t, cw.Start(context.Background()))
+	assert.Panics(t, func() { _ = cw.containerCollection.Initialize() }, "rollback should leave the failed collection closed")
+}
+
+func TestSuppressFailedCollectionAddCallbacks(t *testing.T) {
+	var notifications int
+	collection := &containercollection.ContainerCollection{}
+	require.NoError(t, collection.Initialize(containercollection.WithPubSub(func(containercollection.PubSubEvent) {
+		notifications++
+	})))
+
+	suppressFailedCollectionAddCallbacks(collection)
+	collection.AddContainer(&containercollection.Container{
+		Runtime: containercollection.RuntimeMetadata{BasicRuntimeMetadata: eventtypes.BasicRuntimeMetadata{ContainerID: "staged-container"}},
+	})
+	assert.Zero(t, notifications, "rollback must not publish staged container adds")
+	collection.Close()
+}
+
+func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
+	ctx := context.Background()
+	eolHandled := make(chan struct{})
+	cw := &ContainerWatcher{
+		cfg:                             config.Config{EnableFIM: true},
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		unregisterContainerFn:           func(*containercollection.Container) { close(eolHandled) },
+	}
+	cw.startCollection = func(context.Context) error {
+		if err := cw.containerCollection.Initialize(); err != nil {
+			return err
+		}
+		cw.containerCollectionInitialized = true
+		return nil
+	}
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return errors.New("tracing startup failed")
+	}
+
+	err := cw.Start(ctx)
+	require.Error(t, err)
+	assert.True(t, cw.fallbackCollectionActive)
+	cw.containerEolNotificationChannel <- &containercollection.Container{}
+	waitClosed(t, eolHandled, "EOL cleanup during FIM-only fallback")
+
+	cw.Stop()
+	assert.False(t, cw.fallbackCollectionActive)
+	assert.False(t, cw.containerCollectionInitialized)
+}
+
+func TestStartTracingFailureFallbackKeepsContainerMetadataMonitoring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "filter.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"includeNamespaces":[],"excludeNamespaces":["payments"]}`), 0600))
+	cfg := config.Config{EnableFIM: true, NamespaceFilterFile: path}
+	require.NoError(t, cfg.InitializeNamespaceFilter())
+
+	pod := &corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "same-name", UID: "pod-uid"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "test:1"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://original-container"}}},
+	}
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	client := dynamicfake.NewSimpleDynamicClient(scheme, pod)
+	missingAttempted := make(chan struct{}, 1)
+	client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "missing-pod" {
+			select {
+			case missingAttempted <- struct{}{}:
+			default:
+			}
+			return true, nil, errors.New("pod not found")
+		}
+		return false, nil, nil
+	})
+	k8sCache := &countingK8sObjectCache{}
+	cw := &ContainerWatcher{
+		cfg:                             cfg,
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		objectCache:                     &countingObjectCache{k8sCache: k8sCache},
+		k8sClient:                       &k8sinterface.KubernetesApi{Context: t.Context(), DynamicClient: client},
+		metrics:                         metricsmanager.NewMetricsMock(),
+		clusterName:                     "test",
+	}
+	cw.startCollection = func(context.Context) error {
+		if err := cw.containerCollection.Initialize(); err != nil {
+			return err
+		}
+		cw.containerCollectionInitialized = true
+		return nil
+	}
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return errors.New("tracing startup failed")
+	}
+
+	require.Error(t, cw.Start(context.Background()))
+	require.True(t, cw.fallbackCollectionActive)
+	require.Error(t, cw.ctx.Err(), "tracing failure must cancel the tracing context")
+
+	container := &containercollection.Container{}
+	container.Runtime.ContainerID = "original-container"
+	container.K8s.Namespace, container.K8s.PodName, container.K8s.ContainerName = "test", "same-name", "app"
+	container.K8s.PodUID = "pod-uid"
+	cw.containerCollection.AddContainer(container)
+	cw.containerCallbackAsync(containercollection.PubSubEvent{Type: containercollection.EventTypeAddContainer, Container: container})
+
+	data := k8sCache.GetSharedContainerData("original-container")
+	require.NotNil(t, data, "fallback collection must still acquire metadata for newly discovered containers")
+	require.Equal(t, "pod-uid", data.PodUID)
+
+	// Cancellation through Stop must still end metadata retries.
+	retryContainer := &containercollection.Container{}
+	retryContainer.Runtime.ContainerID = "retry-container"
+	retryContainer.K8s.Namespace, retryContainer.K8s.PodName, retryContainer.K8s.ContainerName = "test", "missing-pod", "app"
+	cw.containerCollection.AddContainer(retryContainer)
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		cw.setSharedWatchedContainerData(retryContainer)
+	}()
+	waitClosed(t, missingAttempted, "first metadata lookup for the backoff retry")
+	select {
+	case <-retryDone:
+		t.Fatal("metadata retry returned before shutdown canceled the collection")
+	default:
+	}
+	cw.Stop()
+	waitClosed(t, retryDone, "metadata retry after Stop")
+	require.Error(t, cw.collectionCtx.Err())
+	assert.False(t, cw.fallbackCollectionActive)
+}
+
+func TestStopReleasesSaturatedWorkerPoolBeforeJoiningLoop(t *testing.T) {
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	var releaseOnce sync.Once
+	pool, err := ants.NewPoolWithFunc(1, func(any) {
+		close(workerStarted)
+		<-releaseWorker
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseWorker) })
+		pool.Release()
+	})
+	require.NoError(t, pool.Invoke(&events.EnrichedEvent{}))
+	waitClosed(t, workerStarted, "saturated pool worker")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cw := &ContainerWatcher{
+		running:    true,
+		ctx:        ctx,
+		cancel:     cancel,
+		workerPool: pool,
+		workerChan: make(chan *events.EnrichedEvent, 1),
+	}
+	workerDone := make(chan struct{})
+	cw.workerPoolDone = workerDone
+	go func() {
+		defer close(workerDone)
+		cw.workerPoolLoop()
+	}()
+	cw.workerChan <- &events.EnrichedEvent{}
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for pool.Waiting() == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("worker loop never blocked submitting to the saturated pool")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		cw.Stop()
+		close(stopped)
+	}()
+	releaseDeadline := time.Now().Add(time.Second)
+	for !pool.IsClosed() && time.Now().Before(releaseDeadline) {
+		runtime.Gosched()
+	}
+	if !pool.IsClosed() {
+		t.Fatal("Stop did not release the saturated pool before joining its worker loop")
+	}
+	releaseOnce.Do(func() { close(releaseWorker) })
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after the saturated pool was released")
+	}
+}
 
 type startRecordingTracer struct {
 	eventType utils.EventType
@@ -218,6 +473,43 @@ func TestStartFailureClosesHookChannel(t *testing.T) {
 	waitClosed(t, registered, "OnCollectionReady channel after a failed Start")
 	assert.False(t, called)
 	assert.True(t, cw.Ready())
+}
+
+// TestContainerEOLHandlerStopsWithWatcherLifecycle verifies that Stop joins
+// the EOL handler even while its parent context remains active.
+func TestContainerEOLHandlerStopsWithWatcherLifecycle(t *testing.T) {
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	handlerEntered, releaseHandler := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+	defer release()
+
+	cw := &ContainerWatcher{
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		unregisterContainerFn: func(*containercollection.Container) {
+			close(handlerEntered)
+			<-releaseHandler
+		},
+	}
+	cw.startCollection = func(context.Context) error { return nil }
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
+	require.NoError(t, cw.Start(parentCtx))
+	cw.containerEolNotificationChannel <- &containercollection.Container{}
+	waitClosed(t, handlerEntered, "container EOL handler callback entry")
+
+	stopped := make(chan struct{})
+	go func() { cw.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the in-flight EOL handler finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	waitClosed(t, stopped, "ContainerWatcher.Stop after the EOL handler finished")
+	assert.False(t, cw.Ready())
+	assert.NoError(t, parentCtx.Err(), "the parent context was canceled with the watcher")
 }
 
 // TestStartBoundsWaitForHungHook drives the real Start with the collection
