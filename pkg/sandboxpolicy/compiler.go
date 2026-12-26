@@ -103,6 +103,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 		// class while its rule count changes (a profile regeneration is an
 		// in-place edit, never a hold or a withdrawal).
 		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule(copy))
+		result.execPlaceholder = true
 	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
@@ -262,12 +263,13 @@ const (
 )
 
 // ExecPlaceholder reports whether rule name is Compile's placeholder rule of
-// p (sourcePlaceholderRule): p imports execs, has no exec default, and the
-// placeholder is its only exec rule. On its own it changes no decision (p
+// p (sourcePlaceholderRule): Compile generated it (an imported rule of the
+// same path is a real rule), p has no exec default, and the placeholder is
+// its only exec rule. On its own it changes no decision (p
 // has no default); next to another policy's default deny it would be an
 // allow that policy does not have, so a merge leaves it out.
 func (p CompiledPolicy) ExecPlaceholder(name string) bool {
-	if !p.importsExec || p.Exec.Default != "" || len(p.Exec.Rules) != 1 {
+	if !p.execPlaceholder || p.Exec.Default != "" || len(p.Exec.Rules) != 1 {
 		return false
 	}
 	r := p.Exec.Rules[0]

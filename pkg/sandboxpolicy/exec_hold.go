@@ -124,7 +124,7 @@ func withoutExec(plan Plan) Plan {
 		if p.Privilege == nil && p.Network == nil && p.File == nil {
 			continue
 		}
-		p.Exec, p.importsExec, p.NativeID, p.Revision = api.ExecSection{}, false, "", ""
+		p.Exec, p.importsExec, p.execPlaceholder, p.NativeID, p.Revision = api.ExecSection{}, false, false, "", ""
 		p.Revision = digest(p)
 		policies = append(policies, p)
 	}

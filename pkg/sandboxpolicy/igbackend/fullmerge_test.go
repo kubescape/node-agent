@@ -504,6 +504,67 @@ func TestMergeFullLeavesOutSourcePlaceholder(t *testing.T) {
 	}
 }
 
+type oneExec struct{ path string }
+
+func (o oneExec) ResolveExecs(context.Context, string, string, string) ([]api.ExecRule, error) {
+	return []api.ExecRule{{Rule: api.Rule{Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{o.path}}}}}, nil
+}
+
+// A profile that resolves one allow at the placeholder path imports a real
+// rule, not the placeholder: the merge keeps it, and the path runs as under
+// IG's multi-policy merge. Before the fix ExecPlaceholder matched the
+// imported rule by shape and the merge dropped it, so the merged policy
+// blocked the path with no OverBlock report.
+func TestMergeFullKeepsImportedAllowAtPlaceholderPath(t *testing.T) {
+	empty, err := sandboxpolicy.Compile(context.Background(), sandboxpolicy.PolicyIdentity{UID: "uid-s", Generation: 1}, api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}, api.PolicyClasses{}, sandboxpolicy.Binding{Namespace: "ns", ContainerName: "app"}, noExecs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := empty.Exec.Rules[0].Target.Path[0]
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+	imported, err := sandboxpolicy.Compile(context.Background(), sandboxpolicy.PolicyIdentity{UID: "uid-s", Generation: 1}, spec, api.PolicyClasses{}, sandboxpolicy.Binding{Namespace: "ns", ContainerName: "app"}, oneExec{path})
+	if err != nil || len(imported.Exec.Rules) != 1 {
+		t.Fatalf("imported policy: %+v %v", imported.Exec, err)
+	}
+	if imported.ExecPlaceholder(imported.Exec.Rules[0].Name) {
+		t.Errorf("imported allow %s taken for the placeholder", imported.Exec.Rules[0].Name)
+	}
+	imported.RootRole, imported.Revision = "root", "r-s"
+	tool := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("tool", "allow", "", "/bin/tool"))
+	plan := sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{tool, imported}}
+	merged, _, err := mergeFull(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := sandboxpolicy.PlanExecMerge(plan.Policies)
+	if err != nil || slices.Contains(m.OverBlock, true) {
+		t.Fatalf("merge plan: %+v %v", m, err)
+	}
+	var refs []fullpolicy.Policy
+	for _, p := range plan.Policies {
+		fp, err := fullPolicy(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, fp)
+	}
+	multi, err := fullpolicy.Compile(refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	f := fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"}
+	want, wantErr := multi.Evaluate(f)
+	got, gotErr := one.Evaluate(f)
+	if wantErr != nil || gotErr != nil || want.Block || got.Block || got.Action != want.Action || got.Mode != want.Mode {
+		t.Fatalf("imported allow at %s: multi-policy %+v %v, merged %+v %v", path, want, wantErr, got, gotErr)
+	}
+}
+
 // usesImage is IG's FromImage-policy test (sharedPolicyUsesImage): a rule
 // with an image predicate makes IG refuse the policy on a binding with no
 // sealed image set.
