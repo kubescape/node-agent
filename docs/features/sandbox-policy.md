@@ -4396,10 +4396,43 @@ rule's own name, action, mode and origin:
 - `path` / `pathClass` becomes a file rule with `access: [read]`;
 - `imds: true` becomes an egress rule on the `imds` destination class;
 - `envRead: true` becomes a file read rule on `/**/environ` with the file
-  gadget's `otherProcess` flag: an open of another process's procfs `environ`
-  file under any proc mount is judged, and a process can still read its own.
-  Other ways to read another process's memory (`/proc/<pid>/mem`,
-  `process_vm_readv`, ptrace) are not part of envRead.
+  gadget's `otherProcess` and `processMemory` flags. The rule judges all four
+  ways to read another process's environment:
+  - an open of another process's procfs `environ` file, under any proc mount;
+  - an open of `/proc/<pid>/mem`;
+  - `process_vm_readv` (and `process_vm_writev`);
+  - ptrace attach and seize, and a child's `PTRACE_TRACEME`.
+
+  `pidfd_getfd` is judged under the same rule. The memory reads and
+  `pidfd_getfd` are judged at the kernel's ptrace access check in an attach
+  mode (`ptrace_access_check`). `PTRACE_TRACEME` is judged at
+  `ptrace_traceme`: it makes the parent the tracer, whose `PTRACE_PEEKDATA`
+  asks no ptrace access check, so the caller's binding judges it as a read of
+  the caller's memory by the parent. A process can still read its own environ and
+  memory. Every other process is judged, a child too: under an enforce
+  envRead deny, tracing a child (`strace cmd` seizes it, `gdb ./prog` has it
+  call `PTRACE_TRACEME`) is denied like attaching to a running process
+  (`gdb -p`). To trace there, use a policy without that deny, or audit mode. Reads in read mode only (`ps`, `top`,
+  `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
+  rule lifts its whole target, the memory reads included. Audit records each
+  way as a verdict (hook `file_open`, `ptrace` with the target's host pid in
+  `TargetPID`, or `ptrace_traceme` with the parent's) and blocks none. The
+  file gadget loads both memory programs on every kernel and attaches them
+  only when both hooks have the argument counts the programs handle. When
+  both hooks exist but one has more arguments, both programs still load:
+  the file gadget starts without attaching them and keeps enforcing
+  everything else, the environ opens included. When a hook is missing or
+  has fewer arguments, the programs do not load, so the file gadget does not
+  start: no file rule is enforced, the environ opens included, and the
+  policy is not ready (Ready=False with the start error). Every kernel the
+  gadget accepts (6.12 and later) has both hooks with the expected
+  arguments. In either case each envRead rule with no effective `except`
+  gets a `FileNotEnforced` note that names envRead memory access. Such a
+  rule in an enforce deny is also degraded (reason
+  `envread-memory-unavailable`), and the policy is not ready
+  (`NotEnforceable`). A rule that an effective
+  `except` lifts judges no memory read on any kernel, so it gets neither. An audit envRead rule keeps recording the environ
+  opens.
 
 A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted

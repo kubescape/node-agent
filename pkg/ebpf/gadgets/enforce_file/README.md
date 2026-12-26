@@ -47,6 +47,7 @@ library README).
 | delete | `path_unlink`, `path_rmdir`, `path_rename` (new name that replaces a file; both names of `RENAME_EXCHANGE`) | `bpf_d_path(dir)` + name |
 | rename | `path_rename` (both names), `path_link` (old name) | `bpf_d_path(dir)` + name; link old name: dentry walk |
 | chmod | `path_chmod`, `path_chown`, `inode_setxattr` and `inode_removexattr` (`security.capability`), `inode_set_acl` and `inode_remove_acl` (POSIX ACLs) | `bpf_d_path`; inode hooks: dentry walk |
+| read (`processMemory` rules only) | `ptrace_access_check` in an attach mode (another process's memory) and `ptrace_traceme` (the parent becomes the tracer), see `processMemory` below | none: the target process |
 
 - A read-write open judges both kinds; the most limiting verdict wins. A new
   name that replaces a file by rename is judged as rename, write and delete.
@@ -82,7 +83,9 @@ library README).
   `inode_setxattr` hooks, so `inode_setxattr` returns 0 when it allows.
 - A deny of another BPF LSM program on the same hook stays a deny: the
   kernel runs the newest program first and no later program after a nonzero
-  return (kernel test `TestGadgetEarlierBPFDeny`, 6.8 and 6.12). Each `int`
+  return (kernel tests `TestGadgetEarlierBPFDeny`, 6.8 and 6.12, and
+  `TestGadgetProcessMemoryEarlierBPFDeny` for `ptrace_access_check` and
+  `ptrace_traceme`, 6.12 and 6.18). Each `int`
   hook also returns a negative `ret` (the earlier verdict) before it judges.
 - A create is denied at `path_mknod`, before the file exists: a deny at
   `file_open` would leave an empty file. `bpf_d_path` is not allowed in
@@ -195,6 +198,55 @@ another process's environment under any proc mount point (tested on 6.8 and
 6.17). The check runs after the binding lookup, so unbound tasks do not pay
 for it. Such a rule needs no guard, and its rank applies to an unresolved
 path only when the file belongs to another process (`unresolved_other`).
+
+`processMemory: true` (with `otherProcess`, `access: [read]` and no
+`except`) also judges reading another process's memory under the rule, at
+`ptrace_access_check`: the kernel's ptrace access check in an attach mode
+(`PTRACE_MODE_ATTACH`). These ask for it: an open of `/proc/<pid>/mem`,
+`process_vm_readv` and `process_vm_writev`, ptrace attach and seize, and
+`pidfd_getfd`. The slot
+keeps the most limiting such rule (`file_slot.memory`); the rule's paths and
+the file defaults do not apply to it. Another process is any other thread
+group, as for `otherProcess` at `file_open`: a child too, so under an
+enforce deny an attach or seize to a child (`strace cmd`) is denied like
+`gdb -p`. To trace there, use a policy without that deny, or audit mode. Not judged: a check in
+read mode only (`/proc/<pid>/stat`, `cmdline`, `status` and
+`ls -l /proc/<pid>/fd`, so `ps` and `top` work) and the caller's own thread
+group (the kernel allows it before the hook).
+
+`PTRACE_TRACEME` is judged too, at `ptrace_traceme` (`ig_file_traceme`): it
+makes the caller's parent its tracer, and the tracer's later
+`PTRACE_PEEKDATA` and register reads ask no `ptrace_access_check`. So the
+caller's binding judges it with the same rules, as a read of the caller's
+memory by its parent: under an enforce deny `gdb ./prog` is denied when the
+program asks to be traced, and the child's `PTRACE_TRACEME` fails with
+`EPERM`.
+
+A verdict event has access `read` and an empty path. Hook `ptrace` has the
+target's host `target_tgid`; hook `ptrace_traceme` is the caller's, with the
+parent's host pid in `target_tgid`. An open of `/proc/<pid>/mem` that the
+gadget denies fails with `EACCES` (procfs maps the error), the other ways
+with `EPERM`. A Strict structural fault (no policy in the slot, a task
+outside the scope) denies, as at every hook; an Audit one allows and
+reports. The two hooks are one optional unit, but only for the attach:
+`gadget_program_disabled` (Inspektor Gadget) skips the attach, and the
+programs are still loaded. When `runtime.ProcessMemoryUnavailable` reports a
+mismatch, the gadget sets it for `ig_file_ptrace` and `ig_file_traceme`.
+- Both hooks exist and one has more arguments than the program handles: both
+  programs load, the gadget starts without attaching them, every other hook
+  keeps enforcing, and the owner reports the processMemory rules as not
+  enforced.
+- A hook is missing (`bpf_lsm_ptrace_access_check` or
+  `bpf_lsm_ptrace_traceme`) or has fewer arguments: the program does not
+  load (no attach target, or the read of `ret` is past the hook's
+  arguments), so the whole gadget does not start and no file rule is
+  enforced; the start error reaches the owner and the policy status.
+
+Both hooks have the expected arguments in every kernel the gadget accepts
+(6.12 and later). `TestGadgetProcessMemoryHookUnavailable` covers the first
+case only (the mismatch is forced; the programs load). Kernel tests `TestGadgetProcessMemory`,
+`TestGadgetProcessMemoryStrictFault`, `TestGadgetProcessMemoryHookUnavailable`
+and `TestGadgetProcessMemoryEarlierBPFDeny` (6.12 and 6.18).
 
 ## Patterns
 

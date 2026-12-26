@@ -165,6 +165,10 @@ type FileTarget struct {
 	Access    string
 	Path      string
 	FromImage bool
+	// TargetPID is the host pid of the process whose memory a ptrace hook
+	// verdict judged, or for ptrace_traceme the parent that would become the
+	// caller's tracer; 0 for the other hooks.
+	TargetPID uint32
 }
 
 // sectionEvent is the part of the section events that implements
