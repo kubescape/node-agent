@@ -66,7 +66,7 @@ func (exporter *StdoutExporter) SendMalwareAlert(malwareResult malwaremanager.Ma
 
 func (exporter *StdoutExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 	for _, event := range fimEvents {
-		exporter.logger.WithFields(log.Fields{
+		fields := log.Fields{
 			"event":       event.GetEventType(),
 			"path":        event.GetPath(),
 			"fileSize":    event.GetFileSize(),
@@ -82,6 +82,10 @@ func (exporter *StdoutExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent
 			"processArgs": event.GetProcessArgs(),
 			"hostName":    event.GetHostName(),
 			"agentId":     event.GetAgentId(),
-		}).Info("FIM event")
+		}
+		if status := hostfimsensor.FileMetadataStatusOf(event); status != "" {
+			fields["fileMetadataStatus"] = status
+		}
+		exporter.logger.WithFields(fields).Info("FIM event")
 	}
 }
