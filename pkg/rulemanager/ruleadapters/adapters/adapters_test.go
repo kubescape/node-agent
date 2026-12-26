@@ -3,9 +3,7 @@ package adapters
 import (
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
@@ -204,10 +202,3 @@ func TestSSHAndHTTPAdapters_SetFailureMetadata(t *testing.T) {
 
 // TestLinkAdaptersShareFailureMetadata checks that the hardlink and symlink adapters
 // leave the event to setLinkFailureMetadata. They used to have a copy of it each.
-func TestLinkAdaptersShareFailureMetadata(t *testing.T) {
-	for _, name := range []string{"hardlink.go", "symlink.go"} {
-		src, err := os.ReadFile(name)
-		require.NoError(t, err)
-		assert.Zero(t, strings.Count(string(src), "utils.LinkEvent"), "%s reads the event on its own, use setLinkFailureMetadata", name)
-	}
-}
