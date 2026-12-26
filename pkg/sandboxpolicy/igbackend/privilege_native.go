@@ -224,19 +224,23 @@ func (i *nativeNodeInstance) collectTables() {
 }
 
 // slotTable holds the id tables of one compiled policy: rule names, origins
-// and, per binding slot, the default origins.
+// and, per binding slot, the default origins (egress and listen apart for the
+// network section).
 type slotTable struct {
-	names, origins []string
-	defaultOrigins map[uint32][]string
+	names, origins                       []string
+	defaultOrigins, listenDefaultOrigins map[uint32][]string
 }
 
 // remember keeps the tables of the compiled policy with this generation. base
 // is the binding slot of its slot 0 (0 for an instance start, the slot of a
 // publication).
-func (i *nativeNodeInstance) remember(generation uint64, names, origins []string, defaults [][]string, base uint32) {
-	t := slotTable{names: names, origins: origins, defaultOrigins: map[uint32][]string{}}
+func (i *nativeNodeInstance) remember(generation uint64, names, origins []string, defaults, listenDefaults [][]string, base uint32) {
+	t := slotTable{names: names, origins: origins, defaultOrigins: map[uint32][]string{}, listenDefaultOrigins: map[uint32][]string{}}
 	for k, d := range defaults {
 		t.defaultOrigins[base+uint32(k)] = d
+	}
+	for k, d := range listenDefaults {
+		t.listenDefaultOrigins[base+uint32(k)] = d
 	}
 	i.tables.Store(generation, t)
 }
@@ -270,13 +274,17 @@ func (i *nativeNodeInstance) ids(generation uint64) ([]string, []string) {
 }
 
 // defaultOrigins returns the default origins of a default verdict (see
-// slotDefaultOrigins).
-func (i *nativeNodeInstance) defaultOrigins(v sandboxpolicy.SectionVerdict) ([]string, bool) {
+// slotDefaultOrigins); listen selects the listen default of a listen hook.
+func (i *nativeNodeInstance) defaultOrigins(v sandboxpolicy.SectionVerdict, listen bool) ([]string, bool) {
 	t, ok := i.tables.Load(v.Generation)
 	if !ok || v.Reason != "section_default" {
 		return nil, false
 	}
-	d, ok := t.(slotTable).defaultOrigins[v.Slot]
+	defaults := t.(slotTable).defaultOrigins
+	if listen {
+		defaults = t.(slotTable).listenDefaultOrigins
+	}
+	d, ok := defaults[v.Slot]
 	return append([]string{}, d...), ok
 }
 
@@ -618,7 +626,7 @@ func (e *nativeNodeEngine) start(ctx context.Context, id string, params map[stri
 func (e *nativePrivilegeEngine) Start(ctx context.Context, id string, config privruntime.Config) (PrivilegeInstance, error) {
 	instance := &nativeNodeInstance{manager: e.manager, id: id, section: "privilege", revision: config.Policy.Generation, faults: true}
 	instance.strict = func(slot uint32) bool { return instance.bindings.Strict(slot) }
-	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, 0)
+	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, nil, 0)
 	instance.publish = func(slot uint32, compiled any) error {
 		c, ok := compiled.(privpolicy.Compiled)
 		if !ok || c.Slots != 1 {
@@ -626,7 +634,7 @@ func (e *nativePrivilegeEngine) Start(ctx context.Context, id string, config pri
 		}
 		p := privruntime.Publications(c)[0]
 		p.Slot = slot
-		instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, slot)
+		instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, nil, slot)
 		if err := instance.bindings.Publish(p); err != nil {
 			instance.forgetTable(c.Generation)
 			return err
@@ -673,7 +681,7 @@ func (e *nativePrivilegeEngine) Start(ctx context.Context, id string, config pri
 				kind, ok := rawKind(faultRaw, data)
 				t.Fault = asFault(&v, kind, ok)
 			}
-			if origins, ok := instance.defaultOrigins(v); ok {
+			if origins, ok := instance.defaultOrigins(v, false); ok {
 				v.Origins = origins
 			}
 			logger.L().Info("sandbox privilege verdict",

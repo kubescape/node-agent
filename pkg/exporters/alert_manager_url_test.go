@@ -21,6 +21,8 @@ func TestAlertManagerExporterURL(t *testing.T) {
 		{name: "http", url: func(a string) string { return "http://" + a }, wantPath: "/api/v2/alerts"},
 		{name: "trailing slash", url: func(a string) string { return "http://" + a + "/" }, wantPath: "/api/v2/alerts"},
 		{name: "route prefix", url: func(a string) string { return "http://" + a + "/alertmanager" }, wantPath: "/alertmanager/api/v2/alerts"},
+		{name: "repeated slashes", url: func(a string) string { return "http://" + a + "/team//alerts" }, wantPath: "/team/alerts/api/v2/alerts"},
+		{name: "dot segments", url: func(a string) string { return "http://" + a + "/team/./old/../alerts" }, wantPath: "/team/alerts/api/v2/alerts"},
 		{name: "https", tls: true, url: func(a string) string { return "https://" + a }, wantPath: "/api/v2/alerts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

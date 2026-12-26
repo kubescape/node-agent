@@ -28,8 +28,8 @@ var sectionManifests = map[string]map[string]string{
 		"arm64": "sha256:344081c877b77fc37fed4557c31833d848570c2ae4409a40a4a2cf981c82ac54",
 	},
 	sandboxpolicy.SectionNetwork: {
-		"amd64": "sha256:714d25f6c576c939de67181d27a0aaa8771cedf39c77ec9d6532b5cd6e246755",
-		"arm64": "sha256:3deda43311988bb5e8d7752c63a0067baa65af1afc4513400cc82ee6d7c6c484",
+		"amd64": "sha256:a6f003f6acdeab9acd624edc90ea5c14b25f5ac28c1d3625e288d3c79b132f5e",
+		"arm64": "sha256:9c2608fef3eab1b6560d2708938b47f60228995b98fa20d2552c9e5784766d6c",
 	},
 	sandboxpolicy.SectionFile: {
 		"amd64": "sha256:98f3040d853ef951bde617ac53cd05d7c17ee0b3081128d77e98df6211c40e8b",
@@ -44,7 +44,7 @@ var sectionManifests = map[string]map[string]string{
 // check-section-images, which says which pins to rotate.
 var sectionSources = map[string]string{
 	sandboxpolicy.SectionPrivilege: "sha256:3c7194d6db922f05f314456b3c320e6fe49cbb94af1774862135d8eba7755406",
-	sandboxpolicy.SectionNetwork:   "sha256:e6e25d78a64ffdc118d819ed94a6a1449c4fcfc7cca9d6729cc162cbb0867f16",
+	sandboxpolicy.SectionNetwork:   "sha256:ed4242b329aa39d326bc5af713a68f85f537aa4e491180405b4d23e52f59ade1",
 	sandboxpolicy.SectionFile:      "sha256:6c7abc04a922c3963cd6409fc5d40b562290f5761a756f523957fa208b53c3b3",
 }
 

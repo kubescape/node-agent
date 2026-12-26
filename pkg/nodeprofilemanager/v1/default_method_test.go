@@ -21,6 +21,7 @@ import (
 func TestSendProfile_MethodFromLoadedConfig(t *testing.T) {
 	for _, tc := range []struct{ name, method, want string }{
 		{"not set", "", http.MethodPost},
+		{"empty", `, "method": ""`, http.MethodPost},
 		{"set", `, "method": "PUT"`, http.MethodPut},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
