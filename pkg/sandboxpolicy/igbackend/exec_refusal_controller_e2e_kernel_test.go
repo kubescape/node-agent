@@ -2,6 +2,7 @@ package igbackend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,18 +37,20 @@ import (
 //
 //   - node-agent's own (no IG_EXEC_E2E_RACE_AT; the init chrooted or left the
 //     host user namespace before Prepare): Ready is the exec reason in either
-//     mode, IG never binds, so the refused container holds no slot and two
-//     fresh pods bind while it runs.
+//     mode, IG never binds, so the refused container holds no slot.
 //   - IG's adoption finish (IG_EXEC_E2E_RACE_AT=N: the init is sent "race"
 //     after node-agent's N-th lease Check, the last one before adoption):
 //     an Audit-only plan reports the exec reason, a Strict plan reports
 //     ProtectionUnconfirmed (the latched route fails closed); status.error
 //     names IG's reason in both. The refused container keeps its slot until
-//     it is removed, so the two fresh pods bind only into the other slots
-//     while it runs: both with the product's 32 slots, one with 2.
+//     it is removed.
 //
-// In both, both fresh pods bind and are protected once the refused container
-// is removed.
+// The slot is shown by binds: the test runs one fresh pod more than the
+// free slots (the profile's Bindings, one less while an IG refusal runs).
+// While the refused container runs, every fresh pod but one binds and is
+// protected, and exactly one is refused with ErrSharedBindingCapacity.
+// Once it is removed, all of them bind after an IG refusal (its slot was
+// released), and still all but one after a node-agent refusal (it held none).
 //
 // Environment:
 //
@@ -84,7 +87,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	if igRefusal && mode == api.ModeEnforce {
 		wantReady = "ProtectionUnconfirmed"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
@@ -130,8 +133,9 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 
 	wrapped := &e2eSource{inner: source, raceAt: raceAt, race: e2eRaceTrigger(t, refused.PID, raceAt)}
 	verdicts := &e2eReceiver{}
-	full, err := NewFull(engine, wrapped, verdicts, func(err error) { t.Logf("backend report: %v", err) })
+	inner, err := NewFull(engine, wrapped, verdicts, func(err error) { t.Logf("backend report: %v", err) })
 	require.NoError(t, err)
+	full := &e2eReplaceRecorder{FullBackend: inner, errs: map[string]error{}}
 	sections, err := sandboxpolicy.NewSectionBackend(full, nil, nil)
 	require.NoError(t, err)
 	defer func() {
@@ -216,16 +220,23 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		require.True(t, fullContainerID(cid), "create %s: %q", name, cid)
 		return bindingOf(cid, "slot-"+name, "uid-slot-"+name)
 	}
-	a := create("fresh-a")
-	b := create("fresh-b")
+	// One fresh pod more than the slots the refused container leaves free.
+	free := int(profile.Bindings)
+	if igRefusal {
+		free--
+	}
+	fresh := make([]sandboxpolicy.Binding, free+1)
+	for i := range fresh {
+		fresh[i] = create(fmt.Sprintf("fresh-%d", i))
+	}
 	// protected runs the denied path in each fresh pod and counts the pods
 	// whose exec was enforced (Strict: denied; Audit: ran) and reported a
 	// deny / would-deny verdict from their own cgroup. It waits up to 10 s
-	// for both verdicts: a pod without one after that is unprotected.
+	// for the verdicts: a pod without one after that is unprotected.
 	protected := func(label string) int {
 		mark := verdicts.count()
 		outs := map[uint64]string{}
-		for _, f := range []sandboxpolicy.Binding{a, b} {
+		for _, f := range fresh {
 			before, _ := os.ReadFile(proc(f.PID, "root/tmp/result"))
 			require.NoError(t, e2eSend(ctx, f.PID, "go"))
 			var out string
@@ -245,13 +256,17 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 					seen[v.CgroupID] = true
 				}
 			}
-			if seen[a.CgroupID] && seen[b.CgroupID] {
+			all := true
+			for _, f := range fresh {
+				all = all && seen[f.CgroupID]
+			}
+			if all {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
 		n := 0
-		for _, f := range []sandboxpolicy.Binding{a, b} {
+		for _, f := range fresh {
 			out := outs[f.CgroupID]
 			ok := seen[f.CgroupID] && strings.Contains(out, "allow rc=0") && (mode == api.ModeEnforce) == !strings.Contains(out, "deny rc=0")
 			if ok {
@@ -261,39 +276,58 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		}
 		return n
 	}
-	// A refused container keeps its slot: the two fresh pods get what the
-	// other slots allow (both at the product's 32, one at 2).
-	free := int(profile.Bindings)
-	if igRefusal {
-		free--
-	}
-	wantAlive := min(2, free)
-	for i := 1; i <= 3; i++ {
-		err := refresh(refused, a, b)
-		if wantAlive < 2 {
-			// The fresh pod without a slot may name the capacity refusal.
-			ready, _ := writer.ready("uid-e2e")
-			t.Logf("READY refused+2 fresh %d: refresh err=%.300v | Ready=%s reason=%s", i, err, ready.Status, ready.Reason)
-			continue
+	// capacityRefused counts the fresh pods whose last exec Replace was
+	// refused for capacity, and the ones that failed for another reason.
+	capacityRefused := func(label string) (capacity, other int) {
+		for _, f := range fresh {
+			err := full.lastErr(f.ContainerID)
+			switch {
+			case err == nil:
+			case errors.Is(err, fullruntime.ErrSharedBindingCapacity):
+				capacity++
+				t.Logf("CAPACITY %s %s cgroup=%d: %.300v", label, f.PodName, f.CgroupID, err)
+			default:
+				other++
+				t.Logf("REFUSED %s %s cgroup=%d: %.300v", label, f.PodName, f.CgroupID, err)
+			}
 		}
-		checkReady(fmt.Sprintf("refused+2 fresh %d", i), err)
+		return capacity, other
 	}
-	if n := protected("alive"); n != wantAlive {
-		fail("%d/2 fresh pods protected while the refused container runs, want %d", n, wantAlive)
+	// The refused container keeps its slot (IG) or holds none (node-agent):
+	// the fresh pods fill every other slot and exactly one is left out.
+	withRefused := append([]sandboxpolicy.Binding{refused}, fresh...)
+	for i := 1; i <= 3; i++ {
+		// Ready may name the capacity refusal of the pod left out.
+		err := refresh(withRefused...)
+		ready, _ := writer.ready("uid-e2e")
+		t.Logf("READY refused+%d fresh %d: refresh err=%.300v | Ready=%s reason=%s status.error=%.300q", len(fresh), i, err, ready.Status, ready.Reason, writer.statusError("uid-e2e"))
+	}
+	if capacity, other := capacityRefused("alive"); capacity != 1 || other != 0 {
+		fail("%d fresh pods refused for capacity and %d for another reason while the refused container runs, want 1 and 0 (%d free slots)", capacity, other, free)
+	}
+	if n := protected("alive"); n != free {
+		fail("%d/%d fresh pods protected while the refused container runs, want %d", n, len(fresh), free)
 	}
 
 	// Remove the refused container; it leaves the snapshot (the controller
-	// withdraws it). Its slot is released and both fresh pods bind.
+	// withdraws it). An IG refusal's slot is released and the pod left out
+	// binds; after a node-agent refusal nothing was held, so one is still
+	// left out.
+	wantBound := len(fresh)
+	if !igRefusal {
+		wantBound = free
+	}
 	out, err := exec.Command(pods, "remove-pod", refused.PodName).CombinedOutput()
 	t.Logf("remove refused %s: %v %s", refused.PodName, err, strings.TrimSpace(string(out)))
 	require.NoError(t, err, "the refused pod must be removed before recovery is tested")
 	released := false
 	for i := 0; i < 24; i++ {
-		err := refresh(a, b)
+		err := refresh(fresh...)
 		ready, _ := writer.ready("uid-e2e")
 		state := health()
-		if !strings.Contains(state, marker) && err == nil {
-			t.Logf("SLOT released after removal (%ds): Ready=%s reason=%s node %s", i*5, ready.Status, ready.Reason, state)
+		capacity, other := capacityRefused(fmt.Sprintf("t=%ds after removal", i*5))
+		if !strings.Contains(state, marker) && other == 0 && capacity == len(fresh)-wantBound {
+			t.Logf("SLOT settled after removal (%ds): Ready=%s reason=%s node %s", i*5, ready.Status, ready.Reason, state)
 			released = true
 			break
 		}
@@ -301,12 +335,38 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		time.Sleep(5 * time.Second)
 	}
 	if !released {
-		fail("refused slot not released 120 s after removal: %s", health())
+		fail("fresh pods not bound as expected (or the refused slot still listed) 120 s after removal: %s", health())
 	}
-	if n := protected("after-removal"); n != 2 {
-		fail("%d/2 fresh pods protected after removal", n)
+	if capacity, other := capacityRefused("after removal"); capacity != len(fresh)-wantBound || other != 0 {
+		fail("%d fresh pods refused for capacity and %d for another reason after removal, want %d and 0", capacity, other, len(fresh)-wantBound)
+	}
+	if n := protected("after-removal"); n != wantBound {
+		fail("%d/%d fresh pods protected after removal, want %d", n, len(fresh), wantBound)
 	}
 	require.Empty(t, failures)
+}
+
+// e2eReplaceRecorder is the exec backend with each container's last Replace
+// error recorded. It embeds *FullBackend, so the section backend's optional
+// interfaces are the real backend's.
+type e2eReplaceRecorder struct {
+	*FullBackend
+	mu   sync.Mutex
+	errs map[string]error
+}
+
+func (r *e2eReplaceRecorder) Replace(ctx context.Context, b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
+	result, err := r.FullBackend.Replace(ctx, b, plan)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs[b.ContainerID] = err
+	return result, err
+}
+
+func (r *e2eReplaceRecorder) lastErr(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.errs[id]
 }
 
 type e2eStatusWriter struct {

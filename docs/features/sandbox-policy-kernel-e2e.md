@@ -182,11 +182,18 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_POD_NAME=slot-r1 IG_EXEC_E2E_POD
 
 The test asserts the table: an IG refusal names IG's reason
 (`AdoptionUserNamespaceNotHost`, `AdoptionRootNotNamespaceRoot`) in
-`status.error`; it creates two fresh `serve` pods and expects both protected
-while a node-agent refusal runs, and both after the refused pod is removed.
-While an IG refusal runs, the refused pod keeps its slot, so the test expects
-as many of the two as the other slots allow: both with the product's 32 slots,
-one with 2 slots.
+`status.error`. The slot column is checked with binds. The test creates one
+fresh `serve` pod more than the free slots: the profile's `Bindings` (32 in
+the product) after a node-agent refusal, `Bindings - 1` while an IG refusal
+holds its slot. It records each container's last exec `Replace` error. While
+the refused pod runs, every fresh pod but one must be protected, and exactly
+one must be refused with `ErrSharedBindingCapacity` (no other error). After
+the refused pod is removed, every fresh pod must bind and be protected after
+an IG refusal (its slot was released), and still all but one after a
+node-agent refusal (it held no slot). So the test fails if an IG refusal's
+slot is freed while the pod runs, if it is not freed within 120 s of the
+removal, or if a node-agent refusal takes a slot. The run creates 33 fresh
+pods.
 
 ### Slot recycle (`TestExecSlotRecycleE2EKernel`)
 
@@ -196,9 +203,27 @@ IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_ROUNDS=3 \
 ```
 
 Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
-reason), removes it, waits for its slot to leave IG's status, then binds two
-fresh pods. With 32 slots, the two fresh binds would also succeed without that
-release; the release is shown by the slot leaving IG's status.
+reason). While the refused pod runs, the test binds fresh `serve` pods into
+every other slot (`Bindings - 1`, 31 in the product). IG releases a refused
+slot once its TASK account drained (IG `fullruntime` README, "Refused
+adoptions"): under Strict once the cgroup is empty, under Audit at once for
+`fork` (no task was marked) and once the marked init exits for `userns`. So
+one more pod must be refused with `ErrSharedBindingCapacity` (the refused
+pod holds its slot), except under Audit for `fork`, where it must bind (the
+slot was released at once). The test then removes the refused pod and waits
+for its slot to leave IG's status. A pod that was left out must then bind
+(retried for 30 s): the slot was released. Then it withdraws and removes
+every fresh pod. A bind that is refused
+for capacity is retried for 30 s, except the one bind that must be refused,
+because a slot withdrawn just before can still be recycling. Each refusal
+creates 32 fresh pods.
+
+With IG `99c2cf81` (32 bindings), both slot checks passed on AL2023 6.12.113
+and 6.18.56 (x86): the controller refusal with an IG refusal (`userns`, race
+at 2) and a node-agent refusal (`userns-pre`) in both modes, and three slot
+recycle rounds in both modes. Both tests failed with IG changed to free a
+refused adoption's slot at the refusal, and with IG changed to never free
+it.
 
 ### Exec binding hold (`TestExecHoldControllerE2EKernel`)
 
