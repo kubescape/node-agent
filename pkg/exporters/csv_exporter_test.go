@@ -168,6 +168,42 @@ func TestCsvExporter(t *testing.T) {
 	}
 }
 
+func TestCsvExporterRuleIdentity(t *testing.T) {
+	zero := ptr.To(uint32(0))
+	for _, tc := range []struct {
+		name, optIn      string
+		uid, gid         *uint32
+		wantUID, wantGID string
+	}{
+		{"legacy", "", nil, nil, "0", "0"},
+		{"disabled", "false", nil, zero, "0", "0"},
+		{"missing", "true", nil, nil, "", ""},
+		{"root", "true", zero, zero, "0", "0"},
+		{"missing uid", "true", nil, ptr.To(uint32(3000)), "", "3000"},
+		{"missing gid", "true", ptr.To(uint32(1000)), nil, "1000", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EXPORTER_CSV_RULE_EMPTY_MISSING_IDS", tc.optIn)
+			t.Setenv("EXPORTER_CSV_MALWARE_PATH", "")
+			t.Setenv("EXPORTER_CSV_FIM_PATH", "")
+			path := filepath.Join(t.TempDir(), "rule.csv")
+			exporter := InitCsvExporter(path, "", "")
+			exporter.SendRuleAlert(&types.GenericRuleFailure{
+				RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Uid: tc.uid, Gid: tc.gid}},
+			})
+			file, err := os.Open(path)
+			require.NoError(t, err)
+			defer file.Close()
+			records, err := csv.NewReader(file).ReadAll()
+			require.NoError(t, err)
+			require.Len(t, records, 2)
+			require.Len(t, records[0], 13)
+			require.Equal(t, []string{"UID", "GID"}, records[0][9:11])
+			require.Equal(t, []string{tc.wantUID, tc.wantGID}, records[1][9:11])
+		})
+	}
+}
+
 func TestCsvExporterSkipsUnsetDestinations(t *testing.T) {
 	logs := captureCsvExporterLogs(t)
 	exporter := &CsvExporter{}

@@ -9,6 +9,7 @@ import (
 	"log/syslog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,15 +82,16 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 
 // SendRuleAlert sends an alert to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
+	process := failedRule.GetRuntimeProcessDetails().ProcessTree
 	message := rfc5424.Message{
 		Priority:  rfc5424.Error,
 		Timestamp: failedRule.GetBaseRuntimeAlert().Timestamp,
 		Hostname:  failedRule.GetRuntimeAlertK8sDetails().PodName,
 		AppName:   syslogAppName(failedRule.GetRuntimeAlertK8sDetails().ContainerName),
-		ProcessID: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PID),
+		ProcessID: fmt.Sprintf("%d", process.PID),
 		StructuredData: []rfc5424.StructuredData{
 			{
-				ID: fmt.Sprintf("kubecop@%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PID),
+				ID: fmt.Sprintf("kubecop@%d", process.PID),
 				Parameters: []rfc5424.SDParam{
 					{
 						Name:  "rule",
@@ -109,15 +111,23 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 					},
 					{
 						Name:  "comm",
-						Value: failedRule.GetRuntimeProcessDetails().ProcessTree.Comm,
+						Value: process.Comm,
 					},
 					{
 						Name:  "uid",
-						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Uid, 0)),
+						Value: fmt.Sprintf("%d", ptr.Deref(process.Uid, 0)),
 					},
 					{
 						Name:  "gid",
-						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
+						Value: fmt.Sprintf("%d", ptr.Deref(process.Gid, 0)),
+					},
+					{
+						Name:  "uid_available",
+						Value: strconv.FormatBool(process.Uid != nil),
+					},
+					{
+						Name:  "gid_available",
+						Value: strconv.FormatBool(process.Gid != nil),
 					},
 					{
 						Name:  "namespace",

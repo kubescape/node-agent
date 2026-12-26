@@ -60,12 +60,17 @@ func TestSendRuleAlertIdentityLabels(t *testing.T) {
 				t.Fatal("alert was not sent")
 			}
 			var alerts []struct {
-				Labels map[string]string `json:"labels"`
+				Labels      map[string]string `json:"labels"`
+				Annotations map[string]string `json:"annotations"`
 			}
 			require.NoError(t, json.Unmarshal(body, &alerts))
 			require.Len(t, alerts, 1)
 			assert.Equal(t, tc.wantUID, alerts[0].Labels["uid"])
 			assert.Equal(t, tc.wantGID, alerts[0].Labels["gid"])
+			for key, available := range map[string]bool{"uid_available": tc.uid != nil, "gid_available": tc.gid != nil} {
+				assert.Equal(t, fmt.Sprint(available), alerts[0].Annotations[key], key)
+				assert.NotContains(t, alerts[0].Labels, key)
+			}
 		})
 	}
 }
