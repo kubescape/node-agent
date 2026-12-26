@@ -635,6 +635,11 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	}
 	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
 
+	// The default above only applies when the key is absent, not when it is set to "".
+	if httpExporter := config.Exporters.HTTPExporterConfig; httpExporter != nil && httpExporter.Method == "" {
+		httpExporter.Method = exporterconfig.DefaultMethod
+	}
+
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
 	}
