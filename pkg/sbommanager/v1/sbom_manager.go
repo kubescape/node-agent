@@ -740,9 +740,9 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 		s.metrics.ReportSBOMScan("success", metricsmanager.ScanPathSidecar)
 		s.metrics.ObserveSBOMScanDuration("success", metricsmanager.ScanPathSidecar, time.Since(scanStart))
 		syftDoc = result.SyftDocument
-	} else if s.scannerClient != nil {
+	} else if s.scannerClient != nil && s.scannerClient.SeenReady() {
 		s.metrics.SetSBOMScannerReady(false)
-		// sidecar configured but not ready — queue for retry when it becomes ready
+		// sidecar was ready before and is not now — queue for retry when it becomes ready
 		logger.L().Debug("SbomManager - scanner sidecar not ready, queuing scan for retry",
 			helpers.String("sbomName", sbomName))
 		s.pendingMu.Lock()
@@ -766,7 +766,13 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 		s.pendingMu.Unlock()
 		return
 	} else {
-		// in-process fallback (current behavior)
+		// in-process: no sidecar configured, or one that has not been ready yet.
+		// The latter may never come up, and pendingScans only drains once it does.
+		if s.scannerClient != nil {
+			s.metrics.SetSBOMScannerReady(false)
+			logger.L().Debug("SbomManager - scanner sidecar not ready yet, scanning in-process",
+				helpers.String("sbomName", sbomName))
+		}
 		src, srcErr := syftutil.NewSource(imageTag, imageID, normalizedID, imageStatus, mounts, s.cfg.MaxImageSize)
 		if srcErr != nil {
 			logger.L().Ctx(s.ctx).Error("SbomManager - failed to create image source",
