@@ -15,6 +15,10 @@ This exporter supports multiple Alertmanagers. The alerts will be sent to all co
 To enable the Alertmanager exporter, set the following environment variables:
 - `ALERTMANAGER_URLS`: The URLs of the Alertmanagers. Example: `localhost:9093` or `localhost:9093,localhost:9094`
 
+Configure the final Alertmanager address, including the scheme and any route prefix.
+The exporter treats redirects as delivery failures and logs a warning for the affected receiver.
+For example, if a proxy redirects HTTP to HTTPS, configure the HTTPS address directly.
+
 ### STD OUT
 The STD OUT exporter is used to print the alerts to the standard output. This exporter is enabled by default.
 To disable the STD OUT exporter, set the following environment variable:
