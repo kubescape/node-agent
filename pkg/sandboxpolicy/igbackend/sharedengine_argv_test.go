@@ -43,6 +43,7 @@ func TestFullVerdictArgvReasons(t *testing.T) {
 		{"unverified", argv | fullruntime.SharedVerdictArgvVerifyFault, 2, "argv_unverified"},
 		{"over count", argv | fullruntime.SharedVerdictArgvOverCount, 2, "argv_over_bound"},
 		{"over bytes", argv | fullruntime.SharedVerdictArgvOverBytes, 2, "argv_over_bound"},
+		{"over bound with another unknown fact", argv | fullruntime.SharedVerdictArgvOverCount | fullruntime.SharedVerdictUnknownAncestors, 2, "operational_error"},
 		{"read fault", argv | fullruntime.SharedVerdictArgvReadFault, 2, "operational_error"},
 		{"reason bit without argv", fullruntime.SharedVerdictArgvChanged, 2, "operational_error"},
 		{"other fact", fullruntime.SharedVerdictUnknownTargetPath, 2, "operational_error"},
@@ -61,6 +62,10 @@ func TestFullVerdictArgvReasons(t *testing.T) {
 	uncertain.FactsUnknown = argv | fullruntime.SharedVerdictArgvOverBytes
 	if v, err := d.Decode(uncertain); err != nil || v.Reason != "argv_over_bound" || !v.WouldDeny || v.MatchesComplete {
 		t.Errorf("uncertain over bound: %+v %v", v, err)
+	}
+	uncertain.FactsUnknown = argv | fullruntime.SharedVerdictArgvOverBytes | fullruntime.SharedVerdictUnknownAncestors
+	if v, err := d.Decode(uncertain); err != nil || v.Reason != "uncertain_facts" {
+		t.Errorf("uncertain over bound with unknown ancestors: %+v %v", v, err)
 	}
 	uncertain.FactsUnknown = argv | fullruntime.SharedVerdictArgvInterp
 	if v, err := d.Decode(uncertain); err != nil || v.Reason != "uncertain_facts" {

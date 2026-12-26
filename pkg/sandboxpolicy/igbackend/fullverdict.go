@@ -216,7 +216,9 @@ func NewFullVerdictDecoder(binding sandboxpolicy.Binding, plan sandboxpolicy.Pla
 // facts_unknown): "argv_changed" or "argv_unverified" for the commit check
 // (the kernel's argv differed from the judged one, or could not be read:
 // Strict killed the task), "argv_over_bound" for an argv over 64 arguments
-// or 4096 bytes that the decision needed. Empty otherwise.
+// or 4096 bytes when argv is the only unknown fact (the event does not say
+// which unknown fact left the decision open, so with another one the
+// generic reason stays). Empty otherwise.
 func sharedArgvReason(r RawFullVerdict) string {
 	if !r.Shared || r.FactsUnknown&fullruntime.SharedVerdictUnknownArgv == 0 {
 		return ""
@@ -226,7 +228,8 @@ func sharedArgvReason(r RawFullVerdict) string {
 		return "argv_changed"
 	case u&fullruntime.SharedVerdictArgvVerifyFault != 0:
 		return "argv_unverified"
-	case u&(fullruntime.SharedVerdictArgvOverCount|fullruntime.SharedVerdictArgvOverBytes) != 0:
+	case u&(fullruntime.SharedVerdictArgvOverCount|fullruntime.SharedVerdictArgvOverBytes) != 0 &&
+		u&fullruntime.SharedVerdictUnknownAll == fullruntime.SharedVerdictUnknownArgv:
 		return "argv_over_bound"
 	}
 	return ""

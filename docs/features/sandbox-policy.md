@@ -1399,21 +1399,25 @@ IG judges argv in two steps (IG `gadgets/enforce_exec/fullruntime/README.md`,
   policy has an argv rule only: at most 64 arguments and 4,096 bytes,
   counting the NUL after each argument. An exec whose verdict depends on argv and whose argv
   is over the bound is denied under Strict and reported under Audit, with
-  reason `argv_over_bound`. A read that fails, a compat (ia32, x32) exec and an
+  reason `argv_over_bound` when argv is the event's only unknown fact (with
+  another unknown fact, the generic reason below). A read that fails, a compat (ia32, x32) exec and an
   exec the kernel starts leave argv unknown in the same way, with reason
   `operational_error` (Strict) or `uncertain_facts` (Audit); the event's
   `FactsUnknown` bits name the cause.
 - After the point of no return the judged strings are compared with the
   kernel's copy that the program receives. This runs only when the decision
   used argv. When they differ, or the copy cannot be read, Strict sends
-  SIGKILL to the task, which takes effect before the task returns to user
-  mode, and Audit only reports it. This was tested on amd64 Linux 6.12.113
-  and 6.18.56 (IG `TestSharedProductArgvAttached`: 2000 raced execs per
-  kernel of a static binary that writes a marker to stdout in its first
-  few instructions; no killed task produced marker output); arm64 was
-  load-tested only (6.18.54). The verdict has reason `argv_changed` or
-  `argv_unverified`. The parent sees the child killed by SIGKILL, not an
-  `EPERM` from `execve`.
+  SIGKILL to the task and Audit only reports it. IG counts a kill only when
+  SIGKILL is pending on the task after the send. A pending SIGKILL is fatal
+  before the task returns to user mode, so the new image does not run. In
+  IG `TestSharedProductArgvAttached` (amd64 Linux 6.12.113 and 6.18.56;
+  2000 raced execs per kernel of a static binary that writes a marker to
+  stdout in its first few instructions), no killed task produced marker
+  output. arm64 was load-tested only (6.18.54). A send that fails is not
+  retried: that task runs on, and the failure makes the node NotReady with
+  `ArgvCheckFault` (Health, below). The verdict has reason `argv_changed`
+  or `argv_unverified`. After a successful kill the parent sees the child
+  killed by SIGKILL, not an `EPERM` from `execve`.
 - A script started by path (`#!`, binfmt_misc) runs a second, interpreter
   pass whose argv is unknown. Under Strict, such a script is denied when an
   argv rule could match it. Write a rule on the interpreter's path or the
