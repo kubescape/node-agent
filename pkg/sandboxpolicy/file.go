@@ -182,6 +182,10 @@ type FileNode struct {
 	// FromImageUnavailable says why the file gadget cannot judge fromImage
 	// on this node's kernel; empty when it can.
 	FromImageUnavailable string
+	// ProcessMemoryUnavailable says why the file gadget cannot judge the
+	// memory reads of an envRead rule (processMemory) on this node's kernel;
+	// empty when it can.
+	ProcessMemoryUnavailable string
 }
 
 // aliasKind selects the aliases pathAliases adds to a rule's globs.
@@ -476,6 +480,15 @@ func TranslateFile(spec api.PolicySpec, shared map[string][]string, node FileNod
 			}
 			excepts = append(excepts, lifted...)
 		}
+		// The memory reads of an envRead rule need the gadget's
+		// ptrace_access_check program; the environ opens are judged anyway.
+		if identity.OtherProcess[r.Name] && len(excepts) == 0 && node.ProcessMemoryUnavailable != "" {
+			notEnforced("envRead memory access (/proc/<pid>/mem, process_vm_readv, ptrace attach, PTRACE_TRACEME) is not judged on this node: " + node.ProcessMemoryUnavailable)
+			if enforceDeny {
+				reasons = append(reasons, "envread-memory-unavailable")
+				notEnforceableDeny()
+			}
+		}
 		if len(reasons) > 0 {
 			report.Degraded = append(report.Degraded, api.DegradedRule{Rule: r.Name, Requested: requested, Effective: effective, Reason: strings.Join(sortedUnique(reasons), ",")})
 		}
@@ -490,9 +503,14 @@ func TranslateFile(spec api.PolicySpec, shared map[string][]string, node FileNod
 		case !hasPaths && !fromImage:
 			paths = []string{"/**"} // an empty target matches every file
 		}
+		// envRead also judges reading another process's memory (/proc/<pid>/mem,
+		// process_vm_readv, ptrace attach). Each except of an envRead rule lifts
+		// its whole target (expandIdentity), so a lifted rule judges neither.
+		otherProcess := identity.OtherProcess[r.Name]
 		plan.Doc.Policy.File.Rules = append(plan.Doc.Policy.File.Rules, filepolicy.Rule{
 			Name: r.Name, Action: string(r.Action), Mode: mode, Origin: r.Origin, Access: access,
-			Paths: sortedUnique(paths), FromImage: fromImage, OtherProcess: identity.OtherProcess[r.Name], Except: sortedUnique(excepts)})
+			Paths: sortedUnique(paths), FromImage: fromImage, OtherProcess: otherProcess,
+			ProcessMemory: otherProcess && len(excepts) == 0, Except: sortedUnique(excepts)})
 	}
 	for _, devices := range runtimeDevices {
 		devices.Name = freeName(devices.Name, names)

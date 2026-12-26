@@ -323,3 +323,35 @@ func TestCheckRelease(t *testing.T) {
 		}
 	}
 }
+
+// The memory hooks are the only optional ones: their mismatch never refuses
+// the gadget, and without them their programs are not expected live links.
+func TestMemoryHookOptional(t *testing.T) {
+	if len(memoryPrograms) != 2 || memoryPrograms["ig_file_traceme"] != "ptrace_traceme" {
+		t.Fatalf("memory programs %v", memoryPrograms)
+	}
+	required := requiredHooks()
+	for program, hook := range memoryPrograms {
+		if _, ok := required[hook]; ok {
+			t.Fatalf("%s is required", hook)
+		}
+		if Programs[program] != hook {
+			t.Fatalf("%s attaches to %q", program, Programs[program])
+		}
+	}
+	if len(required) != len(allHooks())-len(memoryPrograms) {
+		t.Fatalf("required hooks %v", required)
+	}
+	if p := attachedPrograms(true); len(p) != len(Programs) {
+		t.Fatalf("attached with the memory hooks: %v", p)
+	}
+	p := attachedPrograms(false)
+	if len(p) != len(Programs)-len(memoryPrograms) {
+		t.Fatalf("attached without the memory hooks: %v", p)
+	}
+	for program := range memoryPrograms {
+		if p[program] != "" {
+			t.Fatalf("%s attached without the memory hooks", program)
+		}
+	}
+}

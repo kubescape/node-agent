@@ -4396,20 +4396,76 @@ rule's own name, action, mode and origin:
 - `path` / `pathClass` becomes a file rule with `access: [read]`;
 - `imds: true` becomes an egress rule on the `imds` destination class;
 - `envRead: true` becomes a file read rule on `/**/environ` with the file
-  gadget's `otherProcess` flag: an open of another process's procfs `environ`
-  file under any proc mount is judged, and a process can still read its own.
-  Other ways to read another process's memory (`/proc/<pid>/mem`,
-  `process_vm_readv`, ptrace) are not part of envRead.
+  gadget's `otherProcess` and `processMemory` flags. The rule judges all four
+  ways to read another process's environment:
+  - an open of another process's procfs `environ` file, under any proc mount;
+  - an open of `/proc/<pid>/mem`;
+  - `process_vm_readv` (and `process_vm_writev`);
+  - ptrace attach and seize, and a child's `PTRACE_TRACEME`.
+
+  `pidfd_getfd` is judged under the same rule. The memory reads and
+  `pidfd_getfd` are judged at the kernel's ptrace access check in an attach
+  mode (`ptrace_access_check`). `PTRACE_TRACEME` is judged at
+  `ptrace_traceme`: it makes the parent the tracer, whose `PTRACE_PEEKDATA`
+  asks no ptrace access check, so the caller's binding judges it as a read of
+  the caller's memory by the parent. A process can still read its own environ and
+  memory. Every other process is judged, a child too: under an enforce
+  envRead deny, tracing a child (`strace cmd` seizes it, `gdb ./prog` has it
+  call `PTRACE_TRACEME`) is denied like attaching to a running process
+  (`gdb -p`). To trace there, use a policy without that deny, or audit mode. Reads in read mode only (`ps`, `top`,
+  `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
+  rule lifts its whole target, the memory reads included. Audit records each
+  way as a verdict (hook `file_open`, `ptrace` with the target's host pid in
+  `TargetPID`, or `ptrace_traceme` with the parent's) and blocks none. The
+  file gadget loads both memory programs on every kernel and attaches them
+  only when both hooks have the argument counts the programs handle. When
+  both hooks exist but one has more arguments, both programs still load:
+  the file gadget starts without attaching them and keeps enforcing
+  everything else, the environ opens included. When a hook is missing or
+  has fewer arguments, the programs do not load, so the file gadget does not
+  start: no file rule is enforced, the environ opens included, and the
+  policy is not ready (Ready=False with the start error). Every kernel the
+  gadget accepts (6.12 and later) has both hooks with the expected
+  arguments. In either case each envRead rule with no effective `except`
+  gets a `FileNotEnforced` note that names envRead memory access. Such a
+  rule in an enforce deny is also degraded (reason
+  `envread-memory-unavailable`), and the policy is not ready
+  (`NotEnforceable`). A rule that an effective
+  `except` lifts judges no memory read on any kernel, so it gets neither. An audit envRead rule keeps recording the environ
+  opens.
 
 A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted
 from the classes of identity deny rules, as `except` entries, so a provisioned
 service-account token in `credentialStore` stays readable under every path alias.
-Explicit deny paths are not subtracted (deny wins). A `deny` default and `false`
-targets are reported in the `IdentityNotEnforced` condition. A `deny` default in
-enforce mode runs in audit: it is listed under `degraded` (reason
-`not-enforceable`) and the policy is not ready (`NotEnforceable`), as for an
-enforce deny in the file and network sections.
+Explicit deny paths are not subtracted (deny wins). `false` targets are
+reported in the `IdentityNotEnforced` condition.
+
+A `deny` default becomes deny rules in the file and network sections, at the
+default's mode (`defaultMode`, else the policy mode) and origin
+(`defaultOrigin`). The file and network section defaults stay as written:
+- `default/identity-paths`: a read deny on the identity classes
+  `credentialStore`, `sshKeys` and `cloudConfig` (`identityPathClasses`; the
+  class catalog has no category marking, so a new identity class is added
+  there), with their shared and policy additions. The paths of the identity
+  allow rules are subtracted as `except` entries, as for class denies. The
+  container's service account token
+  (`/var/run/secrets/kubernetes.io/serviceaccount/token`, in
+  `credentialStore`) is always subtracted too, with the aliases of an except
+  entry (`/run/...` and the atomic-writer `..<timestamp>` path). An explicit
+  identity deny of the token still denies it.
+- `default/identity-imds`: an egress deny on `imds`, unless an identity
+  `imds: true` allow rule exists.
+- `default/identity-envread`: the envRead deny (all four ways, see above),
+  unless an identity `envRead: true` allow rule exists.
+
+A name that is taken gets a `~N` suffix. The policy's readiness comes from
+those rules alone: an enforce deny default is Ready when the file and network
+translators can enforce its rules (a class that does not resolve is
+`ClassUnresolved`; a node that cannot judge memory reads is degraded with
+reason `envread-memory-unavailable`), and an audit one runs in audit with no
+degraded entry. A policy with only an identity deny default now has file and
+network sections, so it starts the file and network gadgets.
 
 A file `write` also covers a change of a file's access or modification time
 (`touch`, `utimensat`, `futimens`) and of its extended attributes, set or
