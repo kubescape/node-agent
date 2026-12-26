@@ -129,15 +129,19 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 	return err
 }
 
-func (cw *ContainerWatcher) admitRunningContainer(container *containercollection.Container) {
+// admitRunningContainer reports whether this admission restored a runtime
+// instance that the watcher previously removed at the end of profiling.
+func (cw *ContainerWatcher) admitRunningContainer(container *containercollection.Container) bool {
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
 	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
-		return
+		return false
 	}
 	cw.lateAdmissions.Store(container, struct{}{})
 	cw.containerCollection.AddContainer(container)
 	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
 		cw.lateAdmissions.Delete(container)
+		return false
 	}
+	return cw.removedAfterEOL != nil && cw.removedAfterEOL.Remove(container.Runtime.ContainerID)
 }

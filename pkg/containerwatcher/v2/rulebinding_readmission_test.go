@@ -50,14 +50,15 @@ func (*rebindRuntime) ListPodSandbox(context.Context, *runtimeapi.ListPodSandbox
 	return &runtimeapi.ListPodSandboxResponse{Items: []*runtimeapi.PodSandbox{{Id: "sandbox"}}}, nil
 }
 
-func TestRebindAfterDeferredCleanup(t *testing.T) {
+func newRebindWatcher(t *testing.T) (*ContainerWatcher, corev1.Pod) {
+	t.Helper()
 	socket := filepath.Join(t.TempDir(), "runtime.sock")
 	listener, err := net.Listen("unix", socket)
 	require.NoError(t, err)
 	server := grpc.NewServer()
 	runtimeapi.RegisterRuntimeServiceServer(server, &rebindRuntime{})
 	go func() { _ = server.Serve(listener) }()
-	defer server.Stop()
+	t.Cleanup(server.Stop)
 
 	pod := corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{Kind: "Pod", APIVersion: "v1"},
@@ -80,17 +81,57 @@ func TestRebindAfterDeferredCleanup(t *testing.T) {
 		objectCache:         &countingObjectCache{k8sCache: &countingK8sObjectCache{}},
 		runtime:             &runtimeconfig.RuntimeConfig{Name: igtypes.RuntimeNameContainerd, SocketPath: socket, RuntimeProtocol: runtimeconfig.RuntimeProtocolCRI},
 	}
-	defer cw.pool.StopWait()
+	t.Cleanup(cw.pool.StopWait)
 	shared := cw.objectCache.K8sObjectCache()
 	require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(cw.containerCallback)))
-	defer cw.containerCollection.Close()
+	t.Cleanup(cw.containerCollection.Close)
+	t.Cleanup(cancel)
+	// Initialize the mock map before polling it from a different goroutine.
+	shared.SetSharedContainerData("current", nil)
+	shared.DeleteSharedContainerData("current")
+	return &cw, pod
+}
+
+func TestUnbindBeforeFirstProfileEOL(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	add := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, pod)
+	remove := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+
+	// A previous instance of this container finished profiling. The new
+	// instance is already running, but its runtime add has not arrived yet.
+	previous := makeTestContainer("previous", "default", "web", "app", 1)
+	cw.containerCollection.AddContainer(previous)
+	cw.addRunningContainers(&add)
+	cw.unregisterContainer(previous)
+	cw.addRunningContainers(&remove)
+	require.Nil(t, cw.containerCollection.GetContainer("previous"))
+
+	cw.callbacks = []containercollection.FuncNotify{cw.containerCallbackAsync}
+	cw.addRunningContainers(&add)
+	require.NoError(t, cw.restoreBoundPod(t.Context(), boundPod{pod.Namespace, pod.Name, pod.UID}))
+	current := cw.containerCollection.GetContainer("current")
+	require.NotNil(t, current)
+	shared := cw.objectCache.K8sObjectCache()
+	require.Eventually(t, func() bool { return shared.GetSharedContainerData("current") != nil }, time.Second, time.Millisecond)
+	cw.addRunningContainers(&remove)
+	require.Same(t, current, cw.containerCollection.GetContainer("current"), "unbinding must not end active profiling")
+	require.NotNil(t, shared.GetSharedContainerData("current"))
+
+	cw.unregisterContainer(current)
+	require.Nil(t, cw.containerCollection.GetContainer("current"))
+	require.Nil(t, shared.GetSharedContainerData("current"))
+}
+
+func TestRebindAfterDeferredCleanup(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	events := *cw.ruleBindingPodNotify
+	shared := cw.objectCache.K8sObjectCache()
 	done := make(chan struct{})
 	go func() { defer close(done); cw.startRunningContainers() }()
-	defer func() { cancel(); close(events); <-done }()
+	defer func() { close(events); <-done }()
 	original := makeTestContainer("current", "default", "web", "app", 1)
 	cw.containerCollection.AddContainer(original)
-	// Start with an already monitored instance. Populate the mock before
-	// polling it, since its backing map is allocated on the first write.
+	// Start with an already monitored instance.
 	data, err := cw.getSharedWatchedContainerData(original)
 	require.NoError(t, err)
 	shared.SetSharedContainerData("current", data)

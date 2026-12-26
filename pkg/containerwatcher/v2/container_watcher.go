@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 
 	mapset "github.com/deckarep/golang-set/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
@@ -126,6 +127,9 @@ type ContainerWatcher struct {
 	// Keep the instance check and ID-based removal together with respect
 	// to namespace re-admission. Collection callbacks never take this lock.
 	admissionMu sync.Mutex
+	// Guarded by admissionMu. Remember runtime IDs, not reusable pod names
+	// or pointers to containers that have left the collection.
+	removedAfterEOL *lru.Cache[string, struct{}]
 	// Serialize EOL decisions with binding notifications. Only containers
 	// retained at EOL need a second look when their pod loses its rules.
 	bindingMu               sync.Mutex

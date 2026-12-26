@@ -10,6 +10,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/utils-k8s-go/wlid"
 	"github.com/cenkalti/backoff"
+	lru "github.com/hashicorp/golang-lru/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -409,11 +410,23 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
+	remove := func() {
+		if cw.cfg.EnableRuntimeDetection {
+			// A removed instance may exit without any further callback.
+			// Eviction conservatively lets a later admission profile to EOL.
+			if cw.removedAfterEOL == nil {
+				const maxRemovedContainers = 4096
+				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+			}
+			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
+		}
+		cw.removeContainer(container)
+	}
 	if removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
 		// the synchronous collection callback.
-		if !removeIfUnbound(k8sPodID, func() { cw.removeContainer(container) }) {
+		if !removeIfUnbound(k8sPodID, remove) {
 			cw.bindingMu.Lock()
 			cw.ruleManagedPods.Add(k8sPodID)
 			cw.deferEOLLocked(k8sPodID, container)
@@ -421,7 +434,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		}
 		return
 	}
-	cw.removeContainer(container)
+	remove()
 }
 
 func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {

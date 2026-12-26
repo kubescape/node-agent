@@ -94,14 +94,12 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 			return nil
 		}
 		c := &containers[i]
-		cw.admitRunningContainer(c)
-		switch cw.containerCollection.GetContainer(c.Runtime.ContainerID) {
-		case nil:
-			return fmt.Errorf("could not restore container %s", c.Runtime.ContainerID)
-		case c:
-			// Profiling already ended. Re-arm deferred cleanup for this new
-			// instance, or remove it if the binding disappeared during admission.
+		if cw.admitRunningContainer(c) {
+			// Discovery can beat the runtime add for a new container. Only
+			// re-arm cleanup when this exact runtime ID already reached EOL.
 			cw.unregisterContainer(c)
+		} else if cw.containerCollection.GetContainer(c.Runtime.ContainerID) == nil {
+			return fmt.Errorf("could not restore container %s", c.Runtime.ContainerID)
 		}
 	}
 	return err
