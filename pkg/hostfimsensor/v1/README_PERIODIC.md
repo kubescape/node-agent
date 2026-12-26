@@ -128,7 +128,7 @@ The periodic scanner detects the following types of changes:
 
 On Linux, the scanner also compares the status change time, which a program cannot set directly. A write is therefore reported as a modify event when the size stays the same and the old modification time is restored. Some limits remain:
 
-- A change that moves only the status change time, such as an extended attribute, is reported as a modify event too.
+- A change that moves only the status change time, such as an extended attribute, is reported as a modify event too, each time, because it must not hide a later write in deduplication.
 - If the permissions, the owner or the number of hard links also change, such a write is reported only as a chmod event.
 
 If the content and the permissions or the owner change between two scans, both a modify and a chmod event are reported. A file that is moved or renamed and also gets other permissions or another owner is reported as moved or renamed and as chmod. If the file is also written, it can be reported as deleted and created.

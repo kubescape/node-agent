@@ -3,6 +3,7 @@
 package hostfimsensor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/exporters"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // periodicScans starts a periodic sensor with de-duplication. The returned function scans once and
@@ -149,4 +151,28 @@ func TestPeriodicDeduplicationOfWritesWithASmallCache(t *testing.T) {
 	got := scan()
 	t.Logf("second write after three other changes, cache size 2: %q", got)
 	assert.Empty(t, got)
+}
+
+// A change of only the status change time can be an extended attribute. It must not use the time
+// window of the writes.
+func TestPeriodicDeduplicationKeepsAWriteAfterAnExtendedAttribute(t *testing.T) {
+	hostPath := t.TempDir()
+	shadow := filepath.Join(hostPath, "etc", "shadow")
+	require.NoError(t, os.Mkdir(filepath.Join(hostPath, "etc"), 0o755))
+	require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
+	scan := periodicScans(t, hostPath, HostFimPathConfig{Path: "/etc", OnChange: true})
+
+	time.Sleep(20 * time.Millisecond) // the kernel clock of the status change time moves every few milliseconds
+	err := unix.Setxattr(shadow, "user.test", []byte("x"), 0)
+	if errors.Is(err, unix.ENOTSUP) {
+		t.Skip("the filesystem of the test directory has no extended attributes")
+	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"change /etc/shadow"}, scan(), "extended attribute")
+
+	require.NoError(t, os.WriteFile(shadow, []byte("ab"), 0o600))
+	assert.Equal(t, []string{"change /etc/shadow"}, scan(), "first write")
+
+	require.NoError(t, os.WriteFile(shadow, []byte("abc"), 0o600))
+	assert.Empty(t, scan(), "second write")
 }

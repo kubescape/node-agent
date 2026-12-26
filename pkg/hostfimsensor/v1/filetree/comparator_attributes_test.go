@@ -30,11 +30,13 @@ func TestChangesOfAPathThatStays(t *testing.T) {
 		{"hard link and content of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Nlink++; n.Size++ }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
 		{"set-user-ID bit of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Mode |= uint32(os.ModeSetuid) }, []ChangeType{ChangeTypeChmod}},
 		{"file replaced by one of the same size and time", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
+		{"file replaced by one with another link count", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++; n.Nlink++ }, []ChangeType{ChangeTypeModify}},
 		{"file replaced by one with another mode", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++; n.Mode ^= 0o022 }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
 		{"file replaced by a pipe with the same mode", "shadow", func(_ *testing.T, n *FileNode) { n.Mode |= uint32(os.ModeNamedPipe) }, []ChangeType{ChangeTypeModify}},
 		{"mode of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022 }, []ChangeType{ChangeTypeChmod}},
 		{"owner of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Uid++ }, []ChangeType{ChangeTypeChmod}},
 		{"directory replaced by one with the same mode and owner", "cron.d", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
+		{"directory replaced by a file with the same permissions and owner", "cron.d", func(_ *testing.T, n *FileNode) { n.IsDir = false; n.Mode &^= uint32(os.ModeDir); n.Nlink-- }, []ChangeType{ChangeTypeModify}},
 		{"link count of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Nlink++ }, nil},
 		{"time and size of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mtime = n.Mtime.Add(time.Hour); n.Size++ }, nil},
 	}

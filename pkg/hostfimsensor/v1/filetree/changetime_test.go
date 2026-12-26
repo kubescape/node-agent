@@ -3,6 +3,7 @@
 package filetree
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The changes are made on disk, so that both snapshots contain what the kernel reports.
@@ -27,6 +29,17 @@ func TestStatusChangeTimeOfAFileOnDisk(t *testing.T) {
 	chmod := func(t *testing.T, path string) {
 		require.NoError(t, os.Chmod(path, 0o644))
 	}
+	setAttribute := func(t *testing.T, path string) {
+		err := unix.Setxattr(path, "user.test", []byte("x"), 0)
+		if errors.Is(err, unix.ENOTSUP) {
+			t.Skip("the filesystem of the test directory has no extended attributes")
+		}
+		require.NoError(t, err)
+	}
+	replace := func(t *testing.T, path string) {
+		require.NoError(t, os.WriteFile(path+".new", []byte("port=2"), 0o600))
+		require.NoError(t, os.Rename(path+".new", path))
+	}
 	read := func(t *testing.T, path string) {
 		_, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -39,9 +52,11 @@ func TestStatusChangeTimeOfAFileOnDisk(t *testing.T) {
 		{"read", []func(*testing.T, string){read}, nil},
 		{"written, same size", []func(*testing.T, string){write}, []ChangeType{ChangeTypeModify}},
 		{"written, same size, old modification time restored", []func(*testing.T, string){write, restore}, []ChangeType{ChangeTypeModify}},
+		{"extended attribute", []func(*testing.T, string){setAttribute}, []ChangeType{ChangeTypeModify}},
 		{"chmod", []func(*testing.T, string){chmod}, []ChangeType{ChangeTypeChmod}},
 		{"hard link outside the directory", []func(*testing.T, string){link}, []ChangeType{ChangeTypeChmod}},
 		{"hard link, written, old modification time restored", []func(*testing.T, string){link, write, restore}, []ChangeType{ChangeTypeChmod}},
+		{"replaced by another file", []func(*testing.T, string){replace}, []ChangeType{ChangeTypeModify}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

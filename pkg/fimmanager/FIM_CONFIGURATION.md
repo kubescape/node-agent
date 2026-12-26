@@ -145,7 +145,7 @@ With `periodic`, a hard link that is created or removed also gives a chmod for t
 - **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). Names that match `excludePatterns` are left out too, there are none by default. The options are in `fim.periodicConfig`.
 - **Not readable**: if a part of a `path` cannot be read at the start, node-agent stops. Later, that part keeps its last known state and a warning is logged. Its changes are reported when it can be read again.
 - **Too many entries**: if a `path` reaches `maxSnapshotNodes` (100000) at the start, node-agent stops. Later, an error is logged and the scan is not used. The next good scan is compared with the last good one.
-- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time.
+- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time, also a change event where only the status change time is new.
 
 ### 3. Batch Configuration
 
