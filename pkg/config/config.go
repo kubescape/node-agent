@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
@@ -439,6 +440,43 @@ func positiveSelector(s string) bool {
 	return false
 }
 
+// envOnlyKeys are the options without a default. viper does not know them when the
+// file omits them, and Unmarshal then skips their environment variable.
+var envOnlyKeys = []string{
+	"applicationProfileServiceEnabled",
+	"dBpf",
+	"dCapSys",
+	"dDns",
+	"dExec",
+	"dExit",
+	"dFork",
+	"dHardlink",
+	"dHttp",
+	"dIouring",
+	"dKmod",
+	"dNetwork",
+	"dOpen",
+	"dPtrace",
+	"dRandomx",
+	"dSeccomp",
+	"dSsh",
+	"dSymlink",
+	"dTop",
+	"dUnshare",
+	"excludeJsonPaths",
+	"excludeNamespaces",
+	"httpDetectionEnabled",
+	"includeNamespaces",
+	"malwareDetectionEnabled",
+	"networkServiceEnabled",
+	"nodeProfileServiceEnabled",
+	"prometheusExporterEnabled",
+	"runtimeDetectionEnabled",
+	"sbomGenerationEnabled",
+	"seccompServiceEnabled",
+	"storageRPCBudget",
+}
+
 // LoadConfig reads configuration from file or environment variables.
 func LoadConfig(path string) (Config, error) {
 	return LoadConfigOptional(path, true)
@@ -617,6 +655,11 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("hostSensorExcludedSensors", []string{})
 
 	viper.AutomaticEnv()
+	for _, key := range envOnlyKeys {
+		if err := viper.BindEnv(key); err != nil {
+			return Config{}, fmt.Errorf("binding %s to the environment: %w", key, err)
+		}
+	}
 
 	if err := viper.ReadInConfig(); err != nil {
 		var notFound viper.ConfigFileNotFoundError
@@ -633,6 +676,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
+	config.normalizeLists()
 	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
@@ -713,6 +757,33 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// normalizeLists removes the spaces that stay around the entries of a comma-separated list.
+// The entries are compared exactly, so " monitoring" would match no namespace.
+func (c *Config) normalizeLists() {
+	blank := func(name string) bool { return strings.TrimSpace(name) == "" }
+	for _, list := range [][]string{c.ExcludeJsonPaths, c.ExcludeNamespaces, c.IncludeNamespaces} {
+		for i := range list {
+			// a blank entry stays as it is: "" would match the objects that have no namespace
+			if !blank(list[i]) {
+				list[i] = strings.TrimSpace(list[i])
+			}
+		}
+	}
+	// In the file, "" excludes the objects that have no namespace. In the variable, it is only a stray comma.
+	if os.Getenv("EXCLUDENAMESPACES") != "" {
+		c.ExcludeNamespaces = slices.DeleteFunc(c.ExcludeNamespaces, blank)
+	}
+	// An include list without any name still includes no namespace. Without the list, all would be monitored.
+	if len(c.IncludeNamespaces) > 0 && !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return !blank(name) }) {
+		logger.L().Warning("includeNamespaces has only blank entries, so it matches no named namespace")
+	}
+	for _, name := range slices.Concat(c.ExcludeNamespaces, c.IncludeNamespaces) {
+		if errs := validation.IsDNS1123Label(name); !blank(name) && len(errs) != 0 {
+			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
+		}
+	}
 }
 
 // restoreExcludeLabelKeys puts the label keys of excludeLabels back as written

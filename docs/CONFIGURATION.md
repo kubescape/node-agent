@@ -54,7 +54,7 @@ data:
 
 ### 2. Environment Variables
 
-All configuration options can be set via environment variables. Viper automatically maps them:
+Every top-level option except the maps (`excludeLabels`) can be set with an environment variable: its name in upper case. A list is comma-separated, and spaces around the entries of `excludeNamespaces`, `includeNamespaces` and `excludeJsonPaths` are ignored. Viper automatically maps them:
 
 ```bash
 # Example: Set max image size to 10GB
@@ -297,8 +297,8 @@ an enabled agent return.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `excludeNamespaces` | []string | `[]` | Namespaces to ignore |
-| `includeNamespaces` | []string | `[]` | Only monitor these namespaces |
+| `excludeNamespaces` | []string | `[]` | Namespaces to ignore. An empty entry, such as `[""]`, ignores containers without a Kubernetes namespace, but not the host. It works only in the file: blank entries of the environment variable are dropped |
+| `includeNamespaces` | []string | `[]` | Only monitor these namespaces. A list with only blank entries, such as `[""]` or `","`, monitors no named namespace. An empty entry still matches containers without a Kubernetes namespace |
 | `namespaceFilterFile` | string | `""` | Optional mounted JSON file for live namespace filtering; overrides the two static namespace lists |
 | `excludeLabels` | map[string][]string | `{}` | Pod labels to exclude |
 | `excludeJsonPaths` | []string | `[]` | JSON paths to exclude from profiles |
