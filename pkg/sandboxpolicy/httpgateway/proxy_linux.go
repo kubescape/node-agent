@@ -365,7 +365,7 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 	for i, p := range append(slices.Clone(paths), terminating...) {
 		id, err := r.attachProxy(p)
 		if err != nil {
-			if i >= len(paths) && errors.Is(err, fs.ErrNotExist) {
+			if i >= len(paths) && errors.As(err, new(*CgroupMissingError)) {
 				continue
 			}
 			errs = append(errs, err)
@@ -429,7 +429,11 @@ func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 	}
 	fd, err := unix.Openat2(int(root.Fd()), strings.TrimPrefix(rel, "/"), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
-		return nil, 0, fmt.Errorf("httpgateway: open gateway pod cgroup %s: %w", rel, err)
+		err = fmt.Errorf("httpgateway: open gateway pod cgroup %s: %w", rel, err)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = &CgroupMissingError{Path: rel, Err: err}
+		}
+		return nil, 0, err
 	}
 	f := os.NewFile(uintptr(fd), filepath.Join(r.cgroupRoot, clean))
 	var fs unix.Statfs_t
@@ -592,7 +596,11 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
-	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
+	now := time.Now()
+	if m.opts.Now != nil {
+		now = m.opts.Now()
+	}
+	if err := m.missingCgroups.classify(m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating), now); err != nil {
 		return err
 	}
 	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)

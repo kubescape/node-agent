@@ -111,6 +111,8 @@ type Manager struct {
 	proxyKick atomic.Int64
 	// proxyState is the outcome of the last refreshProxy (nil: none yet).
 	proxyState atomic.Pointer[proxyState]
+	// missingCgroups are the gateway pod cgroups the last refreshes could not find.
+	missingCgroups missingCgroups
 
 	// skipMu orders the container events' skip writes with the reconcile's;
 	// closed (under it) stops them once Close has begun.
@@ -266,7 +268,8 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		ticker := time.NewTicker(opts.RefreshInterval)
 		defer ticker.Stop()
 		for {
-			if err := m.Refresh(runCtx); err != nil && runCtx.Err() == nil {
+			// A new gateway pod's cgroup that does not exist yet is retried quietly.
+			if err := withoutPending(m.Refresh(runCtx)); err != nil && runCtx.Err() == nil {
 				m.report(err)
 			}
 			select {

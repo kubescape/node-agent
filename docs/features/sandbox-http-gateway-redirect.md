@@ -953,7 +953,12 @@ gets a full new set attached before the old links go, so it is never without
 a limit; when that attach fails, the old links stay. A terminating gateway pod
 (with a deletion timestamp) stays limited while its cgroup exists; once the
 cgroup is gone it is skipped, so it does not hold back the release of other
-stale links.
+stale links. A new gateway pod (a gateway roll) is listed before the kubelet
+makes its cgroup. Until the cgroup exists, the pod has no limit, the probe
+counts the gateway as unlimited, and stale links are not released, as for any
+failed attach. Every reconcile tries again. node-agent does not report it for `ProxyCgroupGrace` (1 minute). A
+cgroup that is still missing after that is reported at error level, with how
+long it was missing. Any other attach error is reported at once.
 
 **Capabilities.** The limit sits on the cgroup socket hooks. Raw and packet
 sockets skip them, with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach

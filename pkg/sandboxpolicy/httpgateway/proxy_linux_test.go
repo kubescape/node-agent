@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -996,6 +997,43 @@ func TestProxyReadiness(t *testing.T) {
 	}
 	if calls != refreshes {
 		t.Errorf("the probe asked Proxy %d times", calls-refreshes)
+	}
+}
+
+// TestProxyNewPodCgroupQuiet: a new gateway pod whose cgroup does not exist yet keeps the gateway
+// unlimited and is retried, but the refresh loop reports it only after ProxyCgroupGrace.
+func TestProxyNewPodCgroupQuiet(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(nil)
+	next := rel(p.cgroup) + "/proxy-next"
+	now := time.Unix(1000, 0)
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{
+		Now: func() time.Time { return now },
+		Proxy: func(context.Context) (ProxySpec, error) {
+			return ProxySpec{Cgroups: []string{rel(p.proxy), next}, Deny: deny}, nil
+		},
+	}}
+	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
+	err := m.refreshProxy(context.Background())
+	if err == nil {
+		t.Fatal("a missing gateway pod cgroup was attached")
+	}
+	if got := withoutPending(errors.Join(err)); got != nil {
+		t.Errorf("a new pod's missing cgroup is reported at once: %v", got)
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy while the new gateway pod has no limit")
+	}
+	now = now.Add(ProxyCgroupGrace)
+	if got := withoutPending(errors.Join(m.refreshProxy(context.Background()))); got == nil || !strings.Contains(got.Error(), "open gateway pod cgroup") {
+		t.Errorf("a cgroup missing past the grace is not reported: %v", got)
+	}
+	p.mkcgroup("proxy-next")
+	if err := m.refreshProxy(context.Background()); err != nil {
+		t.Fatalf("the cgroup exists now: %v", err)
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("unlimited after both gateway pods were limited")
 	}
 }
 
