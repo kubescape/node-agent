@@ -106,6 +106,9 @@ type SharedEngineConfig struct {
 	// classChange: the image advertises the live class change (read at
 	// selection, sharedImageClassChange).
 	classChange bool
+	// argv: the image advertises argv facts (fullruntime.SharedArgvAnnotation,
+	// read at selection).
+	argv bool
 	// Image names the trusted shared image in Store (an explicit OCI target
 	// is pretrusted by IG, not signature-verified here; the product start
 	// also binds its manifest digest).
@@ -179,6 +182,9 @@ type sharedNode interface {
 	KernelEventCounters() (fullruntime.KernelEventCounters, error)
 	FailClosedHealth() (fullruntime.SharedFailClosedHealth, error)
 	FactHealth() (fullruntime.SharedFactHealth, error)
+	// ArgvHealth is the argv witness (IG SUB-10871); ErrSharedNativeUnavailable
+	// on an object without argv facts.
+	ArgvHealth() (fullruntime.SharedArgvHealth, error)
 	// HeldLeaks lists the exec accounts with a suspected leak or unreaped
 	// processes, those of gone containers included.
 	HeldLeaks() ([]fullruntime.SharedHeldLeak, error)
@@ -247,6 +253,10 @@ type SharedEngine struct {
 	// (read at agent start); nodeClassChange answers with it until the
 	// node starts.
 	imageClassChange bool
+	// imageArgv: the product image advertises argv facts (read at agent
+	// start from the digest-pinned image); without it an argv plan is
+	// refused before Bind.
+	imageArgv bool
 
 	// unavailable is the product start's refusal at agent start (kernel or
 	// image selection, manifest binding, profile): nothing ever starts, and
@@ -505,7 +515,7 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	if id == "" || config.Program == nil || config.Acquire == nil || config.Binding.CgroupID == 0 || config.Binding.PID == 0 || config.Binding.ContainerName == "" {
 		return nil, fmt.Errorf("shared binding requires an instance ID, program, lease, cgroup, init PID and container name")
 	}
-	if _, _, err := sharedPublishInput(config.Binding, config.Plan, config.Program); err != nil {
+	if _, _, err := sharedPublishInput(config.Binding, config.Plan, config.Program, e.imageArgv); err != nil {
 		return nil, err // refused before Bind: no route slot is reserved; the caller still owns its lease
 	}
 	node, err := e.ensureNode(ctx)
@@ -555,11 +565,12 @@ const execCapacityDetail = "the node's exec binding limit is reached (slots boun
 
 // sharedPublishInput runs the publication checks that need no binding
 // session: a valid kernel program, and a plan the shared engine can bind
-// (exactly one policy, D3, and no argv predicate, D1). Start runs them before
+// (exactly one policy, D3, and argv predicates only on an image that
+// advertises them). Start runs them before
 // Bind, so a plan that would be refused at Activate never reserves one of the
 // node's route slots: IG keeps a removed, never-published binding's slot
 // until node teardown.
-func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
+func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram, argv bool) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
 	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}
@@ -575,7 +586,7 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 	if err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}
-	if err := sharedAdmitArgv(source); err != nil { // D1: argv refused
+	if err := sharedAdmitArgv(source, argv); err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}
 	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
@@ -598,14 +609,20 @@ func imageOnlyExec(p *fullpolicy.Policy) bool {
 }
 
 // sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
-// in any rule or exception while the shared product evaluator cannot produce
-// the argv fact. It returns IG's own error, so the refusal and the Ready
-// reason are the same as IG's admission at Compile; it only moves the refusal
-// before Bind. StdinIsPipe alone is the stdin fact, not argv.
-func sharedAdmitArgv(p *fullpolicy.Policy) error {
+// in any rule or exception unless the shared product evaluator produces the
+// argv fact and the product image advertises it (image, the
+// enforce-exec-shared-argv annotation of the digest-pinned image). It
+// returns IG's own error type, so the Ready reason is the same as IG's
+// admission at Publish; it only moves the refusal before Bind. StdinIsPipe
+// alone is the stdin fact, not argv.
+func sharedAdmitArgv(p *fullpolicy.Policy, image bool) error {
 	support := fullruntime.SharedProductFactSupport()[fullruntime.SharedPredicateTargetArgv]
-	if support == fullruntime.SharedFactSupported {
+	if support == fullruntime.SharedFactSupported && image {
 		return nil
+	}
+	if support == fullruntime.SharedFactSupported {
+		// The evaluator has the fact but this image does not carry it.
+		support = fullruntime.SharedFactNotYet
 	}
 	usesArgv := func(t fullpolicy.Target) bool {
 		return t.Argv != nil && (len(t.Argv.Contains) != 0 || len(t.Argv.Prefix) != 0)
@@ -1112,7 +1129,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if i.terminal != nil {
 		return fullruntime.PublicationResult{}, terminalBindingError(i.terminal)
 	}
-	input, header, err := sharedPublishInput(i.binding, plan, program)
+	input, header, err := sharedPublishInput(i.binding, plan, program, i.engine.imageArgv)
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
@@ -1569,6 +1586,12 @@ type SharedNodeHealth struct {
 	BindingFaults                  error
 	Started                        bool
 	Ready, FailClosedErr, FactsErr error
+	// ArgvErr is the argv witness fault: a failed Strict kill of the commit
+	// check or an unreadable witness (IG makes the node NotReady for both).
+	// HasArgv: the object has argv facts (Argv is read).
+	ArgvErr error
+	HasArgv bool
+	Argv    fullruntime.SharedArgvHealth
 	// Degraded is the node's Degraded conditions.
 	Degraded    error
 	CountersErr error
@@ -1606,6 +1629,11 @@ func (e *SharedEngine) Health() SharedNodeHealth {
 	h := SharedNodeHealth{Started: true, Ready: node.Ready(), BindingFaults: e.bindingFaults(), Degraded: node.Degraded()}
 	h.FailClosed, h.FailClosedErr = node.FailClosedHealth()
 	h.Facts, h.FactsErr = node.FactHealth()
+	h.Argv, h.ArgvErr = node.ArgvHealth()
+	h.HasArgv = !errors.Is(h.ArgvErr, fullruntime.ErrSharedNativeUnavailable)
+	if !h.HasArgv {
+		h.ArgvErr = nil
+	}
 	h.Counters, h.CountersErr = node.KernelEventCounters()
 	h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
 	var scopes []uint64
@@ -1979,6 +2007,13 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 			reasons["FactWitnessUnavailable"] = struct{}{}
 			details = append(details, "fact witness: "+h.FactsErr.Error())
 		}
+		if h.ArgvErr != nil {
+			reasons["ArgvCheckFault"] = struct{}{}
+			details = append(details, "argv check: "+h.ArgvErr.Error())
+		} else if h.HasArgv {
+			details = append(details, fmt.Sprintf("argv read=%d overBound=%d interpreter=%d checked=%d changed=%d unverified=%d killed=%d",
+				h.Argv.Read, h.Argv.OverCount+h.Argv.OverBytes, h.Argv.Interp, h.Argv.Armed, h.Argv.Changed, h.Argv.VerifyFault, h.Argv.Killed))
+		}
 		// An unreadable counter is unknown, never zero.
 		if h.CountersErr == nil {
 			details = append(details, fmt.Sprintf("verdict events submitted=%d lost=%d observationErrors=%d", h.Counters.Submitted, h.Counters.Lost, h.Counters.ObservationErrors))
@@ -2130,6 +2165,10 @@ func (n *realSharedNode) KernelEventCounters() (fullruntime.KernelEventCounters,
 
 func (n *realSharedNode) FailClosedHealth() (fullruntime.SharedFailClosedHealth, error) {
 	return n.node.FailClosedHealth()
+}
+
+func (n *realSharedNode) ArgvHealth() (fullruntime.SharedArgvHealth, error) {
+	return n.node.ArgvHealth()
 }
 
 func (n *realSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
