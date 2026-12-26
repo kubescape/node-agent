@@ -5,10 +5,12 @@ package hostfimsensor
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
+	"github.com/opcoder0/fanotify"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +78,9 @@ func TestFanotifyWatchMissingPathAndRecovery(t *testing.T) {
 
 	expectChange := func(contents string) {
 		t.Helper()
+		info, err := os.Stat(watched)
+		require.NoError(t, err)
+		stat := info.Sys().(*syscall.Stat_t)
 		require.Eventually(t, func() bool {
 			if err := os.WriteFile(watched, []byte(contents), 0600); err != nil {
 				t.Error(err)
@@ -83,7 +88,8 @@ func TestFanotifyWatchMissingPathAndRecovery(t *testing.T) {
 			}
 			select {
 			case event := <-recorder.events:
-				return event.GetEventType() == fimtypes.FimEventTypeChange && event.GetPath() == "/watched"
+				return event.GetEventType() == fimtypes.FimEventTypeChange && event.GetPath() == "/watched" &&
+					event.GetFileInode() == stat.Ino && event.GetFileDevice() == uint64(stat.Dev)
 			default:
 				return false
 			}
@@ -91,7 +97,25 @@ func TestFanotifyWatchMissingPathAndRecovery(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(watched, nil, 0600))
 	expectChange("first")
-	require.NoError(t, os.Remove(watched))
+	require.NoError(t, os.Rename(watched, watched+".old"))
 	require.NoError(t, os.WriteFile(watched, nil, 0600))
 	expectChange("second")
+}
+
+// Retire with queued events before the reader has had a chance to run.
+func TestFanotifyRetirementDrainsQueuedEvents(t *testing.T) {
+	requireFanotify(t)
+	dir := t.TempDir()
+	listener, err := newFanotifyListener(dir, fanotify.FileCreated)
+	require.NoError(t, err)
+	defer listener.release()
+	defer listener.close()
+	for _, name := range []string{"first", "second"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0600))
+	}
+	listener.retire()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "later"), nil, 0600))
+	var names []string
+	listener.run(func(event fanotify.Event) { names = append(names, event.FileName) })
+	require.ElementsMatch(t, []string{"first", "second"}, names)
 }

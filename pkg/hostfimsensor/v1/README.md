@@ -145,6 +145,8 @@ To use the fanotify implementation, the following requirements must be met:
 
 Fanotify monitors the object at each configured path. It checks the path every second and replaces its mark when a file, directory or symlink target changes. It retries missing paths and logs when monitoring is restored. Changes to a replacement before it is marked can be missed. Many programs replace a file instead of writing to it, so configuring its parent directory can reduce that gap.
 
+The old mark stops accepting changes after the new reader starts. Its reader finishes processing queued events before closing. Shutdown joins the readers without waiting for a periodic path check blocked on a mount. A blocked check exits when the filesystem call returns and releases any unused replacement.
+
 node-agent keeps each configured path open. If a filesystem is mounted at such a path, and `/host` is mounted with `HostToContainer`, the host cannot unmount that filesystem while FIM runs.
 
 #### Fallback Behavior

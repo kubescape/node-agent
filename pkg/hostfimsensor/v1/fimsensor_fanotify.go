@@ -302,29 +302,58 @@ func (h *HostFimSensorFanotify) watchPath(watch fanotifyWatch) {
 		}()
 		return finished
 	}
-	retire := func(listener *fanotifyListener, finished chan struct{}) {
-		if listener == nil {
-			return
-		}
-		listener.close()
-		<-finished
-		listener.release()
-	}
 	if current != nil {
 		done = start(current)
 	}
-	defer func() { retire(current, done) }()
+	updates := make(chan *fanotifyListener)
+	go watch.replacements(h.stopWatches, updates)
+	for {
+		select {
+		case <-h.stopWatches:
+			if current != nil {
+				current.close()
+				<-done
+				current.release()
+			}
+			return
+		case next := <-updates:
+			nextDone := start(next)
+			if current != nil {
+				current.retire()
+				<-done
+				current.close()
+				current.release()
+			}
+			current, done = next, nextDone
+			logger.L().Info("FIM monitoring restored for configured path", helpers.String("path", watch.path))
+		}
+	}
+}
 
+// A stat or open on an unavailable mount can block in the kernel. Keep
+// those probes independent of the readers that Stop must join. The probe
+// owns each new listener until the supervisor accepts it.
+func (watch fanotifyWatch) replacements(stop <-chan struct{}, updates chan<- *fanotifyListener) {
+	var current os.FileInfo
+	if watch.listener != nil {
+		current = watch.listener.info
+	}
 	ticker := time.NewTicker(watchCheckInterval)
 	defer ticker.Stop()
 	warned := current == nil
 	for {
 		select {
-		case <-h.stopWatches:
+		case <-stop:
 			return
 		case <-ticker.C:
 			info, err := os.Stat(watch.path)
-			if err == nil && current != nil && os.SameFile(info, current.info) {
+			// Stop may have returned while the filesystem was unavailable.
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err == nil && current != nil && os.SameFile(info, current) {
 				warned = false
 				continue
 			}
@@ -336,6 +365,13 @@ func (h *HostFimSensorFanotify) watchPath(watch fanotifyWatch) {
 			if err != nil {
 				continue
 			}
+			select {
+			case <-stop:
+				next.close()
+				next.release()
+				return
+			default:
+			}
 			// The path may have changed again while the new mark was made.
 			info, err = os.Stat(watch.path)
 			if err != nil || !os.SameFile(info, next.info) {
@@ -343,11 +379,15 @@ func (h *HostFimSensorFanotify) watchPath(watch fanotifyWatch) {
 				next.release()
 				continue
 			}
-			nextDone := start(next)
-			retire(current, done)
-			current, done = next, nextDone
-			warned = false
-			logger.L().Info("FIM monitoring restored for configured path", helpers.String("path", watch.path))
+			select {
+			case updates <- next:
+				current = next.info
+				warned = false
+			case <-stop:
+				next.close()
+				next.release()
+				return
+			}
 		}
 	}
 }
