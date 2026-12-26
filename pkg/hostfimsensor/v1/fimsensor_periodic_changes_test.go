@@ -257,7 +257,7 @@ func TestPeriodicDeduplicationKeepsAChangeAfterARepeatedWrite(t *testing.T) {
 	}
 }
 
-// The directories are scanned one after the other. Only what changes in between is reported again.
+// The directories are scanned one after the other. What changes in between is reported too.
 func TestPeriodicDeduplicationOfAChangeDuringAScan(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -302,7 +302,18 @@ func TestPeriodicDeduplicationOfAChangeDuringAScan(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 				require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666))
 			},
-			[]string{"change /etc/shadow", "chmod /etc/shadow"},
+			// the new status change time could also come from another write
+			[]string{"change /etc/shadow", "change /etc/shadow", "chmod /etc/shadow"},
+		},
+		{
+			"replaced after other permissions",
+			func(t *testing.T, etc string) { require.NoError(t, os.Chmod(filepath.Join(etc, "shadow"), 0o666)) },
+			func(t *testing.T, etc string) {
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "..", "new"), []byte("b"), 0o600))
+				require.NoError(t, os.Chmod(filepath.Join(etc, "..", "new"), 0o666))
+				require.NoError(t, os.Rename(filepath.Join(etc, "..", "new"), filepath.Join(etc, "shadow")))
+			},
+			[]string{"chmod /etc/shadow", "change /etc/shadow", "chmod /etc/shadow"},
 		},
 		{
 			"other permissions for a directory twice",
@@ -336,24 +347,52 @@ func TestPeriodicDeduplicationOfAChangeDuringAScan(t *testing.T) {
 			require.Empty(t, scan())
 
 			tt.before(t, etc)
-			for i, path := range paths {
-				if i == 1 {
-					tt.during(t, etc)
-				}
-				require.NoError(t, sensor.createSnapshotForDirectory(path, false))
-				snapshots := sensor.directorySnapshots[path.Path]
-				for _, change := range sensor.comparator.CompareSnapshots(snapshots.GetPreviousSnapshot(), snapshots.GetCurrentSnapshot()) {
-					sensor.reportChange(change, path)
-				}
-			}
-
-			events := []string{}
-			for _, event := range sensor.batchCollector.currentBatch {
-				events = append(events, string(event.GetEventType())+" "+event.GetPath())
-			}
+			events := scanWithAChange(t, sensor, paths, func() { tt.during(t, etc) })
 			assert.Equal(t, tt.events, events)
 		})
 	}
+}
+
+// The last snapshots of two directories can differ too, if a file changed between the scans before.
+func TestPeriodicDeduplicationWithDifferentLastSnapshots(t *testing.T) {
+	hostPath := t.TempDir()
+	etc := filepath.Join(hostPath, "etc")
+	shadow := filepath.Join(etc, "shadow")
+	require.NoError(t, os.Mkdir(etc, 0o755))
+	require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
+	paths := []HostFimPathConfig{{Path: "/etc", OnChange: true}, {Path: "/", OnChange: true}}
+	sensor, scan := periodicSensorWithCache(t, hostPath, 1000, paths...)
+	require.Empty(t, scan())
+
+	require.NoError(t, os.Chmod(shadow, 0o666))
+	require.NoError(t, sensor.createSnapshotForDirectory(paths[1], false))
+	require.NoError(t, os.Chmod(shadow, 0o600))
+	hiddenWrite(t, shadow, "b")
+	events := scanWithAChange(t, sensor, paths, func() {
+		require.NoError(t, os.Chmod(shadow, 0o666))
+		hiddenWrite(t, shadow, "c")
+	})
+	assert.Equal(t, []string{"change /etc/shadow", "change /etc/shadow"}, events)
+}
+
+// scanWithAChange scans two directories like performScan, with a change after the first one
+func scanWithAChange(t *testing.T, sensor *HostFimSensorPeriodic, paths []HostFimPathConfig, change func()) []string {
+	t.Helper()
+	for i, path := range paths {
+		if i == 1 {
+			change()
+		}
+		require.NoError(t, sensor.createSnapshotForDirectory(path, false))
+		snapshots := sensor.directorySnapshots[path.Path]
+		for _, change := range sensor.comparator.CompareSnapshots(snapshots.GetPreviousSnapshot(), snapshots.GetCurrentSnapshot()) {
+			sensor.reportChange(change, path)
+		}
+	}
+	events := []string{}
+	for _, event := range sensor.batchCollector.currentBatch {
+		events = append(events, string(event.GetEventType())+" "+event.GetPath())
+	}
+	return events
 }
 
 // hiddenWrite writes content of the same size and sets the old modification time again

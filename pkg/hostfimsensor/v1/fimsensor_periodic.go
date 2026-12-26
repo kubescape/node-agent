@@ -31,8 +31,7 @@ type HostFimSensorPeriodic struct {
 	comparator         *filetree.TreeComparator
 	scanTicker         *time.Ticker
 	lastScanTime       time.Time
-	scanEvents         map[string]struct{}           // non-write events that the running scan has reported
-	scanNodes          map[string]*filetree.FileNode // last reported version of the changed files in the running scan
+	scanEvents         map[string]struct{} // non-write events that the running scan has reported
 	scanMutex          sync.Mutex
 }
 
@@ -212,7 +211,6 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 	var totalChanges int
 	h.scanEvents = make(map[string]struct{})
-	h.scanNodes = make(map[string]*filetree.FileNode)
 
 	// Scan each configured directory individually
 	for _, dirConfig := range h.config.PathConfigs {
@@ -290,20 +288,27 @@ func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirCon
 // only if another configured directory has it in the same scan.
 func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
 	if change.Type == filetree.ChangeTypeModify || change.Type == filetree.ChangeTypeChmod {
-		if change.IsWrite() {
-			file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
-			if h.dedupCache.isDuplicate(file, event.GetEventType()) {
-				return true
-			}
-		}
-		// The directories are scanned one after the other, so the file can change again in between.
-		// Compare with the version that was reported, not with one that was left out as a duplicate.
-		changed := eventKey(event.GetPath(), event.GetEventType())
-		if reported, exists := h.scanNodes[changed]; exists && !change.IsNewSince(reported) {
+		node := change.NewNode
+		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), node.Device, node.Inode)
+		if change.IsWrite() && h.dedupCache.isDuplicate(file, event.GetEventType()) {
 			return true
 		}
-		h.scanNodes[changed] = change.NewNode
-		return false
+		// The directories are scanned one after the other, so the file can change again in between.
+		// Leave out only what was reported with the same values: a second event is better than none.
+		// The entries of a directory change its size, times and link count, but have their own events.
+		var values string
+		switch {
+		case change.Type == filetree.ChangeTypeChmod && node.IsDir:
+			values = fmt.Sprintf("%o:%d:%d", node.Mode, node.Uid, node.Gid)
+		case change.Type == filetree.ChangeTypeChmod:
+			values = fmt.Sprintf("%o:%d:%d:%d", node.Mode, node.Uid, node.Gid, node.Nlink)
+		case !node.IsDir:
+			values = fmt.Sprintf("%d:%d:%d", node.Size, node.Mtime.UnixNano(), node.Ctime.UnixNano())
+		}
+		key := eventKey(file, event.GetEventType()) + "\x00" + values
+		_, exists := h.scanEvents[key]
+		h.scanEvents[key] = struct{}{}
+		return exists
 	}
 	key := eventKey(event.GetPath(), event.GetEventType())
 	_, exists := h.scanEvents[key]
