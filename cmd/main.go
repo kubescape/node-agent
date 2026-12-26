@@ -314,10 +314,12 @@ func main() {
 	var seccompManager seccompmanager.SeccompManagerClient
 	var seccompWatcher seccompprofilewatcher.SeccompProfileWatcher
 	if cfg.EnableSeccomp {
-		seccompManager, err = seccompmanagerv1.NewSeccompManager()
+		manager, err := seccompmanagerv1.NewSeccompManager()
 		if err != nil {
 			logger.L().Ctx(ctx).Fatal("error creating SeccompManager", helpers.Error(err))
 		}
+		defer manager.Close()
+		seccompManager = manager
 		// Create SeccompProfile client based on configured backend
 		seccompClient := storage.CreateSeccompProfileClient(cfg.SeccompProfileBackend, storageClient.GetStorageClient(), k8sClient.GetDynamicClient())
 		seccompWatcher = seccompprofilewatcher.NewSeccompProfileWatcher(seccompClient, seccompManager)
