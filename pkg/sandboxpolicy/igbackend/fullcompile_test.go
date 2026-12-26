@@ -15,7 +15,7 @@ func fullPlan() sandboxpolicy.Plan {
 	yes, no := true, false
 	return sandboxpolicy.Plan{Revision: "combined-revision", Policies: []sandboxpolicy.CompiledPolicy{
 		{Identity: sandboxpolicy.PolicyIdentity{UID: "uid-one"}, Revision: "revision-one", Mode: "enforce", RootRole: "root", Exec: api.ExecSection{Rules: []api.ExecRule{{Rule: api.Rule{Name: "full-rule", Origin: testOrigin("imported/profile"), Action: "allow", Mode: "audit", Actor: &api.Actor{Path: []string{"/actor/*"}, FromImage: &no, Ancestor: &api.Ancestor{Path: []string{"/ancestor"}, Depth: 4}, Role: []string{"root", "worker"}, UID: []int64{0, 1000}, Container: []string{"app", "sidecar"}}}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/*"}, FromImage: &yes, FSType: []string{"tmpfs", "memfd", "deleted", "overlay"}}, Argv: &api.ArgvPredicate{Contains: []string{"needle", "other"}, Prefix: []string{"/bin/", "--"}, StdinIsPipe: &no}, SetRole: "worker"}}}}},
-		{Identity: sandboxpolicy.PolicyIdentity{UID: "uid-two"}, Revision: "revision-two", Mode: "audit", RootRole: "other-root", Exec: api.ExecSection{Default: "deny"}},
+		{Identity: sandboxpolicy.PolicyIdentity{UID: "uid-two"}, Revision: "revision-two", Mode: "audit", RootRole: "root", Exec: api.ExecSection{Default: "deny"}},
 	}}
 }
 func TestCompileFullPreservesResolvedVocabulary(t *testing.T) {
@@ -28,8 +28,11 @@ func TestCompileFullPreservesResolvedVocabulary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// uid-two's deny default adds the loader deny rule after uid-one's rule.
-	if h.Generation != 7 || h.PolicyCount != 2 || h.RuleCount != 2 {
+	// The two policies merge into one (mergeFull): uid-one's rule, uid-two's
+	// loader deny (its deny default), and the merge's class rule (uid-one
+	// enforces, but its only rule is audit and the merged default is
+	// uid-two's audit deny).
+	if h.Generation != 7 || h.PolicyCount != 1 || h.RuleCount != 3 {
 		t.Fatalf("header: %+v", h)
 	}
 	r, err := fullpolicy.Decode[fullpolicy.KernelRule](got.Entries[h.RuleBase])
@@ -43,7 +46,7 @@ func TestCompileFullPreservesResolvedVocabulary(t *testing.T) {
 	if !reflect.DeepEqual(counts, []uint32{1, 1, 1, 2, 2, 2, 4, 2, 2}) {
 		t.Fatalf("lost predicates: %v", counts)
 	}
-	for i, want := range []fullpolicy.KernelPolicy{{Default: 0, Mode: 2}, {Default: 2, Mode: 1}} {
+	for i, want := range []fullpolicy.KernelPolicy{{Default: 2, Mode: 1}} {
 		p, err := fullpolicy.Decode[fullpolicy.KernelPolicy](got.Entries[fullpolicy.KernelPolicyBase+i])
 		if err != nil {
 			t.Fatal(err)
@@ -52,7 +55,7 @@ func TestCompileFullPreservesResolvedVocabulary(t *testing.T) {
 			t.Fatalf("policy%d: %+v", i, p)
 		}
 	}
-	if len(got.Rules) != 2 || got.Rules[1].Origin != loaderOrigin || got.Rules[0].PolicyID != "uid-one" || got.Rules[0].Revision != "revision-one" || got.Rules[0].Origin != "imported/profile" {
+	if len(got.Rules) != 3 || got.Rules[1].Origin != loaderOrigin || got.Rules[2].Origin != mergeOrigin || got.Rules[0].PolicyID != "uid-one" || got.Rules[0].Origin != "imported/profile" {
 		t.Fatalf("provenance: %+v", got.Rules)
 	}
 	// API mutation after compilation cannot alter any frozen-map bytes or names.
@@ -120,7 +123,7 @@ func TestCompileFullRetainsAcceptedRoleEpochs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 1; i++ { // one merged policy, under the route ID uid-one
 		entry, err := fullpolicy.Decode[fullpolicy.KernelPolicy](p.Entries[fullpolicy.KernelPolicyBase+i])
 		if err != nil {
 			t.Fatal(err)

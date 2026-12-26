@@ -72,19 +72,21 @@ func TestSectionsResetTheirOwnPins(t *testing.T) {
 	for _, tc := range []struct {
 		prefix string
 		start  func() error
+		// also: earlier layouts of the section, removed too.
+		also []string
 	}{
 		{privruntime.MapPrefix, func() error {
 			b, _ := NewPrivilege(&fakePrivilegeEngine{}, nil, "n")
 			return b.Prepare(ctx, []sandboxpolicy.Plan{privPlan("r1", privPolicy("p1", "deny"))})
-		}},
+		}, nil},
 		{netruntime.MapPrefix, func() error {
 			b, _ := NewNetwork(&fakeNetworkEngine{}, nil, "n")
 			return b.Prepare(ctx, []sandboxpolicy.Plan{privPlan("r1", netPolicy("p1", "allow", denyTestNet))})
-		}},
+		}, []string{netruntime.LegacyMapPrefix}},
 		{fileruntime.MapPrefix, func() error {
 			b, _ := NewFile(&fakeFileEngine{}, nil, "n")
 			return b.Prepare(ctx, []sandboxpolicy.Plan{privPlan("r1", filePolicy("p1", "deny"))})
-		}},
+		}, nil},
 	} {
 		resets.Lock()
 		resets.prefixes = nil
@@ -95,8 +97,8 @@ func TestSectionsResetTheirOwnPins(t *testing.T) {
 		resets.Lock()
 		got := slices.Clone(resets.prefixes)
 		resets.Unlock()
-		if !slices.Equal(got, []string{tc.prefix}) {
-			t.Fatalf("reset prefixes %v, want [%s]", got, tc.prefix)
+		if want := append([]string{tc.prefix}, tc.also...); !slices.Equal(got, want) {
+			t.Fatalf("reset prefixes %v, want %v", got, want)
 		}
 	}
 }

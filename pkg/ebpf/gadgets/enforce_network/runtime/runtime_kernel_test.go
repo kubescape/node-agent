@@ -17,6 +17,10 @@ package runtime
 //	NETWORK_CGROUP_PATH         its cgroup v2 path, for example /system.slice/docker-<id>.scope
 //	NETWORK_OTHER_CONTAINER_ID  a container that is never bound
 //
+// Or, with no container runtime (a VM kernel), NETWORK_LOCAL_CGROUPS=1 in
+// place of the three container variables: the test makes two cgroup v2
+// children and runs the probes in them (`docker run` cases skip).
+//
 // Optional, for `docker run` under a default deny: a cgroup that holds new
 // containers (bound before they start) and the image to run.
 //
@@ -27,6 +31,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,6 +140,41 @@ try:
         s = socket.socket(v4, udp)
         s.connect(("192.0.2.7", port))
         s.sendto(b"x", (host, port))
+    elif kind in ("tcp4-listen", "tcp6-listen"):
+        s = socket.socket(v4 if kind == "tcp4-listen" else v6, tcp)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
+        s.listen(1)
+    elif kind == "unix-listen":
+        # Not an inet socket: not judged, like an AF_UNIX connect.
+        s = socket.socket(socket.AF_UNIX, tcp)
+        s.bind("\0netgadget-%s-%d" % (host, port))
+        s.listen(1)
+    elif kind == "raw4-bind":
+        # A raw socket: another datagram protocol, judged at bind.
+        socket.socket(v4, socket.SOCK_RAW, socket.IPPROTO_UDP).bind((host, port))
+    elif kind == "tcp4-bind":
+        # A stream bind without a listen: judged at bind.
+        s = socket.socket(v4, tcp)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
+    elif kind == "tcp4-listen-unbound":
+        socket.socket(v4, tcp).listen(1)
+    elif kind in ("udp4-bind", "udp6-bind"):
+        socket.socket(v4 if kind == "udp4-bind" else v6, udp).bind((host, port))
+    elif kind == "tcp4-accept-later":
+        # Listens and queues one connection, prints READY, then accepts
+        # after a line on stdin: the accept runs under the policy of then.
+        l = socket.socket(v4, tcp)
+        l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        l.bind((host, port))
+        l.listen(1)
+        c = socket.socket(v4, tcp)
+        c.connect((host if host != "0.0.0.0" else "127.0.0.1", port))
+        print("READY", flush=True)
+        sys.stdin.readline()
+        l.settimeout(1)
+        l.accept()
     print("OK")
 except socket.timeout:
     print("timeout")
@@ -148,8 +188,9 @@ type verdict struct {
 }
 
 // Hook values of the verdict event (enum net_hook in program.bpf.c). The
-// fault hook (2) reports a structural fault seen in an LSM hook.
-var lsmHooks = []uint32{0, 1, netHookFault}
+// fault hook (2) reports a structural fault seen in an LSM hook; 3 to 5 are
+// socket_bind, socket_listen and socket_accept.
+var lsmHooks = []uint32{0, 1, netHookFault, 3, 4, 5}
 
 const netHookFault = 2
 
@@ -163,6 +204,8 @@ type kernelFixture struct {
 	mu        sync.Mutex
 	verdicts  []verdict
 	hooks     map[uint32]int
+	// ports: per hook, the [dst, local] ports of its verdicts.
+	ports map[uint32][][2]uint16
 }
 
 func identity(t *testing.T, runtime, id, cgroupPath string) ContainerIdentity {
@@ -181,9 +224,46 @@ func newKernelFixture(t *testing.T) *kernelFixture {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
+	if os.Getenv("NETWORK_LOCAL_CGROUPS") == "1" {
+		return &kernelFixture{ctx: ctx, id: localCgroup(t, "a"), other: localCgroup(t, "b"),
+			container: identity(t, "local", "cg:/netgadget-test-a", "/netgadget-test-a")}
+	}
 	id := os.Getenv("NETWORK_CONTAINER_ID")
 	return &kernelFixture{ctx: ctx, id: id, other: os.Getenv("NETWORK_OTHER_CONTAINER_ID"),
 		container: identity(t, "docker", id, os.Getenv("NETWORK_CGROUP_PATH"))}
+}
+
+// localCgroup makes the cgroup v2 child /netgadget-test-<name> (mounting
+// cgroup2 first when the VM has none) and returns its probe container name,
+// "cg:" and the cgroup path.
+func localCgroup(t *testing.T, name string) string {
+	t.Helper()
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		if err := unix.Mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, ""); err != nil {
+			t.Fatalf("mount cgroup2: %v", err)
+		}
+	}
+	path := "/netgadget-test-" + name
+	if err := os.Mkdir("/sys/fs/cgroup"+path, 0o755); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove("/sys/fs/cgroup" + path) })
+	return "cg:" + path
+}
+
+// exec returns a command that runs argv in a container: docker exec, or for
+// a local cgroup ("cg:<path>") a shell that moves itself into it first.
+func (f *kernelFixture) exec(container string, argv ...string) *exec.Cmd {
+	if path, ok := strings.CutPrefix(container, "cg:"); ok {
+		script := `echo $$ > /sys/fs/cgroup` + path + `/cgroup.procs && exec "$@"`
+		return exec.CommandContext(f.ctx, "sh", append([]string{"-c", script, "sh"}, argv...)...)
+	}
+	return exec.CommandContext(f.ctx, "docker", append([]string{"exec", "-i", container}, argv...)...)
+}
+
+// command returns the probe command for a container.
+func (f *kernelFixture) command(container string, args ...string) *exec.Cmd {
+	return f.exec(container, append([]string{"python3", "-c", probe}, args...)...)
 }
 
 // cleanPins gives the test empty state: every load of the gadget re-opens the
@@ -199,9 +279,17 @@ func cleanPins(t *testing.T) {
 // start runs the gadget. It returns the StartGadget error instead of failing.
 func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 	t.Helper()
+	return f.startWith(t, compiled, nil)
+}
+
+// startWith starts the gadget with extra gadget parameters (test switches,
+// which admit fault injection).
+func (f *kernelFixture) startWith(t *testing.T, compiled netpolicy.Compiled, extra map[string]string) error {
+	t.Helper()
 	cleanPins(t)
 	f.compiled = compiled
 	f.hooks = map[uint32]int{}
+	f.ports = map[uint32][][2]uint16{}
 	store, err := orasoci.NewFromTar(f.ctx, os.Getenv("NETWORK_IMAGE_ARCHIVE"))
 	if err != nil {
 		t.Fatal(err)
@@ -234,6 +322,7 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 		ds := gc.GetDataSources()["verdict"]
 		ruleID, deny, mode, isDef := ds.GetField("rule_id"), ds.GetField("deny"), ds.GetField("mode"), ds.GetField("is_default")
 		hook := ds.GetField("hook_raw")
+		dstPort, localPort := ds.GetField("dst.port"), ds.GetField("local.port")
 		return ds.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
 			var v verdict
 			h, _ := hook.Uint32(data)
@@ -247,15 +336,22 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 			f.mu.Lock()
 			f.verdicts = append(f.verdicts, v)
 			f.hooks[h]++
+			dp, _ := dstPort.Uint16(data)
+			lp, _ := localPort.Uint16(data)
+			f.ports[h] = append(f.ports[h], [2]uint16{dp, lp})
 			f.mu.Unlock()
 			return nil
 		}, 100)
 	}))
+	values := map[string]string{}
+	for k, v := range extra {
+		values["operator.oci.ebpf."+k] = v
+	}
 	desired := &api.GadgetInstance{Id: "network-kernel-test", GadgetConfig: &api.GadgetRunRequest{Version: api.VersionGadgetRunProtocol,
-		ImageName: os.Getenv("NETWORK_IMAGE")}}
+		ImageName: os.Getenv("NETWORK_IMAGE"), ParamValues: values}}
 	if err := manager.StartGadget(f.ctx, desired, gadgetcontext.WithOrasReadonlyTarget(store),
 		gadgetcontext.WithAdditionalDataOperators(handler, New(), events),
-		WithConfig(Config{Policy: compiled})); err != nil {
+		WithConfig(Config{Policy: compiled, FaultInjection: len(extra) > 0})); err != nil {
 		return err
 	}
 	t.Cleanup(func() { manager.StopGadget(context.Background(), desired.Id) })
@@ -278,9 +374,9 @@ func (f *kernelFixture) checkHooks(t *testing.T) {
 // call runs the probe in a container and returns its result line.
 func (f *kernelFixture) call(t *testing.T, container, kind, host string, port int) string {
 	t.Helper()
-	out, err := exec.CommandContext(f.ctx, "docker", "exec", container, "python3", "-c", probe, kind, host, fmt.Sprint(port)).CombinedOutput()
+	out, err := f.command(container, kind, host, fmt.Sprint(port)).CombinedOutput()
 	if err != nil {
-		t.Fatalf("docker exec %s: %v: %s", kind, err, out)
+		t.Fatalf("probe %s: %v: %s", kind, err, out)
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -380,7 +476,7 @@ func checkLoaded(t *testing.T) {
 		}
 		prog.Close()
 	}
-	for _, p := range []string{"ig_net_connect", "ig_net_sendmsg"} {
+	for _, p := range slices.Sorted(maps.Keys(Programs)) {
 		t.Logf("program %s loaded: %v", p, loaded[p])
 		if !loaded[p] {
 			t.Errorf("program %s is not loaded", p)
@@ -480,8 +576,8 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 1}); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.CommandContext(f.ctx, "docker", "exec", f.id, "true").CombinedOutput(); err != nil {
-			t.Fatalf("docker exec under default deny: %v: %s", err, out)
+		if out, err := f.exec(f.id, "true").CombinedOutput(); err != nil {
+			t.Fatalf("exec under default deny: %v: %s", err, out)
 		}
 		f.expect(t, f.id, "tcp4", "192.0.2.7", 80, "EPERM")
 		f.expect(t, f.id, "tcp4", "127.0.0.1", 9, kernel[probeCase{"tcp4", "127.0.0.1", 9}])
@@ -496,7 +592,7 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		}
 		defer os.Remove(child)
 		before, _ := f.bindings.SlotFaults(1)
-		cmd := exec.CommandContext(f.ctx, "docker", "exec", f.id, "sh", "-c", "sleep 2; exec python3 -c \"$0\" tcp4 127.0.0.1 9", probe)
+		cmd := f.exec(f.id, "sh", "-c", "sleep 2; exec python3 -c \"$0\" tcp4 127.0.0.1 9", probe)
 		var out strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Start(); err != nil {
@@ -534,6 +630,9 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		f.expect(t, f.id, "tcp4", "192.0.2.1", 80, kernel[denied[0]])
 	})
 	t.Run("docker run under default deny", func(t *testing.T) {
+		if os.Getenv("NETWORK_LOCAL_CGROUPS") == "1" {
+			t.Skip("docker run needs the Docker fixture, not NETWORK_LOCAL_CGROUPS")
+		}
 		parent, image := os.Getenv("NETWORK_PARENT_CGROUP"), os.Getenv("NETWORK_RUN_IMAGE")
 		if parent == "" || image == "" {
 			t.Skip("NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")

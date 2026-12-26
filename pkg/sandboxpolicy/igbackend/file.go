@@ -15,9 +15,12 @@ import (
 func CheckFile(hostRoot string) error { return checkBPFLSM(hostRoot, sandboxpolicy.SectionFile) }
 
 // FileNode describes this node for the file translation: fromImage needs an
-// overlay inode layout the gadget can read (fileruntime.FromImageUnavailable).
+// overlay inode layout the gadget can read (fileruntime.FromImageUnavailable),
+// and the memory reads of envRead the ptrace_access_check program
+// (fileruntime.ProcessMemoryUnavailable).
 func FileNode() sandboxpolicy.FileNode {
-	return sandboxpolicy.FileNode{FromImageUnavailable: fileruntime.FromImageUnavailable()}
+	return sandboxpolicy.FileNode{FromImageUnavailable: fileruntime.FromImageUnavailable(),
+		ProcessMemoryUnavailable: fileruntime.ProcessMemoryUnavailable()}
 }
 
 // FileConfig is what one enforce_file instance starts with. It has the fields

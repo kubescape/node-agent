@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 
 	mapset "github.com/deckarep/golang-set/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
@@ -55,6 +56,7 @@ type ContainerWatcher struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	namespaceFilterDone chan struct{}
+	bindingWatchDone    chan struct{}
 	lateAdmissions      sync.Map // keyed by container pointer to distinguish readmissions
 	clusterName         string
 	agentStartTime      time.Time
@@ -121,8 +123,20 @@ type ContainerWatcher struct {
 	cachedHostID   string
 
 	// Cache and state
-	objectCache             objectcache.ObjectCache
+	objectCache objectcache.ObjectCache
+	// Keep the instance check and ID-based removal together with respect
+	// to namespace re-admission. Collection callbacks never take this lock.
+	admissionMu sync.Mutex
+	// Guarded by admissionMu. Remember runtime IDs, not reusable pod names
+	// or pointers to containers that have left the collection.
+	removedAfterEOL *lru.Cache[string, struct{}]
+	// Serialize EOL decisions with binding notifications. Only containers
+	// retained at EOL need a second look when their pod loses its rules.
+	bindingMu               sync.Mutex
+	activeInstances         map[*containercollection.Container]struct{}
+	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
+	removeIfUnbound         func(podID string, remove func()) bool
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
 	metrics                 metricsmanager.MetricsManager
 	ruleBindingPodNotify    *chan rulebindingmanager.RuleBindingNotify
@@ -550,6 +564,10 @@ func (cw *ContainerWatcher) Stop() {
 	// Finish reload/reconciliation before closing the container collection.
 	if cw.namespaceFilterDone != nil {
 		<-cw.namespaceFilterDone
+	}
+
+	if cw.bindingWatchDone != nil {
+		<-cw.bindingWatchDone
 	}
 
 	// Stop container manager

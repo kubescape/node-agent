@@ -195,6 +195,9 @@ type CompiledPolicy struct {
 	// controller counts it an exec policy (desiredPolicy.hasExec).
 	// Unexported: not part of any revision or digest.
 	importsExec bool
+	// execPlaceholder: Compile generated the exec placeholder rule
+	// (sourcePlaceholderRule), not an imported rule of the same shape.
+	execPlaceholder bool
 }
 
 // carriesExec reports whether p reaches the exec engine: it has an exec

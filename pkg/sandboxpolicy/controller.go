@@ -779,8 +779,10 @@ func servesEnforce(p CompiledPolicy, section string) bool {
 	switch section {
 	case SectionNetwork:
 		if n := p.Network; n != nil {
-			e := n.Egress.Policy.Egress
-			return n.Egress.Policy.Mode == enforce || e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+			enforces := func(e netpolicy.Section) bool {
+				return e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+			}
+			return n.Egress.Policy.Mode == enforce || enforces(n.Egress.Policy.Egress) || enforces(n.Egress.Policy.Listen)
 		}
 	case SectionFile:
 		if f := p.File; f != nil {
@@ -1825,14 +1827,18 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
+			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
 			for _, p := range selected {
 				uid := string(p.identity.UID)
+				if kept[p.identity] {
+					continue // still enforced as written by the kept Audit route
+				}
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 				failedHere[uid] = true
 			}
 			for _, p := range old.plan.Policies {
 				uid := string(p.Identity.UID)
-				if failedHere[uid] {
+				if failedHere[uid] || kept[p.Identity] {
 					continue // selected: already joined above
 				}
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
