@@ -187,6 +187,87 @@ func TestDynamicStatusWriterCarriesBypassOnNextWrite(t *testing.T) {
 	}
 }
 
+// Fail-open windows alone never cause a write: they go out with the gate change
+// that comes with them. A store that prunes them (an older CRD) does not make
+// every refresh write.
+func TestDynamicStatusWriterCarriesWindowsWithTheGate(t *testing.T) {
+	h := newStatusWriteHarness(t)
+	h.report.Status.HTTP = &api.HTTPNodeStatus{BoundPods: 1, Gate: api.HTTPGateRedirecting}
+	if !h.writeAt(0) {
+		t.Fatal("first report not written")
+	}
+	opened := metav1.NewTime(h.start.Add(time.Second))
+	h.report.Status.HTTP.FailOpenWindows = []api.HTTPFailOpenWindow{{OpenedAt: opened}}
+	h.report.Status.HTTP.Gate = api.HTTPGateFailingOpen
+	if !h.writeAt(2 * time.Second) {
+		t.Fatal("gate change not written")
+	}
+	closed := metav1.NewTime(h.start.Add(time.Minute))
+	h.report.Status.HTTP.FailOpenWindows[0].ClosedAt = &closed
+	h.report.Status.HTTP.Gate = api.HTTPGateRedirecting
+	if !h.writeAt(time.Minute + time.Second) {
+		t.Fatal("gate change not written")
+	}
+	if got := h.read().Status.HTTP.FailOpenWindows; len(got) != 1 || got[0].ClosedAt == nil || !got[0].ClosedAt.Equal(&closed) {
+		t.Fatalf("stored windows %+v", got)
+	}
+	// Pruned by the API server: the stored report has none; the report has one.
+	next := h.read().Status.DeepCopy()
+	stored := next.DeepCopy()
+	stored.HTTP.FailOpenWindows = nil
+	next.LastReported = metav1.NewTime(stored.LastReported.Add(5 * time.Second))
+	if statusWriteDue(stored, next) {
+		t.Fatal("windows the store pruned make a write due")
+	}
+}
+
+// A window that closes while the next one opens leaves the gate failing_open in
+// both reports: the windows alone make the write due once the store has a list
+// (review of #1427). A difference below the API's second does not.
+func TestDynamicStatusWriterWritesAWindowCloseUnderAnOpenGate(t *testing.T) {
+	h := newStatusWriteHarness(t)
+	openedA := metav1.NewTime(h.start.Add(time.Second))
+	h.report.Status.HTTP = &api.HTTPNodeStatus{BoundPods: 1, Gate: api.HTTPGateFailingOpen,
+		FailOpenWindows: []api.HTTPFailOpenWindow{{OpenedAt: openedA}}}
+	if !h.writeAt(2 * time.Second) {
+		t.Fatal("first report not written")
+	}
+	h.report.Status.HTTP.FailOpenWindows[0].OpenedAt = metav1.NewTime(openedA.Add(300 * time.Millisecond))
+	if h.writeAt(5 * time.Second) {
+		t.Fatal("a sub-second difference written")
+	}
+	h.report.Status.HTTP.FailOpenWindows[0].OpenedAt = openedA
+	closedA, openedB := metav1.NewTime(h.start.Add(12*time.Second)), metav1.NewTime(h.start.Add(13*time.Second))
+	h.report.Status.HTTP.FailOpenWindows = []api.HTTPFailOpenWindow{{OpenedAt: openedA, ClosedAt: &closedA}, {OpenedAt: openedB}}
+	if !h.writeAt(15 * time.Second) {
+		t.Fatal("window A closed and B opened under a failing_open gate: not written")
+	}
+	if got := h.read().Status.HTTP.FailOpenWindows; len(got) != 2 || got[0].ClosedAt == nil {
+		t.Fatalf("stored windows %+v", got)
+	}
+}
+
+// With no list stored, a window that opened and closed between two writes
+// goes out with the heartbeat: a missing list may be the API server's pruning.
+func TestDynamicStatusWriterCarriesAFirstWindowOnTheHeartbeat(t *testing.T) {
+	h := newStatusWriteHarness(t)
+	h.report.Status.HTTP = &api.HTTPNodeStatus{BoundPods: 1, Gate: api.HTTPGateRedirecting}
+	if !h.writeAt(0) {
+		t.Fatal("first report not written")
+	}
+	opened, closed := metav1.NewTime(h.start.Add(time.Second)), metav1.NewTime(h.start.Add(20*time.Second))
+	h.report.Status.HTTP.FailOpenWindows = []api.HTTPFailOpenWindow{{OpenedAt: opened, ClosedAt: &closed}}
+	if h.writeAt(30 * time.Second) {
+		t.Fatal("windows alone written over a store without a list")
+	}
+	if !h.writeAt(StatusHeartbeat) {
+		t.Fatal("heartbeat not written")
+	}
+	if got := h.read().Status.HTTP.FailOpenWindows; len(got) != 1 || got[0].ClosedAt == nil || !got[0].ClosedAt.Equal(&closed) {
+		t.Fatalf("stored windows %+v", got)
+	}
+}
+
 // A stored lastReported in the future (clock step) does not stop the writes.
 func TestDynamicStatusWriterWritesWhenStoredReportIsAhead(t *testing.T) {
 	h := newStatusWriteHarness(t)
