@@ -779,8 +779,10 @@ func servesEnforce(p CompiledPolicy, section string) bool {
 	switch section {
 	case SectionNetwork:
 		if n := p.Network; n != nil {
-			e := n.Egress.Policy.Egress
-			return n.Egress.Policy.Mode == enforce || e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+			enforces := func(e netpolicy.Section) bool {
+				return e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+			}
+			return n.Egress.Policy.Mode == enforce || enforces(n.Egress.Policy.Egress) || enforces(n.Egress.Policy.Listen)
 		}
 	case SectionFile:
 		if f := p.File; f != nil {

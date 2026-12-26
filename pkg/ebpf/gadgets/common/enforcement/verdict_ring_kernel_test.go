@@ -174,7 +174,7 @@ func verdictHook(t *testing.T, section string) (map[string]*ebpf.Map, func() err
 	}
 	fixture := map[string]struct{ prefix, hook string }{
 		"file":      {"sbx1_file_", "ig_file_open"},
-		"network":   {"sbx1_net_", "ig_net_connect"},
+		"network":   {"sbx2_net_", "ig_net_connect"},
 		"privilege": {"sbx1_priv_", "ig_priv_setuid"},
 	}[section]
 	prefix, hook := fixture.prefix, fixture.hook
