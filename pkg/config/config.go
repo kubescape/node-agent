@@ -777,7 +777,7 @@ func (c *Config) normalizeLists() {
 	}
 	// An include list without any name still includes no namespace. Without the list, all would be monitored.
 	if len(c.IncludeNamespaces) > 0 && !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return !blank(name) }) {
-		logger.L().Warning("includeNamespaces has only blank entries, so it matches no namespace")
+		logger.L().Warning("includeNamespaces has only blank entries, so it matches no named namespace")
 	}
 	for _, name := range slices.Concat(c.ExcludeNamespaces, c.IncludeNamespaces) {
 		if errs := validation.IsDNS1123Label(name); !blank(name) && len(errs) != 0 {

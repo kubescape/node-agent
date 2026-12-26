@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/go-logger"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,7 +83,7 @@ func TestNamespaceListsFromTheEnvironment(t *testing.T) {
 	}
 }
 
-// An include list in a file that has only blank entries monitors no namespace. It must not become
+// An include list in a file that has only blank entries monitors no named namespace. It must not become
 // "all namespaces" after an upgrade. Only a missing or an empty list means all.
 func TestBlankIncludeNamespacesInTheFile(t *testing.T) {
 	for _, tt := range []struct {
@@ -105,6 +106,25 @@ func TestBlankIncludeNamespacesInTheFile(t *testing.T) {
 			assert.Equal(t, tt.unnamed, !cfg.SkipNamespace(""))
 		})
 	}
+}
+
+// An empty entry of the include list still matches containers without a namespace, so the warning
+// speaks of named namespaces only.
+func TestBlankNamespaceListWarning(t *testing.T) {
+	output, err := os.CreateTemp(t.TempDir(), "log")
+	require.NoError(t, err)
+	writer := logger.L().GetWriter()
+	logger.L().SetWriter(output)
+	t.Cleanup(func() {
+		logger.L().SetWriter(writer)
+		_ = output.Close()
+	})
+
+	loadWithEnv(t, `{"includeNamespaces": [""]}`, nil)
+
+	data, err := os.ReadFile(output.Name())
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "it matches no named namespace")
 }
 
 // An empty entry in the file excludes the objects that have no namespace. It must not get lost in an upgrade.
