@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 type HealthManager struct {
 	containerWatcher containerwatcher.ContainerWatcher
 	port             int
+	listener         net.Listener
 
 	checksMu       sync.RWMutex
 	livenessChecks []livenessCheck
@@ -37,14 +39,45 @@ func (h *HealthManager) SetContainerWatcher(containerWatcher containerwatcher.Co
 	h.containerWatcher = containerWatcher
 }
 
-func (h *HealthManager) Start(ctx context.Context) {
+// Start serves health probes until ctx is canceled and returns a channel that
+// closes after the HTTP server has stopped.
+func (h *HealthManager) Start(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		srv := h.newServer()
 		logger.L().Info("starting health manager", helpers.Int("port", h.port))
-		if err := srv.ListenAndServe(); err != nil {
-			logger.L().Ctx(ctx).Fatal("HealthManager - failed to start", helpers.Error(err), helpers.Int("port", h.port))
+		listener := h.listener
+		if listener == nil {
+			var err error
+			listener, err = net.Listen("tcp", srv.Addr)
+			if err != nil {
+				logger.L().Ctx(ctx).Fatal("HealthManager - failed to start", helpers.Error(err), helpers.Int("port", h.port))
+				return
+			}
+		}
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- srv.Serve(listener) }()
+		select {
+		case err := <-serveErr:
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.L().Ctx(ctx).Fatal("HealthManager - failed to start", helpers.Error(err), helpers.Int("port", h.port))
+			}
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				logger.L().Ctx(ctx).Error("HealthManager - graceful shutdown failed", helpers.Error(err), helpers.Int("port", h.port))
+				if closeErr := srv.Close(); closeErr != nil {
+					logger.L().Ctx(ctx).Error("HealthManager - forced shutdown failed", helpers.Error(closeErr), helpers.Int("port", h.port))
+				}
+			}
+			if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.L().Ctx(ctx).Fatal("HealthManager - failed to stop", helpers.Error(err), helpers.Int("port", h.port))
+			}
 		}
 	}()
+	return done
 }
 
 // newServer builds the health server on its own mux, not DefaultServeMux, so
