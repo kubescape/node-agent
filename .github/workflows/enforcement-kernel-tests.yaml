@@ -49,7 +49,8 @@ jobs:
           sudo dpkg -i ig.deb
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86
-          GOBIN=$(go env GOPATH)/bin go install lmb.io/vimto@fc25e09ed4cd35afaa77eb340cc5879397aa484d # v0.4.0
+          # vimto runs its own binary in the VM, so it must be static.
+          CGO_ENABLED=0 GOBIN=$(go env GOPATH)/bin go install lmb.io/vimto@fc25e09ed4cd35afaa77eb340cc5879397aa484d # v0.4.0
           if [[ -e /dev/kvm ]]; then
             sudo chmod 666 /dev/kvm
           else
