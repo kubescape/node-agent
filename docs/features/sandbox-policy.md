@@ -1417,8 +1417,9 @@ IG judges argv in two steps (IG `gadgets/enforce_exec/fullruntime/README.md`,
   script's path without argv for it.
 - Health: a Strict kill that failed, or an argv witness that cannot be read,
   makes the node NotReady (IG Ready) with Degraded reason `ArgvCheckFault`,
-  and this lasts until the agent restarts. Otherwise the node status details
-  carry the argv counts.
+  and this lasts until the agent restarts. The node condition messages carry
+  the argv counts only when the node is NotReady or Degraded, like the
+  verdict-event and fact counts: a healthy node writes no message.
 
 ### Future work (not implemented)
 

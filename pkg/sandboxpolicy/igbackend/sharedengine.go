@@ -1906,6 +1906,11 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		if h.Ready != nil {
 			notReady = append(notReady, "node: "+h.Ready.Error())
 		}
+		// IG Ready is sampled before the argv witness, so it can miss a
+		// fault the witness already reports.
+		if h.ArgvErr != nil {
+			notReady = append(notReady, "argv check fault")
+		}
 		if h.FailClosedErr != nil {
 			notReady = append(notReady, "fail-closed witness: "+h.FailClosedErr.Error())
 		} else if h.FailClosed.State == fullruntime.SharedFailClosedUnknown || h.FailClosed.State == fullruntime.SharedFailClosedNotReady {

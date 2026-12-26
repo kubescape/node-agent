@@ -1007,12 +1007,12 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	unknown := healthy
 	unknown.FailClosedErr = fullruntime.ErrSharedFailClosedUnknown
 	unknown.FactsErr = errors.New("facts unreadable")
-	// SUB-10871: a failed Strict kill: IG's Ready is NotReady, the reason
-	// names the argv check.
+	// SUB-10871: a failed Strict kill makes the node NotReady and the reason
+	// names the argv check. Ready is left nil: Health samples IG Ready before
+	// the argv witness, so the witness can see the fault first.
 	argvKill := healthy
 	argvKill.HasArgv = true
 	argvKill.ArgvErr = errors.New("shared argv commit check: 1 Strict kills failed, node not ready")
-	argvKill.Ready = argvKill.ArgvErr
 	for _, tc := range []struct {
 		name                    string
 		health                  SharedNodeHealth
@@ -1060,9 +1060,24 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	}(), "Ready").Message, "lost=3") {
 		t.Fatal("NotReady message omits verdict counters")
 	}
+	// The argv counts, like the verdict counters, are in diagnostic reports
+	// only: a healthy node writes no message.
+	argvCounts := healthy
+	argvCounts.HasArgv, argvCounts.Argv.Read = true, 17
+	s := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}}
+	ApplySharedNodeHealth(s, argvCounts, 1, now)
+	if ready, deg := condition(s, "Ready"), condition(s, "Degraded"); ready.Message != "" || deg.Message != "" {
+		t.Fatalf("healthy node wrote a message: %+v %+v", ready, deg)
+	}
+	argvCounts.FailClosed.State = fullruntime.SharedFailClosedNotReady
+	s = &api.NodeStatus{}
+	ApplySharedNodeHealth(s, argvCounts, 1, now)
+	if !strings.Contains(condition(s, "Ready").Message, "argv read=17 ") {
+		t.Fatalf("NotReady message omits argv counts: %+v", condition(s, "Ready"))
+	}
 	unreadable := healthy
 	unreadable.CountersErr = errors.New("counters map unreadable")
-	s := &api.NodeStatus{}
+	s = &api.NodeStatus{}
 	ApplySharedNodeHealth(s, unreadable, 1, now)
 	deg, ready := condition(s, "Degraded"), condition(s, "Ready")
 	if !strings.Contains(deg.Reason, "VerdictCountersUnavailable") || !strings.Contains(deg.Message, "counters map unreadable") {
