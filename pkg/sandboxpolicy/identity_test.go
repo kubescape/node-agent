@@ -2,7 +2,10 @@ package sandboxpolicy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -584,5 +587,47 @@ func TestControllerIdentityDenyDefaultIsReady(t *testing.T) {
 	report := w.reports["uid-deny-default"]
 	if report.Status.Conditions[0].Status != metav1.ConditionTrue || len(report.Status.Degraded) != 0 {
 		t.Fatalf("status %+v", report.Status)
+	}
+}
+
+// deadlineWriter records the order of the stop writes and spends the stop's
+// deadline (cancel) at the first write of a policy without exec rules.
+type deadlineWriter struct {
+	cancel context.CancelFunc
+	order  []bool // PolicyExecFrom of each write
+}
+
+func (w *deadlineWriter) WriteStatus(ctx context.Context, _ *api.SandboxPolicyNodeStatus) error {
+	exec, _ := PolicyExecFrom(ctx)
+	w.order = append(w.order, exec)
+	if !exec {
+		w.cancel()
+	}
+	return nil
+}
+
+// The stop writes every exec policy before the section-only ones, so section
+// writes that spend the shared deadline cannot leave an exec policy Ready.
+// With 10 of each, map order puts all exec policies first only once in
+// C(20,10) = 184756 runs.
+func TestStopReportingWritesExecPoliciesFirst(t *testing.T) {
+	c, _, _, _ := setup(t)
+	for i := range 10 {
+		for name, spec := range map[string]api.PolicySpec{
+			fmt.Sprintf("exec-%d", i): execSpec(),
+			fmt.Sprintf("file-%d", i): fileSpec(api.ActionDeny),
+		} {
+			obj := identityPolicyObject(name, spec)
+			c.objects[objectKey(obj)] = obj
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := &deadlineWriter{cancel: cancel}
+	c.writer = w
+	err := c.reportStopping(ctx, AgentStoppingReason, agentStoppingWithdrawnMessage)
+	want := append(slices.Repeat([]bool{true}, 10), false)
+	if !errors.Is(err, context.Canceled) || !slices.Equal(w.order, want) {
+		t.Fatalf("stop writes (exec flag) %v, want %v; err %v", w.order, want, err)
 	}
 }

@@ -932,7 +932,9 @@ the agent: it is reported as above, with the reason (it wraps
   default and a file-, network-, privilege- or HTTP-only policy also end
   with Ready False, with the same
   reason and message, and the status writers treat them as non-exec
-  (`WithPolicyExec` false), so no exec fence condition is added. An
+  (`WithPolicyExec` false), so no exec fence condition is added. All
+  stop writes share the one 2.5 s bound, and the exec policies are written
+  first, so slow section writes cannot leave an exec policy Ready. An
   uninstall removes the section pins too. On a plain restart a pinned
   section can keep enforcing until the next agent adopts it; the stop
   report then claims less than the kernel enforces, never more.

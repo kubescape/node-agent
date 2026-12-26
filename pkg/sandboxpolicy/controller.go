@@ -1230,7 +1230,9 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 	if c.writer == nil {
 		return nil
 	}
-	var errs []error
+	// Exec policies first: the section-only writes share the one deadline
+	// and must not spend it before every exec policy has its stop report.
+	var execPolicies, sectionPolicies []desiredPolicy
 	for _, obj := range c.objects {
 		if obj.GetKind() == "SandboxPolicyClasses" {
 			continue
@@ -1240,9 +1242,16 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		// uninstall removes the section pins too (identity runs as file and
 		// network), and nothing attests the sections after the stop.
 		sections := p.spec.Mode != api.ModeOff && (p.spec.Privilege != nil || p.spec.Network != nil || p.spec.File != nil || p.spec.HTTP != nil)
-		if p.identity.UID == "" || !(p.hasExec() || sections) {
-			continue
+		switch {
+		case p.identity.UID == "":
+		case p.hasExec():
+			execPolicies = append(execPolicies, p)
+		case sections:
+			sectionPolicies = append(sectionPolicies, p)
 		}
+	}
+	var errs []error
+	for _, p := range append(execPolicies, sectionPolicies...) {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
