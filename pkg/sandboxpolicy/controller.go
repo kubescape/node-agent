@@ -1169,7 +1169,8 @@ const agentStoppingWithdrawnMessage = "node-agent is stopping; enforcement is wi
 const AgentStoppingTimeout = 2500 * time.Millisecond
 
 // StopReporting ends status reporting without an armed-fence attestation.
-// It writes Ready False for exec policies, never claiming the fence is armed.
+// It writes Ready False for every active policy with a section, never
+// claiming the fence is armed.
 // A bounded final write waits for the controller lock after reconciliation.
 // With the fence dormant (Options.ExecRestartFence false) it writes
 // AgentStopping (enforcement withdrawn until the agent restarts), as before
@@ -1235,7 +1236,11 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 			continue
 		}
 		p := parsePolicy(obj)
-		if p.identity.UID == "" || !p.hasExec() {
+		// Every active policy with a section, not only exec ones: an
+		// uninstall removes the section pins too (identity runs as file and
+		// network), and nothing attests the sections after the stop.
+		sections := p.spec.Mode != api.ModeOff && (p.spec.Privilege != nil || p.spec.Network != nil || p.spec.File != nil || p.spec.HTTP != nil)
+		if p.identity.UID == "" || !(p.hasExec() || sections) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -1247,7 +1252,7 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}

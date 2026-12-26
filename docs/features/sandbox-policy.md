@@ -926,7 +926,16 @@ the agent: it is reported as above, with the reason (it wraps
   (below), write `AgentStopping`: enforcement is withdrawn until the agent
   restarts. With an orphaned graph (below) that message adds that the
   orphaned fence keeps denying exec in the Strict pods it holds, and the
-  final status keeps `Degraded` `ExecFenceOrphaned`.
+  final status keeps `Degraded` `ExecFenceOrphaned`. The stop report covers
+  every active policy with a section (`reportStopping` skips `off` ones
+  and ones with no section), not only exec policies: an identity-only deny
+  default and a file-, network-, privilege- or HTTP-only policy also end
+  with Ready False, with the same
+  reason and message, and the status writers treat them as non-exec
+  (`WithPolicyExec` false), so no exec fence condition is added. An
+  uninstall removes the section pins too. On a plain restart a pinned
+  section can keep enforcing until the next agent adopts it; the stop
+  report then claims less than the kernel enforces, never more.
 - Exec fence not adopted (active fence). The refusal is classified once
   at start. The opened fence handle, if any, is closed without being armed;
   existing pins are retained and nothing claims that they protect anything.

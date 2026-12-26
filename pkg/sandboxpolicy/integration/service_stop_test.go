@@ -91,8 +91,8 @@ func stopTestService(t *testing.T, writer sandboxpolicy.StatusWriter) (*Service,
 	return s, b, &reported
 }
 
-// A graceful Close reports Ready False (AgentStopping) for exec policies only,
-// before the backend withdraws enforcement, keeps ActiveRevision, and
+// A graceful Close reports Ready False (AgentStopping) for active policies
+// with a section (here only the exec one: no-exec has no section), before the backend withdraws enforcement, keeps ActiveRevision, and
 // writes nothing afterwards.
 func TestServiceCloseReportsAgentStopping(t *testing.T) {
 	writer := &stopRecordingWriter{}

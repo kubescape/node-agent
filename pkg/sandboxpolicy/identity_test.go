@@ -450,7 +450,8 @@ func TestExpandIdentityDenyDefault(t *testing.T) {
 		t.Fatalf("envRead rule %+v", env)
 	}
 	if out.Network == nil || len(out.Network.Rules) != 1 || out.Network.Rules[0].Name != "default/identity-imds" ||
-		out.Network.Rules[0].Action != api.ActionDeny || !reflect.DeepEqual(out.Network.Rules[0].Target.DestClass, []string{"imds"}) {
+		out.Network.Rules[0].Action != api.ActionDeny || !reflect.DeepEqual(out.Network.Rules[0].Target.DestClass, []string{"imds"}) ||
+		out.Network.Rules[0].Mode != "" { // an empty mode is the policy mode
 		t.Fatalf("network %+v", out.Network)
 	}
 
@@ -467,6 +468,17 @@ func TestExpandIdentityDenyDefault(t *testing.T) {
 	}
 	if readDenied(t, fileRuleByName(plan, "default/identity-paths"), token) {
 		t.Fatal("the default denies the token")
+	}
+
+	// An audit default gives audit rules for imds and envRead too.
+	spec.Identity = &api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleAudit}
+	out, _ = expand(t, spec)
+	if r := fileRuleByNameIn(out.File.Rules, "default/identity-envread"); r == nil || r.Mode != api.RuleAudit {
+		t.Fatalf("audit envRead default %+v", r)
+	}
+	if out.Network == nil || len(out.Network.Rules) != 1 || out.Network.Rules[0].Name != "default/identity-imds" ||
+		out.Network.Rules[0].Mode != api.RuleAudit {
+		t.Fatalf("audit imds default %+v", out.Network)
 	}
 
 	// An imds or envRead allow suppresses its part; an audit default gives
@@ -491,6 +503,59 @@ func TestExpandIdentityDenyDefault(t *testing.T) {
 		if r.Name == "default/identity-imds" {
 			t.Errorf("imds default next to an imds allow: %+v", r)
 		}
+	}
+}
+
+func fileRuleByNameIn(rules []api.FileRule, name string) *api.FileRule {
+	for i := range rules {
+		if rules[i].Name == name {
+			return &rules[i]
+		}
+	}
+	return nil
+}
+
+// At a stop, an identity-only deny default and a file-only policy that were
+// Ready report Ready False (AgentStopping) like exec policies: the stop
+// leaves no section policy Ready. The writer is told they carry no exec.
+func TestStopReportingCoversSectionPolicies(t *testing.T) {
+	ctx := context.Background()
+	c, _, w, _ := setup(t)
+	identity := identityPolicyObject("deny-default", api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce,
+		Identity: &api.IdentitySection{Default: api.ActionDeny}})
+	file := identityPolicyObject("file-only", fileSpec(api.ActionAllow,
+		fileRule("no-etc", api.ActionDeny, api.FileTarget{Access: []string{"write"}, PathTarget: api.PathTarget{Path: []string{"/etc/**"}}})))
+	offSpec := fileSpec(api.ActionDeny)
+	offSpec.Mode = api.ModeOff
+	off := identityPolicyObject("off", offSpec)
+	for _, obj := range []*unstructured.Unstructured{identity, file, off} {
+		c.objects[objectKey(obj)] = obj
+	}
+	if err := c.SetBindings(ctx, []Binding{binding()}); err != nil {
+		t.Fatal(err)
+	}
+	offBefore := w.reports["uid-off"].DeepCopy()
+	for _, uid := range []string{"uid-deny-default", "uid-file-only"} {
+		if r := w.reports[uid]; r == nil || r.Status.Conditions[0].Status != metav1.ConditionTrue {
+			t.Fatalf("%s before the stop: %+v", uid, r)
+		}
+	}
+	if err := c.StopReporting(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []string{"uid-deny-default", "uid-file-only"} {
+		got := w.reports[uid].Status
+		if c := got.Conditions[0]; c.Status != metav1.ConditionFalse || c.Reason != AgentStoppingReason ||
+			c.Message != agentStoppingWithdrawnMessage || got.AppliedGeneration != 0 {
+			t.Fatalf("%s after the stop: %+v", uid, got)
+		}
+		if w.exec[uid] != "false" {
+			t.Fatalf("%s written as exec %q", uid, w.exec[uid])
+		}
+	}
+	// An Off policy enforces nothing: its report is not rewritten.
+	if !reflect.DeepEqual(w.reports["uid-off"], offBefore) {
+		t.Fatalf("off policy rewritten: %+v", w.reports["uid-off"])
 	}
 }
 
