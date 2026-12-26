@@ -1240,8 +1240,9 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		p := parsePolicy(obj)
 		// Every active policy with a section, not only exec ones: an
 		// uninstall removes the section pins too (identity runs as file and
-		// network), and nothing attests the sections after the stop.
-		sections := p.spec.Mode != api.ModeOff && (p.spec.Privilege != nil || p.spec.Network != nil || p.spec.File != nil || p.spec.HTTP != nil)
+		// network), and nothing attests the sections after the stop. An
+		// identity section counts even when it expanded to nothing.
+		sections := p.spec.Mode != api.ModeOff && (p.identityStatus.Section || p.spec.Privilege != nil || p.spec.Network != nil || p.spec.File != nil || p.spec.HTTP != nil)
 		switch {
 		case p.identity.UID == "":
 		case p.hasExec():

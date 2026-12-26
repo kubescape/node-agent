@@ -928,8 +928,9 @@ the agent: it is reported as above, with the reason (it wraps
   orphaned fence keeps denying exec in the Strict pods it holds, and the
   final status keeps `Degraded` `ExecFenceOrphaned`. The stop report covers
   every active policy with a section (`reportStopping` skips `off` ones
-  and ones with no section), not only exec policies: an identity-only deny
-  default and a file-, network-, privilege- or HTTP-only policy also end
+  and ones with no section), not only exec policies: an identity-only policy
+  (also one whose identity section expands to no rule, such as an allow
+  default alone) and a file-, network-, privilege- or HTTP-only policy also end
   with Ready False, with the same
   reason and message, and the status writers treat them as non-exec
   (`WithPolicyExec` false), so no exec fence condition is added. All

@@ -743,8 +743,8 @@ func clonePtr[T any](v *T) *T {
 // p.spec is the spec after expandIdentity, which removes the identity
 // section (s.Identity is always nil here): whether it had one, recorded
 // before the removal, and what it requested are in p.identityStatus. An
-// identity section counts even when it expands to nothing (a deny default
-// only), so an enforce policy with identity, alone or next to http, is
+// identity section counts even when it expands to nothing (an allow default
+// with no rules), so an enforce policy with identity, alone or next to http, is
 // Strict; with no section a pod mark holds, the gate refuses its pod (D1).
 func (p desiredPolicy) gateStrict() bool {
 	s := p.spec

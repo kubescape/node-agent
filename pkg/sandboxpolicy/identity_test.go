@@ -528,17 +528,23 @@ func TestStopReportingCoversSectionPolicies(t *testing.T) {
 		Identity: &api.IdentitySection{Default: api.ActionDeny}})
 	file := identityPolicyObject("file-only", fileSpec(api.ActionAllow,
 		fileRule("no-etc", api.ActionDeny, api.FileTarget{Access: []string{"write"}, PathTarget: api.PathTarget{Path: []string{"/etc/**"}}})))
+	// Both expand to no file or network section.
+	no := false
+	allowDefault := identityPolicyObject("allow-default", api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce,
+		Identity: &api.IdentitySection{Default: api.ActionAllow}})
+	imdsOff := identityPolicyObject("imds-off", api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce,
+		Identity: &api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{identityRule("imds-off", api.ActionDeny, api.IdentityTarget{IMDS: &no})}}})
 	offSpec := fileSpec(api.ActionDeny)
 	offSpec.Mode = api.ModeOff
 	off := identityPolicyObject("off", offSpec)
-	for _, obj := range []*unstructured.Unstructured{identity, file, off} {
+	for _, obj := range []*unstructured.Unstructured{identity, file, allowDefault, imdsOff, off} {
 		c.objects[objectKey(obj)] = obj
 	}
 	if err := c.SetBindings(ctx, []Binding{binding()}); err != nil {
 		t.Fatal(err)
 	}
 	offBefore := w.reports["uid-off"].DeepCopy()
-	for _, uid := range []string{"uid-deny-default", "uid-file-only"} {
+	for _, uid := range []string{"uid-deny-default", "uid-file-only", "uid-allow-default", "uid-imds-off"} {
 		if r := w.reports[uid]; r == nil || r.Status.Conditions[0].Status != metav1.ConditionTrue {
 			t.Fatalf("%s before the stop: %+v", uid, r)
 		}
@@ -546,7 +552,7 @@ func TestStopReportingCoversSectionPolicies(t *testing.T) {
 	if err := c.StopReporting(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, uid := range []string{"uid-deny-default", "uid-file-only"} {
+	for _, uid := range []string{"uid-deny-default", "uid-file-only", "uid-allow-default", "uid-imds-off"} {
 		got := w.reports[uid].Status
 		if c := got.Conditions[0]; c.Status != metav1.ConditionFalse || c.Reason != AgentStoppingReason ||
 			c.Message != agentStoppingWithdrawnMessage || got.AppliedGeneration != 0 {
