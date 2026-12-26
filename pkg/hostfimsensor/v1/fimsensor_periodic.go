@@ -287,9 +287,17 @@ func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirCon
 // per time window. The scanner finds every other change only once, so that change is a duplicate
 // only if another configured directory has it in the same scan.
 func (h *HostFimSensorPeriodic) isDuplicate(change *filetree.FileChange, event fimtypes.FimEvent) bool {
-	if change.IsWrite() {
+	if change.Type == filetree.ChangeTypeModify {
 		file := fmt.Sprintf("%s\x00%d:%d", event.GetPath(), change.NewNode.Device, change.NewNode.Inode)
-		return h.dedupCache.isDuplicate(file, event.GetEventType())
+		// Another directory can have the same file with an older or a newer last snapshot. Then one
+		// has a write or a replaced file, and the other one only a new status change time.
+		modified := eventKey(file, event.GetEventType())
+		_, seen := h.scanEvents[modified]
+		h.scanEvents[modified] = struct{}{}
+		if change.IsWrite() {
+			return h.dedupCache.isDuplicate(file, event.GetEventType()) || seen
+		}
+		return seen
 	}
 	key := eventKey(event.GetPath(), event.GetEventType())
 	_, exists := h.scanEvents[key]

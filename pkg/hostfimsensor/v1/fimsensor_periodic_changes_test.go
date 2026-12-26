@@ -24,6 +24,12 @@ func periodicScans(t *testing.T, hostPath string, paths ...HostFimPathConfig) fu
 
 func periodicScansWithCache(t *testing.T, hostPath string, cacheSize int, paths ...HostFimPathConfig) func() []string {
 	t.Helper()
+	_, scan := periodicSensorWithCache(t, hostPath, cacheSize, paths...)
+	return scan
+}
+
+func periodicSensorWithCache(t *testing.T, hostPath string, cacheSize int, paths ...HostFimPathConfig) (*HostFimSensorPeriodic, func() []string) {
+	t.Helper()
 	periodicConfig := DefaultPeriodicConfig()
 	periodicConfig.ScanInterval = time.Hour
 	sensor := NewHostFimSensorPeriodic(hostPath, HostFimConfig{
@@ -37,7 +43,7 @@ func periodicScansWithCache(t *testing.T, hostPath string, cacheSize int, paths 
 	t.Cleanup(sensor.Stop)
 
 	seen := 0
-	return func() []string {
+	return sensor, func() []string {
 		require.NoError(t, sensor.performScan())
 		sensor.batchCollector.mu.Lock()
 		defer sensor.batchCollector.mu.Unlock()
@@ -175,4 +181,49 @@ func TestPeriodicDeduplicationKeepsAWriteAfterAnExtendedAttribute(t *testing.T) 
 
 	require.NoError(t, os.WriteFile(shadow, []byte("abc"), 0o600))
 	assert.Empty(t, scan(), "second write")
+}
+
+// Two directories that contain the same file are scanned one after the other. If the file changes
+// between their scans, one of them has the change and the other one only a new status change time.
+func TestPeriodicDeduplicationOfAChangeBetweenTwoDirectories(t *testing.T) {
+	outer := HostFimPathConfig{Path: "/", OnChange: true}
+	inner := HostFimPathConfig{Path: "/etc", OnChange: true}
+	write := func(t *testing.T, shadow string) {
+		require.NoError(t, os.WriteFile(shadow, []byte("ab"), 0o600))
+	}
+	replace := func(t *testing.T, shadow string) {
+		write(t, shadow+".new")
+		require.NoError(t, os.Rename(shadow+".new", shadow))
+	}
+	for _, tt := range []struct {
+		name   string
+		paths  []HostFimPathConfig
+		change func(*testing.T, string)
+		later  []string
+	}{
+		{"written, change first", []HostFimPathConfig{outer, inner}, write, []string{}},
+		{"written, status change time first", []HostFimPathConfig{inner, outer}, write, []string{}},
+		{"replaced, change first", []HostFimPathConfig{outer, inner}, replace, []string{"change /etc/shadow"}},
+		{"replaced, status change time first", []HostFimPathConfig{inner, outer}, replace, []string{"change /etc/shadow"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hostPath := t.TempDir()
+			shadow := filepath.Join(hostPath, "etc", "shadow")
+			require.NoError(t, os.Mkdir(filepath.Join(hostPath, "etc"), 0o755))
+			require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
+			sensor, scan := periodicSensorWithCache(t, hostPath, 1000, tt.paths...)
+
+			tt.change(t, shadow)
+			require.NoError(t, sensor.createSnapshotForDirectory(inner, false))
+			info, err := os.Stat(shadow)
+			require.NoError(t, err)
+			time.Sleep(20 * time.Millisecond) // the kernel clock of the status change time moves every few milliseconds
+			require.NoError(t, os.Chtimes(shadow, info.ModTime(), info.ModTime()))
+			assert.Equal(t, []string{"change /etc/shadow"}, scan(), "both changes")
+
+			// only a write starts the time window
+			require.NoError(t, os.WriteFile(shadow, []byte("abc"), 0o600))
+			assert.Equal(t, tt.later, scan(), "a later write")
+		})
+	}
 }
