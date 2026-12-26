@@ -128,7 +128,7 @@ The periodic scanner detects the following types of changes:
 
 If the content and the permissions or the owner change between two scans, both a modify and a chmod event are reported. A file that is moved or renamed and also gets other permissions or another owner is reported as moved or renamed and as chmod. If the file is also written, it can be reported as deleted and created.
 
-Deduplication reports repeated writes to the same file once per time window. A file that replaces it is another file. All other changes are reported each time. If two configured directories contain the same path, a change that both see in one scan is reported once.
+Deduplication reports repeated writes to the same file once per time window. A file that replaces it is another file. Other changes are reported in each scan. If two configured directories contain the same path, a change that both see in one scan is reported once. For chmod events, the sampled device, inode, mode, owner, and group must also match to count as the same observation. Different attribute states observed as roots are scanned are reported separately; separate transitions ending in the same state can still be indistinguishable. Changes made and undone entirely between snapshots cannot be observed by periodic scanning.
 
 ### Event Data
 
