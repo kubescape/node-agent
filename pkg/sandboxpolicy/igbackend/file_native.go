@@ -111,6 +111,7 @@ func (e *nativeFileEngine) Start(ctx context.Context, id string, config FileConf
 		// Optional: the access kind, the path the verdict judged and whether
 		// it is in the image.
 		access, path, fromImage := ds.GetField("access"), ds.GetField("path"), ds.GetField("from_image")
+		targetTgid := ds.GetField("target_tgid")
 		accessRaw := ds.GetField("access_raw")
 		text := func(f datasource.FieldAccessor, data datasource.Data) string {
 			if f == nil {
@@ -142,6 +143,9 @@ func (e *nativeFileEngine) Start(ctx context.Context, id string, config FileConf
 				image, _ := fromImage.Uint32(data)
 				t.FromImage = image != 0
 			}
+			if targetTgid != nil {
+				t.TargetPID, _ = targetTgid.Uint32(data)
+			}
 			if origins, ok := fileDefaultOrigins(&compiled, v, t.Access); ok {
 				v.Origins = origins
 			}
@@ -150,7 +154,7 @@ func (e *nativeFileEngine) Start(ctx context.Context, id string, config FileConf
 				helpers.String("mode", string(v.Mode)), helpers.String("wouldDeny", fmt.Sprint(v.WouldDeny)), helpers.String("reason", v.Reason),
 				helpers.Int("slot", int(v.Slot)), helpers.Int("pid", int(v.PID)), helpers.String("cgroup", fmt.Sprint(v.CgroupID)),
 				helpers.String("generation", fmt.Sprint(v.Generation)), helpers.String("comm", v.Comm), helpers.String("hook", t.Hook),
-				helpers.String("access", t.Access), helpers.String("path", t.Path))
+				helpers.String("access", t.Access), helpers.String("path", t.Path), helpers.Int("targetPid", int(t.TargetPID)))
 			if e.report != nil {
 				e.report(sandboxpolicy.NewFileVerdictEvent(v, sandboxpolicy.Binding{}, t))
 			}
