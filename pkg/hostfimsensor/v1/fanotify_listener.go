@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -75,7 +76,7 @@ func (l *fanotifyListener) location() string {
 	}
 	if !l.moved {
 		l.moved = true
-		logger.L().Warning("FIM path was renamed, replaced or deleted. What is at the path now is not monitored until node-agent restarts",
+		logger.L().Warning("FIM watched object was renamed, replaced or deleted; checking the configured path",
 			helpers.String("path", l.path), helpers.String("watched", current))
 	}
 	return current
@@ -87,9 +88,43 @@ func (l *fanotifyListener) run(handle func(fanotify.Event)) {
 	for {
 		n, err := l.file.Read(buf)
 		if err != nil {
-			if !errors.Is(err, os.ErrClosed) {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				l.drain(buf, handle)
+			} else if !errors.Is(err, os.ErrClosed) {
 				logger.L().Error("failed to read FIM events", helpers.String("path", l.path), helpers.Error(err))
 			}
+			return
+		}
+		l.parse(buf[:n], handle)
+	}
+}
+
+// retire removes this group's only mark before waking the reader. Closing
+// the group here would discard events queued behind a slow handler.
+func (l *fanotifyListener) retire() {
+	err := unix.FanotifyMark(int(l.file.Fd()), unix.FAN_MARK_FLUSH, 0, unix.AT_FDCWD, "")
+	if err == nil {
+		err = l.file.SetReadDeadline(time.Now())
+	}
+	if err != nil {
+		logger.L().Warning("could not drain replaced FIM watch", helpers.String("path", l.path), helpers.Error(err))
+		l.close()
+	}
+}
+
+// The group has no marks left. Read the finite queue with FAN_NONBLOCK,
+// bypassing the deadline that interrupted the ordinary, polling Read.
+func (l *fanotifyListener) drain(buf []byte, handle func(fanotify.Event)) {
+	for {
+		n, err := unix.Read(int(l.file.Fd()), buf)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) {
+			return
+		}
+		if err != nil || n == 0 {
+			logger.L().Warning("failed to drain FIM events", helpers.String("path", l.path), helpers.Error(err))
 			return
 		}
 		l.parse(buf[:n], handle)
