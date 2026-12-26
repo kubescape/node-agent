@@ -31,7 +31,7 @@ import (
 func TestVerdictRing(t *testing.T) {
 	for _, section := range []string{"file", "network", "privilege"} {
 		t.Run(section, func(t *testing.T) {
-			maps, deny := verdictHook(t, section)
+			maps, deny, cgroupID := verdictHook(t, section)
 			b := &Bindings{
 				counters: maps["counters"], counterSlots: verdictCounterCount,
 				summaries: maps["verdict_summaries"],
@@ -77,6 +77,12 @@ func TestVerdictRing(t *testing.T) {
 			if len(summaries) != 1 || summaries[0].RateLimited || !summaries[0].Enforce || summaries[0].Count != v.Dropped {
 				t.Fatalf("full ring: %+v, summaries %+v", v, summaries)
 			}
+			// All three fixtures deny by default (rule 1) in slot 0, generation 1.
+			got := summaries[0]
+			if got.CgroupID != cgroupID || got.Slot != 0 || got.RuleID != 1 || got.Generation != 1 {
+				t.Errorf("full ring identity: got cgroup=%d slot=%d rule=%d generation=%d, want cgroup=%d slot=0 rule=1 generation=1",
+					got.CgroupID, got.Slot, got.RuleID, got.Generation, cgroupID)
+			}
 		})
 	}
 }
@@ -87,7 +93,7 @@ func TestVerdictRing(t *testing.T) {
 func TestVerdictRingLoad(t *testing.T) {
 	for _, section := range []string{"file", "network", "privilege"} {
 		t.Run(section, func(t *testing.T) {
-			maps, deny := verdictHook(t, section)
+			maps, deny, _ := verdictHook(t, section)
 			reader, err := ringbuf.NewReader(maps["events"])
 			if err != nil {
 				t.Fatal(err)
@@ -145,7 +151,7 @@ func TestVerdictRingLoad(t *testing.T) {
 
 // Load just the selected production hook with fresh, unpinned maps. The
 // test must be the only process in a non-root cgroup on a unified hierarchy.
-func verdictHook(t *testing.T, section string) (map[string]*ebpf.Map, func() error) {
+func verdictHook(t *testing.T, section string) (map[string]*ebpf.Map, func() error, uint64) {
 	t.Helper()
 	dir := os.Getenv("VERDICT_OBJECT_DIR")
 	if dir == "" {
@@ -277,5 +283,5 @@ func verdictHook(t *testing.T, section string) (map[string]*ebpf.Map, func() err
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	return obj.Maps, deny
+	return obj.Maps, deny, st.Ino
 }
