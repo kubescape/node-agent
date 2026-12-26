@@ -26,6 +26,8 @@ type FileNode struct {
 	Children map[string]*FileNode // Child nodes (for directories)
 	Parent   *FileNode            // Parent node
 	mu       sync.RWMutex         // Mutex for thread-safe access
+
+	BirthTime time.Time // Creation time of a directory, zero if the filesystem does not store it
 }
 
 // FileTree represents the complete file system tree

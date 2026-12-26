@@ -90,10 +90,21 @@ struct net_dst {
 	__u16 port; // host byte order
 };
 
+// Fault injection for tests only: nonzero fails every read of a bind, connect
+// or send address. The owner forces it to 0 unless a kernel test admits fault
+// injection (enforcement.ForceTestSwitchesOff).
+const volatile __u32 net_fail_addr_reads = 0;
+GADGET_PARAM(net_fail_addr_reads);
+
+// net_parse results.
+#define NET_PARSE_INVALID -1
+#define NET_PARSE_READ_FAULT -2
+
 // net_parse reads a kernel copy of a sockaddr. Returns 1 when d holds the
-// destination, 0 when there is no destination to judge, -1 when the address is
-// not IPv4 or IPv6 (judged by the default). unspec_v6: a send on this AF_INET6
-// socket treats AF_UNSPEC as AF_INET6.
+// destination, 0 when there is no destination to judge, NET_PARSE_INVALID
+// when the address is too short or not IPv4 or IPv6 (judged by the default),
+// and NET_PARSE_READ_FAULT when a read of the address fails (not decided).
+// unspec_v6: a send on this AF_INET6 socket treats AF_UNSPEC as AF_INET6.
 static __always_inline int net_parse(const void *sa, int len, __u16 skfam,
 				     bool is_send, bool unspec_v6,
 				     struct net_dst *d)
@@ -101,8 +112,11 @@ static __always_inline int net_parse(const void *sa, int len, __u16 skfam,
 	__u16 family = 0;
 	__u16 port = 0;
 
-	if (len < 2 || bpf_probe_read_kernel(&family, sizeof(family), sa))
-		return -1;
+	if (len < 2)
+		return NET_PARSE_INVALID;
+	if (net_fail_addr_reads ||
+	    bpf_probe_read_kernel(&family, sizeof(family), sa))
+		return NET_PARSE_READ_FAULT;
 	if (family == AF_UNSPEC) {
 		// connect(AF_UNSPEC) disconnects. A send on an AF_INET socket
 		// treats AF_UNSPEC as AF_INET. On AF_INET6, raw and L2TP/IP
@@ -118,17 +132,21 @@ static __always_inline int net_parse(const void *sa, int len, __u16 skfam,
 			return 0;
 	}
 	if (family == AF_INET) {
-		if (len < 8 || bpf_probe_read_kernel(&port, 2, sa + 2) ||
+		if (len < 8)
+			return NET_PARSE_INVALID;
+		if (bpf_probe_read_kernel(&port, 2, sa + 2) ||
 		    bpf_probe_read_kernel(d->addr + 12, 4, sa + 4))
-			return -1;
+			return NET_PARSE_READ_FAULT;
 		d->addr[10] = 0xff;
 		d->addr[11] = 0xff;
 	} else if (family == AF_INET6) {
-		if (len < 24 || bpf_probe_read_kernel(&port, 2, sa + 2) ||
+		if (len < 24)
+			return NET_PARSE_INVALID;
+		if (bpf_probe_read_kernel(&port, 2, sa + 2) ||
 		    bpf_probe_read_kernel(d->addr, 16, sa + 8))
-			return -1;
+			return NET_PARSE_READ_FAULT;
 	} else {
-		return -1;
+		return NET_PARSE_INVALID;
 	}
 	d->port = bpf_ntohs(port);
 	return 1;
@@ -264,6 +282,22 @@ static __always_inline const struct net_slot *net_bound(__u64 *cgid,
 	return s;
 }
 
+// net_undecided handles an address that cannot be read: not decided. A
+// Strict slot (enforce) denies, an Audit slot allows; both report a fault.
+static __always_inline int net_undecided(const struct net_slot *s, __u64 cgid,
+					 __u32 slot)
+{
+	bool strict = s->def.mode == POLICY_MODE_ENFORCE;
+
+	verdict_count(VERDICT_COUNT_SECTION_ERROR);
+	if (strict)
+		net_slot_fault(slot);
+	else
+		net_slot_unevaluated(slot);
+	net_fault_report(cgid, slot, s->def.generation, strict);
+	return strict ? -EPERM : 0;
+}
+
 // net_judge is the common body of the LSM hooks. sa is the kernel copy of the
 // destination address, or NULL (a send on a connected socket, judged at
 // connect). msg_flags are the send flags (0 for connect).
@@ -320,6 +354,8 @@ static __always_inline int net_judge(enum net_hook hook, struct socket *sock,
 	parsed = net_parse(sa, len, skfam, is_send, unspec_v6, &d);
 	if (parsed == 0)
 		return 0;
+	if (parsed == NET_PARSE_READ_FAULT)
+		return net_undecided(s, cgid, slot);
 	if (parsed > 0)
 		net_decide(storage, s, NET_DIR_EGRESS, d.addr, d.port,
 			   net_proto_of(ipproto), &m);
@@ -394,19 +430,10 @@ static __always_inline int net_judge_listen(enum net_hook hook,
 			result = -EPERM;
 		return result;
 	}
-	if (!sa && net_local(sk, skfam, &d) < 0) {
-		// The local address cannot be read: not decided. A Strict slot
-		// (enforce) denies, an Audit slot allows; both report a fault.
-		bool strict = s->def.mode == POLICY_MODE_ENFORCE;
-
-		verdict_count(VERDICT_COUNT_SECTION_ERROR);
-		if (strict)
-			net_slot_fault(slot);
-		else
-			net_slot_unevaluated(slot);
-		net_fault_report(cgid, slot, s->def.generation, strict);
-		return strict ? -EPERM : 0;
-	}
+	// The bind address or the local address cannot be read.
+	if (parsed == NET_PARSE_READ_FAULT ||
+	    (!sa && net_local(sk, skfam, &d) < 0))
+		return net_undecided(s, cgid, slot);
 	if (!sa)
 		parsed = 1;
 	if (parsed > 0)

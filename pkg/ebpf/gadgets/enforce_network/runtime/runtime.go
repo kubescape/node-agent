@@ -70,7 +70,13 @@ var checkKernel = func() error {
 type Config struct {
 	Policy          netpolicy.Compiled
 	InitialBindings []enforcement.Binding
+	// FaultInjection admits the test switches (testSwitches); only kernel
+	// tests set it.
+	FaultInjection bool
 }
+
+// testSwitches are the section's fault-injection constants.
+var testSwitches = []string{"net_fail_addr_reads"}
 
 func WithConfig(config Config) gadgetcontext.Option {
 	p := &config.Policy
@@ -474,6 +480,13 @@ func (*operator) InstantiateDataOperator(gc operators.GadgetContext, _ api.Param
 	if err := checkKernel(); err != nil {
 		return nil, fmt.Errorf("enforce_network: %w", err)
 	}
+	// The test switches are 0 at load unless the Go config admits fault
+	// injection (the gadget parameters cannot).
+	if !config.FaultInjection {
+		if err := enforcement.ForceTestSwitchesOff(gc, testSwitches); err != nil {
+			return nil, err
+		}
+	}
 	i := &instance{lists: newListPool()}
 	var initial []enforcement.Publication
 	for slot, sp := range splitSlots(config.Policy) {
@@ -496,6 +509,8 @@ func (*operator) InstantiateDataOperator(gc operators.GadgetContext, _ api.Param
 		Programs:            Programs,
 		StrictSlot:          StrictSlots(config.Policy),
 		SubtreeLevels:       enforcement.SubtreeLevels,
+		TestSwitches:        testSwitches,
+		FaultInjection:      config.FaultInjection,
 	})
 	if err != nil {
 		return nil, err

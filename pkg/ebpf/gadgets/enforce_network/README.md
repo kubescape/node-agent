@@ -123,6 +123,13 @@ policy:
   exports it with reason `operational_error`, as the file section does.
   The fault is found before the address is parsed, so every inet connect and
   addressed send of such a task reports one (within the report limit).
+- **Unreadable addresses.** A connect, send or bind address that the program
+  cannot read, or a local address that `listen` or `accept` cannot read, is
+  not decided: it is handled as a fault (a Strict slot denies and counts it in
+  `net_faults`, an Audit slot allows and counts it in `net_unevaluated`, both
+  send a `fault` verdict). It never takes the default. An address that is
+  read but is too short for its family or is not IPv4 or IPv6 is judged by
+  the default of its direction.
 - **Hooks.** `connect` and every send with an address, on AF_INET and
   AF_INET6 sockets. A send without an address (a connected socket) is not
   judged; its destination was judged at `connect`. A connected UDP socket that
@@ -231,11 +238,15 @@ The same as enforce_privilege: a Go program drives it with
 
 The `verdict` datasource shares `generation`, `cgroup`, `deny` and `mode` with
 the other enforcement gadgets and adds `host_pid`, `rule_id`, `origin_id`,
-`is_default`, `slot`, `comm`, `hook` (the program that judged) and `dst` (address, port, protocol;
-IPv4-mapped addresses as IPv4). Only denies are reported (mode 1 = audit, the
+`is_default`, `slot`, `comm`, `hook` (the program that judged), `dst` (address, port, protocol;
+IPv4-mapped addresses as IPv4) and `local` (the same fields). `dst` is the
+destination of a connect or send and is empty for bind, listen and accept;
+`local` is the local address and port of bind, listen and accept and is empty
+for connect and send. Only denies are reported (mode 1 = audit, the
 connection was allowed). Rule and origin names are in the owner's compiled
 policy (`RuleNames`, `Origins`). Origin id 0 means no origin; an explicit empty
 origin has its own id. A default verdict (rule `default`) takes its origins from
-`DefaultOrigins[slot]`: the `defaultOrigin` of the documents that agree with the
-slot's merged default. Reporting is limited to 100 events per CPU per
+`DefaultOrigins[slot]` for connect and send, and from
+`ListenDefaultOrigins[slot]` for bind, listen and accept: the `defaultOrigin` of
+the documents that agree with the slot's merged default of that direction. Reporting is limited to 100 events per CPU per
 second; enforcement is never throttled.
