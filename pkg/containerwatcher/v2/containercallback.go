@@ -417,6 +417,13 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 					remove()
 					for sibling := range deferred {
 						if sibling != container && cw.containerCollection.GetContainer(sibling.Runtime.ContainerID) == sibling {
+							if cw.cfg.EnableRuntimeDetection {
+								if cw.removedAfterEOL == nil {
+									const maxRemovedContainers = 4096
+									cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+								}
+								cw.removedAfterEOL.Add(sibling.Runtime.ContainerID, struct{}{})
+							}
 							cw.removeContainer(sibling)
 						}
 					}

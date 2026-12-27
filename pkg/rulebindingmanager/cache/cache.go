@@ -334,6 +334,10 @@ func (c *RBCache) RefreshRuleBindingsRules() {
 			rb := c.rbNameToRB.Get(rbName)
 			c.rbNameToRules.Set(rbName, c.createRules(rb.Spec.Rules))
 		}
+		// Drop cached per-pod rules built from the previous rule definitions,
+		// and stop a fill that read them from storing them afterwards.
+		c.rulesForPod.Purge()
+		c.rulesGeneration.Add(1)
 		logger.L().Info("RBCache - refreshed rule bindings rules", helpers.Int("ruleBindings", len(c.rbNameToRB.Keys())))
 	}
 
