@@ -882,7 +882,9 @@ the agent: it is reported as above, with the reason (it wraps
   fault never reaches a new binding). It exports as a verdict (Strict:
   enforced deny; Audit: would-deny) with `exec_id` 0 and no task cookie, and
   reason `runtime_entry` for ENTRY (event error 4: a runtime entry refused by
-  design) or `operational_error` for an engine fault (error 1). It carries
+  design) or `operational_error` for an engine fault (error 1). The argv
+  commit check's fault has reason `argv_changed` or `argv_unverified` (see
+  [Exec argv predicates](#exec-argv-predicates)). It carries
   the exec file's path as `TargetPath` when IG resolved one; a fault's path
   is best effort, so an invalid one (relative, unclean, wrong length) is
   dropped and the verdict is still exported. A decision event with an
@@ -1370,15 +1372,20 @@ the agent: it is reported as above, with the reason (it wraps
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
-- Argv predicates are refused (D1). The AT_EXECVE_CHECK and RETIRING residuals
-  (D3/D4) and the migration-out residual apply (see the IG README). IG binds one
-  policy per binding: node-agent merges several exec policies of one container
-  into one (see [Several exec policies on one container](#several-exec-policies-on-one-container)).
-  The agent refuses three things before it binds: an argv predicate (D1), exec
-  policies it cannot merge (`ExecPolicyMergeUnsupported`) and an invalid
-  program. So such a container never takes one of the node's two
-  exec route slots: IG keeps a removed binding's slot until node teardown when
-  it never published. Other failures between the bind and the first publish
+- Argv predicates (`target.argv.contains`, `target.argv.prefix`) are
+  enforced on an image that advertises them (annotation
+  `enforce-exec-shared-argv: "1"` on the digest-pinned product image, read at
+  agent start); see [Exec argv predicates](#exec-argv-predicates). The
+  AT_EXECVE_CHECK and RETIRING residuals (D3/D4) and the migration-out
+  residual apply (see the IG README). IG binds one policy per binding:
+  node-agent merges several exec policies of one container into one (see
+  [Several exec policies on one container](#several-exec-policies-on-one-container)).
+  The agent refuses three things before it binds: an argv predicate on an
+  image without the annotation, exec policies it cannot merge
+  (`ExecPolicyMergeUnsupported`) and an invalid program. So such a container
+  never takes one of the node's two exec route slots: IG keeps a removed
+  binding's slot until node teardown when it never published. Other failures
+  between the bind and the first publish
   (for example an IG compile error, or a node that is not live) still keep the
   slot until node teardown.
 - Because these checks run before the shared node starts, a refused container
@@ -1388,6 +1395,50 @@ the agent: it is reported as above, with the reason (it wraps
 - IG re-resolves the image name in the same read-only `tracers.tar`; the agent
   binds the manifest digest and IG binds the loaded object's sha256 to the
   pinned objects.
+
+### Exec argv predicates
+
+`target.argv.contains` matches when an argument equals one of the values,
+`target.argv.prefix` when an argument starts with one. Every argument
+counts, `argv[0]` included, at any position. The process that calls `execve`
+sets every argument, `argv[0]` too, so use `target.path` for identity and
+argv only to narrow what an allowed program may be asked to do.
+
+IG judges argv in two steps (IG `gadgets/enforce_exec/fullruntime/README.md`,
+"Argv facts"):
+
+- At `bprm_check_security` the caller's argv is read, in a binding whose
+  policy has an argv rule only: at most 64 arguments and 4,096 bytes,
+  counting the NUL after each argument. An exec whose verdict depends on argv and whose argv
+  is over the bound is denied under Strict and reported under Audit, with
+  reason `argv_over_bound` when argv is the event's only unknown fact (with
+  another unknown fact, the generic reason below). A read that fails, a compat (ia32, x32) exec and an
+  exec the kernel starts leave argv unknown in the same way, with reason
+  `operational_error` (Strict) or `uncertain_facts` (Audit); the event's
+  `FactsUnknown` bits name the cause.
+- After the point of no return the judged strings are compared with the
+  kernel's copy that the program receives. This runs only when the decision
+  used argv. When they differ, or the copy cannot be read, Strict sends
+  SIGKILL to the task and Audit only reports it. IG counts a kill only when
+  SIGKILL is pending on the task after the send. A pending SIGKILL is fatal
+  before the task returns to user mode, so the new image does not run. In
+  IG `TestSharedProductArgvAttached` (amd64 Linux 6.12.113 and 6.18.56;
+  2000 raced execs per kernel of a static binary that writes a marker to
+  stdout in its first few instructions), no killed task produced marker
+  output. arm64 was load-tested only (6.18.54). A send that fails is not
+  retried: that task runs on, and the failure makes the node NotReady with
+  `ArgvCheckFault` (Health, below). The verdict has reason `argv_changed`
+  or `argv_unverified`. After a successful kill the parent sees the child
+  killed by SIGKILL, not an `EPERM` from `execve`.
+- A script started by path (`#!`, binfmt_misc) runs a second, interpreter
+  pass whose argv is unknown. Under Strict, such a script is denied when an
+  argv rule could match it. Write a rule on the interpreter's path or the
+  script's path without argv for it.
+- Health: a Strict kill that failed, or an argv witness that cannot be read,
+  makes the node NotReady (IG Ready) with Degraded reason `ArgvCheckFault`,
+  and this lasts until the agent restarts. The node condition messages carry
+  the argv counts only when the node is NotReady or Degraded, like the
+  verdict-event and fact counts: a healthy node writes no message.
 
 ### Future work (not implemented)
 
@@ -1551,7 +1602,9 @@ The full backend retains at most 1,024 owned identities, further constrained by
 the shared engine's route slots. Per binding the compiler bounds eight policies,
 256 rules, 1,024 patterns, 256 predicate values and 16,384 IR entries. Paths may
 contain at most 255 encoded bytes; argv capture is bounded to 64 arguments and
-4,096 bytes. Oversized or unrepresentable candidates are rejected as a whole.
+4,096 bytes, counting the NUL after each argument (an exec over the bound is
+judged as in [Exec argv predicates](#exec-argv-predicates)). Oversized or
+unrepresentable candidates are rejected as a whole.
 Kernel admission is described in
 [Shared engine: supported kernels](#shared-engine-supported-kernels).
 
