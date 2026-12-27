@@ -4523,6 +4523,11 @@ builds the three gadget images, exports them, compiles the test binaries
   `--cap-add` names of `run`. `exec` enters the namespaces first and then the
   cgroup, as runc does, and runs the command with Docker's default `PATH`,
   not the caller's.
+- A container that does not start stops the suite before its tests run,
+  and the cleanup gets only the IDs of started containers. The fake
+  `docker rm` refuses an ID that is not 64 hex digits before it removes
+  anything. `scripts/kernel-tests/test.sh` checks both without a VM; the job
+  runs it before the build.
 - The network suite uses its local cgroup mode (`NETWORK_LOCAL_CGROUPS=1`),
   with a `sit0` default route for the egress probes.
 - The file suite runs twice: the bound container with `CAP_SYS_ADMIN` and

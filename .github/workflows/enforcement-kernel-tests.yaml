@@ -61,6 +61,9 @@ jobs:
             echo VIMTO_DISABLE_KVM=1 >>"$GITHUB_ENV"
           fi
 
+      - name: Check the kernel test scripts
+        run: scripts/kernel-tests/test.sh
+
       - name: Build the gadget images, test binaries and helper
         id: build
         run: scripts/kernel-tests/build.sh "$KERNEL_TEST_DIR" ci

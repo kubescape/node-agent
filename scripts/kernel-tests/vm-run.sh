@@ -47,6 +47,13 @@ echo "vm-run: $suite on $(uname -r), $(nproc) CPUs, CI=${CI:-unset}"
 cd "$repo/pkg/ebpf/gadgets/enforce_${suite%%-*}/runtime"
 ids=()
 trap 'docker rm -f "${ids[@]}" >/dev/null 2>&1 || true' EXIT
+# start [run flags...]: starts a container and adds its ID to ids, or stops
+# the suite. Only IDs of started containers reach the cleanup.
+start() {
+	local id
+	id=$(docker run -d "$@") && [ -n "$id" ] || { echo "vm-run: docker run -d $* failed" >&2; exit 1; }
+	ids+=("$id")
+}
 case $suite in
 file | file-default-caps)
 	# The bound container needs CAP_SYS_ADMIN (mounts, the barrier syscalls)
@@ -61,7 +68,8 @@ file | file-default-caps)
 		caps=()
 		sel=(-test.run 'TestGadgetWithInspektorGadgetAlone/^security_attributes_keep_the_capability_check$')
 	fi
-	ids=("$(docker run -d "${caps[@]}")" "$(docker run -d)")
+	start "${caps[@]}"
+	start
 	env FILE_KERNEL_TEST=1 FILE_IMAGE_ARCHIVE="$dir/file.tar" FILE_IMAGE="enforce_file:$tag" \
 		FILE_CONTAINER_ID="${ids[0]}" FILE_CGROUP_PATH="/kernel-test/${ids[0]}" \
 		FILE_OTHER_CONTAINER_ID="${ids[1]}" FILE_HELPER_BINARY="$dir/file-helper" FILE_MEMORY_HELPER="$dir/memread" \
@@ -71,7 +79,7 @@ privilege)
 	# busybox; the runtime hook tests need runc and a busybox root file
 	# system (PRIVILEGE_ROOTFS).
 	sel=(-test.skip '^(TestTaskAllocCoexistence|TestRuntimeHooksJudgedWithoutExemption|TestRuntimeHooksAreNotArmed|TestExactStrictParentDeniesDescendants|TestWrongRuntimeNamespaceStillJudgesWorkload)$')
-	ids=("$(docker run -d --cap-add SYS_ADMIN)")
+	start --cap-add SYS_ADMIN
 	env PRIVILEGE_KERNEL_TEST=1 PRIVILEGE_IMAGE_ARCHIVE="$dir/privilege.tar" PRIVILEGE_IMAGE="enforce_privilege:$tag" \
 		PRIVILEGE_CONTAINER_ID="${ids[0]}" PRIVILEGE_CGROUP_PATH="/kernel-test/${ids[0]}" \
 		"$dir/privilege.test" -test.v -test.count=1 -test.timeout=10m "${sel[@]}" "$@" ;;

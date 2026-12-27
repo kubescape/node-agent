@@ -57,7 +57,7 @@ run() {
 			[ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ] && echo "$p" >"$d/pid"
 		done
 		[ -s "$d/pid" ] && break
-		read -rt 0.1 </dev/zero 2>/dev/null || true
+		sleep 0.1
 	done
 	[ -s "$d/pid" ] || { echo "fake docker: container $id did not start" >&2; exit 1; }
 	echo "$id"
@@ -92,11 +92,16 @@ inspect)
 	*) echo ;;
 	esac ;;
 rm)
+	# Every ID is checked before any cleanup: an empty or malformed one
+	# would name $R itself or a path outside it.
+	for id in "${@:2}"; do
+		[ "$id" = -f ] || [[ $id =~ ^[0-9a-f]{64}$ ]] || { echo "fake docker: invalid container ID '$id'" >&2; exit 1; }
+	done
 	for id in "${@:2}"; do
 		[ "$id" = -f ] && continue
 		[ -d "$R/$id" ] || continue
 		kill -9 "$(init_of "$id")" 2>/dev/null
-		for _ in $(seq 50); do rmdir "$CG/$id" 2>/dev/null && break; read -rt 0.1 </dev/zero 2>/dev/null || true; done
+		for _ in $(seq 50); do rmdir "$CG/$id" 2>/dev/null && break; sleep 0.1; done
 		umount "$R/$id/root" 2>/dev/null
 		umount "$R/$id/rw" 2>/dev/null
 		rm -rf "${R:?}/$id"
