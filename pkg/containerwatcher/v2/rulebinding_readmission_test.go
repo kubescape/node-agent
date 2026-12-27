@@ -51,8 +51,14 @@ func (s *rebindRuntime) ContainerStatus(_ context.Context, r *runtimeapi.Contain
 	}, nil
 }
 
-func (*rebindRuntime) ListContainers(context.Context, *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
-	return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{{Id: "current", PodSandboxId: "sandbox"}}}, nil
+func (*rebindRuntime) ListContainers(_ context.Context, r *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
+	if id := r.GetFilter().GetId(); id != "" {
+		return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{{Id: id, PodSandboxId: "sandbox"}}}, nil
+	}
+	return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{
+		{Id: "current", PodSandboxId: "sandbox", State: runtimeapi.ContainerState_CONTAINER_RUNNING},
+		{Id: "exited", PodSandboxId: "sandbox", State: runtimeapi.ContainerState_CONTAINER_EXITED},
+	}}, nil
 }
 
 func (*rebindRuntime) ListPodSandbox(context.Context, *runtimeapi.ListPodSandboxRequest) (*runtimeapi.ListPodSandboxResponse, error) {

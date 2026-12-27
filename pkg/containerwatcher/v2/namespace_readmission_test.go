@@ -184,9 +184,13 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		}
 		f.requireGone = func(message string) {
 			t.Helper()
+			// A restore that the unbind overtook still has to clean up.
+			gone := func() bool { return current() == nil && shared.GetSharedContainerData("current") == nil }
+			clean := assert.Eventually(t, gone, 2*time.Second, time.Millisecond, message)
 			t.Logf("at the end: monitored=%t shared_data=%t", current() != nil, shared.GetSharedContainerData("current") != nil)
-			require.Nil(t, current(), message)
-			require.Eventually(t, func() bool { return shared.GetSharedContainerData("current") == nil }, 5*time.Second, time.Millisecond, message)
+			if !clean {
+				t.FailNow()
+			}
 		}
 		// The cache can still send, so the channel stays open.
 		t.Cleanup(func() { stop(); <-done })
@@ -264,17 +268,21 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		other := makeTestContainer("other", "default", "other", "app", 2)
 		f.cw.containerCollection.AddContainer(other)
 		f.cw.unregisterContainer(other)
-		// The runtime does not list this container of the bound pod.
-		exited := makeTestContainer("exited", "default", "web", "init", 3)
-		f.cw.containerCollection.AddContainer(exited)
-		f.cw.unregisterContainer(exited)
+		// These containers of the bound pod have exited. The runtime still
+		// lists only the first.
+		for i, id := range []string{"exited", "removed"} {
+			gone := makeTestContainer(id, "default", "web", "init", uint64(3+i))
+			f.cw.containerCollection.AddContainer(gone)
+			f.cw.unregisterContainer(gone)
+			require.True(t, remembered(f, id))
+		}
 		f.exclude()
 		f.include()
 		f.requireOut("re-inclusion must not restart a finished container that no rule needs")
 		f.bindUnnoticed()
 		repaired(f)
 		require.False(t, f.cw.ruleManagedPods.Contains("default/other"), "no binding selects this pod")
-		require.Eventually(t, func() bool { return !remembered(f, "exited") }, 5*time.Second, time.Millisecond, "a container that no longer runs must not be looked up for ever")
+		require.Eventually(t, func() bool { return !remembered(f, "exited") && !remembered(f, "removed") }, 5*time.Second, time.Millisecond, "a container that no longer runs must not be looked up for ever")
 		require.True(t, remembered(f, "other"))
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
@@ -321,6 +329,67 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		assert.Eventually(t, sibling, 8*time.Second, 10*time.Millisecond, "the retry must still know the pod")
 		t.Logf("first lookup failed: sibling monitored=%t", sibling())
 	})
+	// The API server does not list the finished container, although it runs.
+	for name, lag := range map[string]func(*corev1.Pod) error{
+		"status_empty": func(pod *corev1.Pod) error { pod.Status.ContainerStatuses = nil; return nil },
+		"status_waiting": func(pod *corev1.Pod) error {
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{}
+			return nil
+		},
+		"pod_not_found": func(pod *corev1.Pod) error {
+			return apierrors.NewNotFound(corev1.Resource("pods"), pod.Name)
+		},
+	} {
+		t.Run("finished_then_binding_lost_with_"+name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.bind()
+			f.unbind()
+			f.cw.unregisterContainer(f.current())
+			client := f.cw.k8sClient.GetKubernetesClient().(*fake.Clientset)
+			pod, err := client.CoreV1().Pods("default").Get(t.Context(), "web", metav1.GetOptions{})
+			require.NoError(t, err)
+			err = lag(pod)
+			looked := make(chan struct{})
+			lookups := 0
+			client.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+				if lookups++; lookups == 1 {
+					close(looked)
+					return true, pod, err
+				}
+				return false, nil, nil
+			})
+			f.bindUnnoticed()
+			receive(t, looked, "the lookup of the pod")
+			// From now on the API server lists the container.
+			repaired(f)
+			f.unbind()
+			f.requireGone("unbinding must release the finished container")
+		})
+	}
+	t.Run("finished_then_sibling_restored_with_status_lag", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		pods := f.cw.k8sClient.GetKubernetesClient().CoreV1().Pods("default")
+		pod, err := pods.Get(t.Context(), "web", metav1.GetOptions{})
+		require.NoError(t, err)
+		complete := pod.DeepCopy()
+		pod.Status.ContainerStatuses[0].Name, pod.Status.ContainerStatuses[0].ContainerID = "sidecar", "containerd://sibling"
+		_, err = pods.Update(t.Context(), pod, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		// This Added arrives and restores the sibling, by the uid of the pod.
+		f.bind()
+		require.Eventually(t, func() bool { return f.cw.containerCollection.GetContainer("sibling") != nil }, 5*time.Second, time.Millisecond)
+		require.Nil(t, f.current(), "the API server does not list it yet")
+		_, err = pods.Update(t.Context(), complete, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		repaired(f)
+		f.unbind()
+		f.requireGone("unbinding must release the finished container")
+	})
 	t.Run("finished_then_binding_lost_and_pod_replaced", func(t *testing.T) {
 		t.Parallel()
 		f := setup(t)
@@ -333,12 +402,15 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		pod, err := pods.Get(t.Context(), "web", metav1.GetOptions{})
 		require.NoError(t, err)
 		pod.UID, pod.Status.ContainerStatuses[0].ContainerID = "successor", "containerd://successor"
+		looked := make(chan struct{})
+		once := sync.OnceFunc(func() { close(looked) })
+		f.cw.k8sClient.GetKubernetesClient().(*fake.Clientset).PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			once()
+			return false, nil, nil
+		})
 		_, err = pods.Update(t.Context(), pod, metav1.UpdateOptions{})
 		require.NoError(t, err)
-		require.Eventually(t, func() bool {
-			return !remembered(f, "current") || f.cw.containerCollection.GetContainer("successor") != nil
-		}, 15*time.Second, 10*time.Millisecond)
-		f.settle()
+		receive(t, looked, "the lookup of the pod")
 		assert.Never(t, func() bool { return f.cw.containerCollection.GetContainer("successor") != nil }, 100*time.Millisecond, time.Millisecond, "the binding of the old pod must not admit its successor")
 		t.Logf("pod replaced: successor monitored=%t", f.cw.containerCollection.GetContainer("successor") != nil)
 	})

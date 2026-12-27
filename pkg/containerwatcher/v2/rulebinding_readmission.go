@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	runtimeclient "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/runtime-client"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -80,7 +81,23 @@ func (cw *ContainerWatcher) finishedContainers(key boundPod) map[string]struct{}
 	return ids
 }
 
-func (cw *ContainerWatcher) forgetEOL(ids map[string]struct{}) {
+// forgetExited forgets the containers that the runtime reports as exited or no
+// longer has. The status of a pod cannot tell: it can lag behind the runtime.
+func (cw *ContainerWatcher) forgetExited(client runtimeclient.ContainerRuntimeClient, ids map[string]struct{}) {
+	if len(ids) == 0 {
+		return
+	}
+	containers, err := client.GetContainers()
+	if err != nil {
+		// The next round of queueLostBindings asks again.
+		logger.L().Warning("Could not list the containers of the runtime", helpers.Error(err))
+		return
+	}
+	for _, c := range containers {
+		if c.Runtime.State != runtimeclient.StateExited {
+			delete(ids, c.Runtime.ContainerID)
+		}
+	}
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
 	for id := range ids {
@@ -149,35 +166,36 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key *boundPod) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, namespaceFilterDiscoveryTimeout)
 	defer cancel()
-	// Taken before the lookup, which then tells which of these are gone.
-	gone := cw.finishedContainers(*key)
+	unlisted := cw.finishedContainers(*key)
 	pod, err := cw.k8sClient.GetKubernetesClient().CoreV1().Pods(key.namespace).Get(ctx, key.name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		cw.forgetEOL(gone)
-		return nil
-	}
-	if err != nil {
+	restore := false
+	if err == nil {
+		finished := false
+		for _, id := range runningContainerIDs(pod) {
+			if _, ok := unlisted[id]; ok {
+				finished = true
+				delete(unlisted, id)
+			}
+		}
+		// Without a uid, a finished container that still runs identifies the pod.
+		// The cache can still hold the binding of a replaced pod with this name.
+		restore = (key.uid == "" && finished || key.uid != "" && pod.UID == key.uid) && cw.missingRunningContainer(pod)
+	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	finished := false
-	for _, id := range runningContainerIDs(pod) {
-		if _, ok := gone[id]; ok {
-			finished = true
-			delete(gone, id)
-		}
-	}
-	cw.forgetEOL(gone)
-	// Without a uid, a finished container that still runs identifies the pod.
-	// The cache can still hold the binding of a replaced pod with this name.
-	if key.uid == "" && !finished || key.uid != "" && pod.UID != key.uid || !cw.missingRunningContainer(pod) {
+	if !restore && len(unlisted) == 0 {
 		return nil
 	}
-	key.uid = pod.UID
 	client, closeClient, err := cw.discoveryRuntime(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeClient()
+	cw.forgetExited(client, unlisted)
+	if !restore {
+		return nil
+	}
+	key.uid = pod.UID
 	containers, err := runningNamespacePodContainers(ctx, client, pod)
 	for i := range containers {
 		if ctx.Err() != nil {
