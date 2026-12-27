@@ -7,9 +7,8 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/spf13/viper"
-	"github.com/stretchr/testify/require"
-
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExcludeLabelsKeyCaseAcrossForms(t *testing.T) {
@@ -87,8 +86,8 @@ func TestExcludeLabelsConfigFileReplacement(t *testing.T) {
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
 	require.True(t, fs.swapped)
-	assert.Equal(t, "second", cfg.NodeName)
-	assert.Equal(t, map[string][]string{"KeyB": {"b"}}, cfg.ExcludeLabels)
+	assert.Equal(t, "first", cfg.NodeName)
+	assert.Equal(t, map[string][]string{"KeyA": {"a"}}, cfg.ExcludeLabels)
 }
 
 func TestExcludeLabelsVirtualViperFilesystem(t *testing.T) {
@@ -103,8 +102,9 @@ func TestExcludeLabelsVirtualViperFilesystem(t *testing.T) {
 	assert.Equal(t, "node", cfg.NodeName)
 
 	require.NoError(t, afero.WriteFile(fs, "/virtual/config.json", []byte(`{"nodeName":"node","excludeLabels":{"jobName":["a"]}}`), 0600))
-	_, err = LoadConfig("/virtual")
-	require.ErrorContains(t, err, "cannot preserve excludeLabels key casing")
+	cfg, err = LoadConfig("/virtual")
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"jobName": {"a"}}, cfg.ExcludeLabels)
 }
 
 func TestExcludeLabelsListEnvironmentLeavesOtherKeys(t *testing.T) {
@@ -157,19 +157,44 @@ func TestExcludeLabelsViperDefaultDoesNotOverrideFileCollisions(t *testing.T) {
 	assert.Equal(t, map[string][]string{"jobName": {"a"}, "jobname": {"b"}}, cfg.ExcludeLabels)
 }
 
-func TestExcludeLabelsInvalidReplacementFailsLoad(t *testing.T) {
+func TestExcludeLabelsInvalidReplacementWithoutLabels(t *testing.T) {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	next := filepath.Join(dir, "next.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"nodeName":"first","excludeLabels":{"KeyA":["a"]}}`), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(`{"nodeName":"first"}`), 0600))
 	require.NoError(t, os.WriteFile(next, []byte("{"), 0600))
 	fs := &replaceOnCloseFS{Fs: afero.NewOsFs(), target: path, replacement: next}
 	viper.SetFs(fs)
-	_, err := LoadConfig(dir)
-	require.Error(t, err)
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
 	require.True(t, fs.swapped)
+	assert.Equal(t, "first", cfg.NodeName)
+}
+
+func TestExcludeLabelsListAndFlattened(t *testing.T) {
+	t.Run("empty list", func(t *testing.T) {
+		cfg := loadConfigFile(t, `{"excludeLabels":[],"excludeLabels::jobName":["flat"]}`)
+		assert.Equal(t, map[string][]string{"jobName": {"flat"}}, cfg.ExcludeLabels)
+	})
+	t.Run("distinct keys", func(t *testing.T) {
+		cfg := loadConfigFile(t, `{"nodeName":"node","excludeLabels":[{"shardIndex":["nested"]}],"excludeLabels::jobName":["flat"]}`)
+		assert.Equal(t, map[string][]string{"shardIndex": {"nested"}, "jobName": {"flat"}}, cfg.ExcludeLabels)
+		assert.Equal(t, "node", viper.GetString("nodeName"))
+	})
+	t.Run("flattened override", func(t *testing.T) {
+		t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobName":["nested"]}],"excludeLabels::jobName":["flat"]}`)
+		assert.Equal(t, map[string][]string{"jobName": {"env"}}, cfg.ExcludeLabels)
+		assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "nested"}))
+	})
+	t.Run("list override remains unsupported", func(t *testing.T) {
+		t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobName":["file"]}],"excludeLabels::shardIndex":["flat"]}`)
+		assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "file"}))
+		assert.True(t, cfg.IgnoreContainer("default", "web", map[string]string{"shardIndex": "flat"}))
+	})
 }
 
 // When Viper is configured to accept empty environment values, restoring a

@@ -367,15 +367,15 @@ change does not configure other Kubescape components or modify the Helm chart.
 Kubernetes label keys are case-sensitive. Write `excludeLabels` as an
 object to keep the exact spelling of each key. Lists of objects and flattened
 `excludeLabels::<key>` settings also preserve unambiguous key spellings.
-Flattened values take precedence over nested values for the same key.
+Flattened values take precedence over entries for the same key in an object
+or list. Other keys in the list still apply. The spelling and values come
+from the same file read, even if the file is replaced during startup.
 
 Viper does not apply individual environment overrides inside a list of
 objects. If such an override is present, that key keeps Viper's existing
 lowercase behavior. Use the object form when overriding individual labels.
 Avoid flattened settings whose keys differ only in capitalization, because
-Viper merges those settings before decoding. If node-agent cannot reread a
-configuration containing exclusions to recover the key spellings, loading
-fails with an error rather than applying an ambiguous exclusion.
+Viper merges those settings before decoding.
 
 **Example filtering:**
 ```json
