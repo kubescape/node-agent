@@ -4521,7 +4521,8 @@ builds the three gadget images, exports them, compiles the test binaries
   `/etc/hostname` bind-mounted from that tmpfs and its own `/dev/shm`, as
   Docker does. It has Docker's default capability bounding set plus the
   `--cap-add` names of `run`. `exec` enters the namespaces first and then the
-  cgroup, as runc does.
+  cgroup, as runc does, and runs the command with Docker's default `PATH`,
+  not the caller's.
 - The network suite uses its local cgroup mode (`NETWORK_LOCAL_CGROUPS=1`),
   with a `sit0` default route for the egress probes.
 - The file suite runs twice: the bound container with `CAP_SYS_ADMIN` and

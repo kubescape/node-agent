@@ -10,7 +10,8 @@
 # FAKEDOCKER_BINDS (colon-separated) are bind-mounted at the same path.
 # exec enters the namespaces first and then the cgroup, as runc does, and
 # runs with Docker's default capability bounding set plus the run's
-# --cap-add names (--privileged keeps them all). Other run flags are ignored.
+# --cap-add names (--privileged keeps them all), and with Docker's default
+# PATH. Other run flags are ignored.
 set -u
 R=/run/fakedocker
 CG=/sys/fs/cgroup/kernel-test
@@ -71,7 +72,10 @@ exec)
 	id=$1; shift
 	init=$(init_of "$id") || exit 1
 	caps=$(cat "$R/$id/caps")
-	j='echo $$ >'"$CG/$id"'/cgroup.procs && exec "$@"'
+	# Docker's default PATH, not the caller's: a command lookup through a
+	# caller directory that root enters only with CAP_DAC_OVERRIDE (the
+	# runner's 0750 home) adds capability checks that the tests count.
+	j='export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; echo $$ >'"$CG/$id"'/cgroup.procs && exec "$@"'
 	if [ $bg = 1 ]; then
 		setsid nsenter -t "$init" -p -m -r -w -- setpriv --bounding-set "$caps" sh -c "$j" sh "$@" </dev/null >/dev/null 2>&1 &
 		exit 0
