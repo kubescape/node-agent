@@ -185,24 +185,32 @@ func TestSectionBackendExecCapacityReason(t *testing.T) {
 	}
 }
 
-// Known limit (review M): a terminal Audit exec binding names
-// ExecBindingTerminal only when nothing else of the policy bound. With
-// another section committed the binding is partial and stays
-// ProtectionUnconfirmed (the safe direction), also on every retry, as for
-// ExecBindingCapacityExhausted.
+// A terminal exec binding (IG refused its adoption or withdrew its route)
+// names ExecBindingTerminal, with the container count and the restart
+// action, under Audit and Strict, exec only and with another section
+// committed. Ready stays False. When another section is unconfirmed too,
+// ProtectionUnconfirmed wins (the safe direction), also on every retry.
 func TestSectionBackendExecBindingTerminalReason(t *testing.T) {
-	refused := fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: true, Err: errors.New("Audit adoption refused (AdoptionCloneRefused)")})
 	for _, tc := range []struct {
-		name      string
-		privilege *api.PrivilegeSection
-		reason    string
+		name               string
+		strict             bool
+		privilege          *api.PrivilegeSection
+		privilegeUnconfirm bool
+		reason, message    string
 	}{
-		{"exec only", nil, ExecBindingTerminal},
-		{"exec and privilege", privilegeSection(api.ActionDeny), "ProtectionUnconfirmed"},
+		{"audit exec only", false, nil, false, ExecBindingTerminal, "exec coverage ended for 1 running container(s)"},
+		{"strict exec only", true, nil, false, ExecBindingTerminal, "may fail closed (over-block)"},
+		{"audit exec and privilege", false, privilegeSection(api.ActionDeny), false, ExecBindingTerminal, "exec coverage ended for 1 running container(s)"},
+		{"strict exec and privilege", true, privilegeSection(api.ActionDeny), false, ExecBindingTerminal, "may fail closed (over-block)"},
+		{"audit exec and unconfirmed privilege", false, privilegeSection(api.ActionDeny), true, "ProtectionUnconfirmed", ""},
+		{"strict exec and unconfirmed privilege", true, privilegeSection(api.ActionDeny), true, "ProtectionUnconfirmed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, _, _ := setup(t)
-			s, err := NewSectionBackend(refusingBackend{&fakeBackend{plans: map[string]Plan{}}, refused}, &fakeBackend{plans: map[string]Plan{}}, nil)
+			refused := fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: !tc.strict, Err: errors.New("adoption refused (AdoptionIdentity)")})
+			// Strict: the latched route fails closed, unconfirmed (FullBackend).
+			exec := &fakeBackend{plans: map[string]Plan{}, fail: true, failErr: refused, protectionUnconfirmed: tc.strict}
+			s, err := NewSectionBackend(exec, &fakeBackend{plans: map[string]Plan{}, protectionUnconfirmed: tc.privilegeUnconfirm}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -210,15 +218,22 @@ func TestSectionBackendExecBindingTerminalReason(t *testing.T) {
 			withSections := policy("policy", "ns")
 			withSections.Spec.Privilege = tc.privilege
 			p := parseTypedPolicy(t, withSections)
-			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
+			mode := api.ModeAudit
+			if tc.strict {
+				mode = api.ModeEnforce
+			}
+			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Mode: mode, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
 			for i := range 3 {
 				failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled), nil)
 				if failure == nil {
 					t.Fatal("a refused exec binding must fail")
 				}
 				ready := c.report(p, failure).Status.Conditions[0]
-				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || !strings.Contains(ready.Message, tc.message) {
 					t.Fatalf("replace %d: ready %+v, want reason %s", i, ready, tc.reason)
+				}
+				if tc.reason == ExecBindingTerminal && !strings.Contains(ready.Message, "kubectl rollout restart the workload") {
+					t.Fatalf("replace %d: message %q names no action", i, ready.Message)
 				}
 			}
 		})
@@ -1867,3 +1882,60 @@ type retiredFakeBackend struct {
 }
 
 func (b *retiredFakeBackend) RetryRetired(context.Context, func(Binding) bool) { b.retries++ }
+
+// denyingFenceProbe is a fence whose child of every binding is Strict and
+// bound to no route: it denies every exec (execDenyingFence).
+type denyingFenceProbe struct{ *reconcileFenceProbe }
+
+func (denyingFenceProbe) DeniesExec(context.Context, Binding) bool { return true }
+
+// The live shape of a Strict exec section added to a pod that already
+// forked, next to a file or privilege section: the exec backend reports the
+// terminal error with IG's status faults inside it (igbackend's
+// TerminalCheck), unconfirmed, and the fence denies every exec. Ready names
+// ExecBindingTerminal and keeps the fence's deny note. A cause beside the
+// terminal error (a node not Ready) keeps ProtectionUnconfirmed, also with
+// the note.
+func TestSectionBackendStrictTerminalLiveShape(t *testing.T) {
+	health := errors.Join(errors.New("route slot 0 holds {Generation:1} from a failed first publication: Strict adoption refused (AdoptionIdentity)"),
+		errors.New("binding route generation 1, committed 0"), errors.New("binding root-task adoption refused: AdoptionIdentity"))
+	for _, tc := range []struct {
+		name   string
+		beside error
+		reason string
+	}{
+		{"status faults inside the terminal error", nil, ExecBindingTerminal},
+		{"node not ready beside it", errors.New("shared node not ready"), "ProtectionUnconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			withSections := policy("policy", "ns")
+			withSections.Spec.Mode = api.ModeEnforce
+			withSections.Spec.Privilege = privilegeSection(api.ActionDeny)
+			c, b, w, _ := setup(t, withSections)
+			bound := binding()
+			terminal := &ExecBindingTerminalError{Err: errors.Join(errors.New("publish route slot 0: Strict adoption refused (AdoptionIdentity)"), health)}
+			b.failKeys = map[string]bool{bindingKey(bound): true}
+			b.failErr, b.protectionUnconfirmed = errors.Join(terminal, tc.beside), true
+			s, err := NewSectionBackend(b, &fakeBackend{plans: map[string]Plan{}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.backend = s
+			c.options.ExecFence = denyingFenceProbe{&reconcileFenceProbe{backend: b}}
+			read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{bound}, nil }
+			for i := range 3 {
+				if err := c.Refresh(ctx, read); err == nil {
+					t.Fatal("a terminal exec binding must fail")
+				}
+				ready := w.reports["policy"].Status.Conditions[0]
+				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+					t.Fatalf("refresh %d: ready %+v, want %s; error %s", i, ready, tc.reason, w.reports["policy"].Status.Error)
+				}
+				if !strings.Contains(ready.Message, "the exec restart fence denies every exec in them until they restart") {
+					t.Fatalf("refresh %d: the fence's deny note is lost: %q", i, ready.Message)
+				}
+			}
+		})
+	}
+}

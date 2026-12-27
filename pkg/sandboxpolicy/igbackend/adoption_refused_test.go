@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -348,6 +349,138 @@ func TestSharedTerminalClearsRootStatus(t *testing.T) {
 		}
 		if report, ok := f.backend.ExecRootStatus(uid); ok {
 			t.Fatalf("replace %d: terminal binding still reported %+v", i, report)
+		}
+	}
+}
+
+// outsideTerminal lists the leaf causes of err not reached through an
+// ExecBindingTerminalError (the controller's terminalOnly reads the same).
+func outsideTerminal(err error) []string {
+	var out []string
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+		case *sandboxpolicy.ExecBindingTerminalError:
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+		default:
+			if inner := errors.Unwrap(e); inner != nil {
+				walk(inner)
+			} else {
+				out = append(out, e.Error())
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// A Strict adoption refusal as on a live node (an exec section added to a
+// pod that already forked): IG's status then reports the refused adoption,
+// the route at generation 1 with nothing committed, and a Fault wrapping
+// the refusal. Those faults are the refusal's own: they go inside the
+// terminal error, so the policy can name ExecBindingTerminal. A node that is
+// not Ready, or a Fault of another cause, stays beside it
+// (ProtectionUnconfirmed).
+func TestSharedStrictTerminalHealthIsTheRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ready   error
+		fault   func(refused error) error
+		outside string
+		// unread: IG could not read the route back (not published, no
+		// generation).
+		unread bool
+	}{
+		{"refusal only", nil, func(refused error) error {
+			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
+		}, "", false},
+		{"node not ready", errors.New("shared node not ready"), func(refused error) error {
+			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
+		}, "shared node not ready", false},
+		{"other fault", nil, func(error) error { return errors.New("receipt lost") }, "receipt lost", false},
+		// Two causes in one Fault (IG's unconfirmedFirstRoute): the route
+		// read error is not the refusal's, so the route state is unknown.
+		{"refusal and route read error", nil, func(refused error) error {
+			return fmt.Errorf("route slot 1 unknown after a failed first publication (%w): %w", refused, errors.New("route read failed"))
+		}, "route read failed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProductFixture(t)
+			f.node.ready = tc.ready
+			refused := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19, Err: errors.New("pass 1 found tasks that are not the init's")}
+			f.node.onBind = func(s *fakeSharedSession) {
+				s.status = func(st *fullruntime.SharedBindingStatus) {
+					st.Attached, st.RoutePublished, st.Generation = true, !tc.unread, map[bool]uint64{false: 1, true: 0}[tc.unread]
+					st.Adoption = &fullruntime.SharedAdoptionStatus{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19}
+					st.Fault = tc.fault(refused)
+				}
+				s.publishErr = fmt.Errorf("publish route slot 1: %w", refused)
+			}
+			for i := range 2 {
+				r, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+				var terminal *sandboxpolicy.ExecBindingTerminalError
+				if !errors.As(err, &terminal) || terminal.Audit || !r.ProtectionUnconfirmed || r.Committed {
+					t.Fatalf("replace %d: %+v %v", i, r, err)
+				}
+				if !strings.Contains(err.Error(), "binding root-task adoption refused: AdoptionIdentity") {
+					t.Fatalf("replace %d: the status faults are gone from the error: %v", i, err)
+				}
+				// Only the refusal's own faults are inside the terminal error.
+				if tc.outside != "" && strings.Contains(terminal.Err.Error(), tc.outside) {
+					t.Fatalf("replace %d: %q is inside the terminal error: %v", i, tc.outside, terminal.Err)
+				}
+				out := outsideTerminal(err)
+				if tc.outside == "" && len(out) != 0 || tc.outside != "" && !slices.ContainsFunc(out, func(s string) bool { return strings.Contains(s, tc.outside) }) {
+					t.Fatalf("replace %d: causes outside the terminal error %q, want %q", i, out, tc.outside)
+				}
+			}
+		})
+	}
+}
+
+// A terminal Audit binding skips the health check (nothing enforces), but a
+// protocol fault its record latched is a cause of its own: it stays beside
+// the terminal error and the result is unconfirmed, so the policy reports
+// ProtectionUnconfirmed, not ExecBindingTerminal. Without one, the terminal
+// error is the only cause.
+func TestSharedAuditTerminalProtocolFaultStaysBeside(t *testing.T) {
+	for _, fault := range []bool{false, true} {
+		t.Run(fmt.Sprintf("protocolFault=%v", fault), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := adoptionFixture(t, true)
+			r, err := f.backend.Replace(ctx, f.binding, auditPlan())
+			checkTerminal(t, f, "first", true, r, err)
+			f.backend.records[key(f.binding)].protocolFault = fault
+			r, err = f.backend.Replace(ctx, f.binding, auditPlan())
+			if out := outsideTerminal(err); r.ProtectionUnconfirmed != fault || (len(out) != 0) != fault {
+				t.Fatalf("result %+v, causes outside the terminal error %q (protocol fault %v)", r, out, fault)
+			}
+		})
+	}
+}
+
+// refusalOnly: every branch must reach the refusal or the withdrawal.
+func TestRefusalOnly(t *testing.T) {
+	refused := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionRefusedIdentity}
+	other := errors.New("route read failed")
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"refusal":            {refused, true},
+		"wrapped refusal":    {fmt.Errorf("slot 1: %w", refused), true},
+		"wrapped withdrawal": {fmt.Errorf("slot 1: %w", fullruntime.ErrSharedBindingWithdrawn), true},
+		"both":               {fmt.Errorf("(%w): %w", refused, fullruntime.ErrSharedBindingWithdrawn), true},
+		"refusal and other":  {fmt.Errorf("(%w): %w", refused, other), false},
+		"joined other":       {errors.Join(refused, other), false},
+		"other":              {other, false},
+	} {
+		if got := refusalOnly(tc.err); got != tc.want {
+			t.Errorf("%s: refusalOnly %v, want %v", name, got, tc.want)
 		}
 	}
 }

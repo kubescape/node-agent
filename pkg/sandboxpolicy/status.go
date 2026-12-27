@@ -42,6 +42,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// unconfirmedOther: an unconfirmed binding of the policy whose cause is
 	// not (only) a kept Audit route under a refused Audit to Strict plan.
 	unconfirmedOther := false
+	// unconfirmedNotTerminal: an unconfirmed binding of the policy whose
+	// cause is not (only) a terminal exec binding (installed.execTerminal).
+	unconfirmedNotTerminal := false
 	podFaulted := false
 	var cleanup *cleanupError
 	cleanupPending := errors.As(failure, &cleanup)
@@ -128,6 +131,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
 				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit && !installed.execKeepsStrict
+				unconfirmedNotTerminal = unconfirmedNotTerminal || !installed.execTerminal
 				continue
 			}
 			count(compiled, "exact")
@@ -313,6 +317,15 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			reason = "ProtectionUnconfirmed"
 			message = "Owned binding protection cannot be confirmed: a Strict binding with a fault fails closed (the workload may be over-blocked), other bindings may be unprotected; ownership retained only for recovery/cleanup"
 			stale = true
+		}
+		// A terminal exec binding needs a container restart: name it, with
+		// the count, also in place of ProtectionUnconfirmed when every
+		// unconfirmed binding of the policy is unconfirmed by it alone (its
+		// other sections bound and confirmed). Ready stays False. The
+		// overrides below (witness, refused section, kernel runtime) win.
+		if n, audit := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
+			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly)) {
+			reason, message = ExecBindingTerminal, fmt.Sprintf(map[bool]string{true: execTerminalAuditMessage, false: execTerminalStrictMessage}[audit], n)
 		}
 		if witnessUnknown && refused == nil && kernelRuntime == nil {
 			ready, reason = metav1.ConditionUnknown, "WitnessUnknown"

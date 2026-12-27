@@ -696,7 +696,8 @@ type releaseCell struct{ child, outcome, ready, note string }
 
 // releaseCells by state, then plan, then route (live, gone). A state with
 // no live route has one cell per plan. The first census, ok or held once
-// or twice, never changes a cell.
+// or twice, never changes a cell, except a terminalReady cell after an
+// agent restart.
 var releaseCells = map[string]map[string][]releaseCell{
 	"strict adopted, audit route not attested": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/dead", "denied", "False/ProtectionUnconfirmed", ""}},
@@ -801,6 +802,43 @@ var releaseCells = map[string]map[string][]releaseCell{
 	},
 }
 
+// terminalReady: the gone cells, by state and plan, whose only unconfirmed
+// cause is the terminal exec binding (IG withdrew the route): Ready reads
+// ExecBindingTerminal in place of the cell's ProtectionUnconfirmed. After an
+// agent restart only without a held census: a held census is a cause of its
+// own. A cell left out keeps another cause (an earlier unconfirmed state
+// that nothing attested since, a kept Strict child, an outcome unknown).
+var terminalReady = map[string]bool{
+	"audit dead agent/audit":                             true,
+	"audit dead agent/audit, exec rule enforce":          true,
+	"audit dead agent/audit, network enforce":            true,
+	"audit dead agent/strict":                            true,
+	"audit first outcome unknown/audit, network enforce": true,
+	"audit first outcome unknown/strict":                 true,
+	"audit released lost/audit, network enforce":         true,
+	"audit released lost/strict":                         true,
+	"audit withdrawn/audit":                              true,
+	"audit withdrawn/audit, exec rule enforce":           true,
+	"audit withdrawn/audit, network enforce":             true,
+	"audit withdrawn/strict":                             true,
+	"off never exec/audit":                               true,
+	"off never exec/audit, exec rule enforce":            true,
+	"off never exec/audit, network enforce":              true,
+	"off never exec/strict":                              true,
+	"off released none/audit":                            true,
+	"off released none/audit, exec rule enforce":         true,
+	"off released none/audit, network enforce":           true,
+	"off released none/strict":                           true,
+	"off withdrawn/audit":                                true,
+	"off withdrawn/audit, exec rule enforce":             true,
+	"off withdrawn/audit, network enforce":               true,
+	"off withdrawn/strict":                               true,
+	"strengthened unbound, held/audit":                   true,
+	"strengthened unbound, held/audit, network enforce":  true,
+	"strict dead agent/audit, exec rule enforce":         true,
+	"strict dead agent/strict":                           true,
+}
+
 // The release and adoption state machine (review round 26): each child
 // state, met by each plan, with its route live or withdrawn by IG, after a
 // first census that committed or was held. An Audit policy with an enforce
@@ -819,6 +857,10 @@ func TestExecFenceReleaseTable(t *testing.T) {
 					want.note = "" // vague only under an unchanged plan: this one is an edit
 				}
 				for held := range 3 {
+					want := want
+					if gone && terminalReady[s.name+"/"+plan] && (!s.restarts || held == 0) {
+						want.ready = "False/" + sandboxpolicy.ExecBindingTerminal
+					}
 					t.Run(fmt.Sprintf("%s/%s/gone=%v/held=%d", s.name, plan, gone, held), func(t *testing.T) {
 						g, start := s.run(t, plan, gone, held)
 						if start != s.want {
