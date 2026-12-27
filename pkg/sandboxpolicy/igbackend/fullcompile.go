@@ -91,7 +91,8 @@ func fullPoliciesMerged(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) 
 //     has a uid predicate fails the same way, since the container conjunct
 //     is checked first): there an
 //     exec whose target path is unknown is an UNKNOWN decision, which the
-//     Strict route blocks as an operational error, as on every Strict route.
+//     Strict route blocks as an operational error, as it blocks every
+//     UNKNOWN decision.
 const (
 	mergeClassPath      = "/.kubescape-no-merge-exec/"
 	mergeClassContainer = "kubescape.io/no-merge-class"

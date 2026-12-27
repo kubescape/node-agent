@@ -230,7 +230,8 @@ func validateShape(spec api.PolicySpec) error {
 //     is checked first): there an
 //     exec whose target path is unknown (a deleted file, past 255 bytes,
 //     outside the container root) is an UNKNOWN decision, which a Strict
-//     route blocks as an operational error, as on every Strict route.
+//     route blocks as an operational error, as it blocks every UNKNOWN
+//     decision.
 //
 // Each call builds new slices: the compiled policy owns them, and later
 // steps write them in place.
