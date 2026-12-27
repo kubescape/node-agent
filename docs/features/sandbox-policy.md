@@ -4632,8 +4632,8 @@ the commands the tests run in a container are the runner's. The job runs on
 `ubuntu-latest`. The file suites do not read the message of a denied
 command: the coreutils differ between runners (the uutils of Ubuntu 26.04
 print EPERM as "Permission denied", as GNU coreutils print EACCES). A deny
-is a command that fails while the gadget makes an enforced deny verdict
-(`judgeDenied` in `pkg/ebpf/gadgets/enforce_file/runtime/denied_test.go`,
+is a command that fails while the gadget makes an enforced deny verdict of
+a path the command names (`judgeDenied` in `pkg/ebpf/gadgets/enforce_file/runtime/denied_test.go`,
 checked by `TestJudgeDenied` in the unit tests). The job runs vimto with
 stdin from `/dev/null`: with the runner's stdin pipe, vimto never starts
 the command.

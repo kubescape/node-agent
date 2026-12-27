@@ -260,14 +260,21 @@ func (f *kernelFixture) ok(t *testing.T, container, cmd string) string {
 	return out
 }
 
-// denied expects the command to fail and the gadget to deny it
-// (judgeDenied): by the exit status and the verdicts, not the message.
+// denied expects the command to fail and the gadget to deny one of the paths
+// it names (judgeDenied): by the exit status and the verdicts, not the
+// message.
 func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
+	t.Helper()
+	f.deniedAt(t, container, cmd, pathsIn(cmd))
+}
+
+// deniedAt is denied with the paths a deny verdict may name; nil: any.
+func (f *kernelFixture) deniedAt(t *testing.T, container, cmd string, paths []string) {
 	t.Helper()
 	from := f.mark()
 	code, out := f.sh(t, container, cmd)
 	t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
-	if err := judgeDenied(code, f.verdictsSince(from, code != 0)); err != nil {
+	if err := judgeDenied(code, f.verdictsSince(from, code != 0, paths), paths); err != nil {
 		t.Errorf("%s: want a deny: %v (rc %d: %s)", cmd, err, code, out)
 	}
 }
@@ -284,14 +291,14 @@ func (f *kernelFixture) helperErrno(t *testing.T, container, cmd string, want sy
 }
 
 // verdictsSince returns the verdicts after from. With wait, it first waits
-// up to 3 seconds for an enforced deny among them: the event can arrive
-// after the command exits.
-func (f *kernelFixture) verdictsSince(from int, wait bool) []verdict {
+// up to 3 seconds for an enforced deny of one of paths among them: the event
+// can arrive after the command exits.
+func (f *kernelFixture) verdictsSince(from int, wait bool, paths []string) []verdict {
 	for i := 0; ; i++ {
 		f.mu.Lock()
 		vs := append([]verdict(nil), f.verdicts[from:]...)
 		f.mu.Unlock()
-		if !wait || i == 30 || judgeDenied(1, vs) == nil {
+		if !wait || i == 30 || judgeDenied(1, vs, paths) == nil {
 			return vs
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -991,7 +998,8 @@ func (w *worker) denied(t *testing.T, cmd string) {
 	from := w.f.mark()
 	rc, out := w.run(t, cmd)
 	t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
-	if err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0)); err != nil {
+	paths := pathsIn(cmd)
+	if err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0, paths), paths); err != nil {
 		t.Errorf("worker %s: want a deny: %v (rc %d: %s)", cmd, err, rc, out)
 	}
 }

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -26,19 +28,49 @@ const modeEnforce = 2
 
 // judgeDenied decides whether a command that exited with code was denied by
 // the gadget: it failed, and verdicts (those made while it ran) hold an
-// enforced deny. The message is not read: the coreutils of the runner print
-// it, and uutils (Ubuntu 26.04) prints EPERM as "Permission denied", as
+// enforced deny of one of paths, the paths the command names (pathsIn). nil
+// paths accepts a deny of any path: only for a command whose verdict path is
+// not one it names. The message is not read: the coreutils of the runner
+// print it, and uutils (Ubuntu 26.04) prints EPERM as "Permission denied", as
 // EACCES.
-func judgeDenied(code int, verdicts []verdict) error {
+func judgeDenied(code int, verdicts []verdict, paths []string) error {
 	if code == 0 {
 		return errors.New("the command succeeded")
 	}
+	var others []string
 	for _, v := range verdicts {
-		if v.deny == 1 && v.mode == modeEnforce {
+		if v.deny != 1 || v.mode != modeEnforce {
+			continue
+		}
+		if paths == nil || slices.Contains(paths, v.path) {
 			return nil
 		}
+		others = append(others, v.path)
+	}
+	if others != nil {
+		return fmt.Errorf("the command failed, and the enforced denies are of %q, not of %q", others, paths)
 	}
 	return errors.New("the command failed with no enforced deny verdict")
+}
+
+// pathsIn returns the absolute paths a shell command names: its words that
+// start with "/", split at blanks and shell operators.
+func pathsIn(cmd string) []string {
+	var paths []string
+	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool { return strings.ContainsRune(" \t\n;&|<>()'\"", r) }) {
+		if strings.HasPrefix(w, "/") && !slices.Contains(paths, w) {
+			paths = append(paths, w)
+		}
+	}
+	return paths
+}
+
+func TestPathsIn(t *testing.T) {
+	got := pathsIn(`mkdir -p /tmp/aws && echo '[default]' > /tmp/aws/config && mv /tmp/aws /root/.aws; read x </etc/shadow`)
+	want := []string{"/tmp/aws", "/tmp/aws/config", "/root/.aws", "/etc/shadow"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
 }
 
 // helperErrno matches the errno that testdata/file-helper.c prints on a
@@ -81,25 +113,31 @@ func TestJudgeErrno(t *testing.T) {
 }
 
 func TestJudgeDenied(t *testing.T) {
-	deny := verdict{rule: "default", deny: 1, mode: modeEnforce}
+	deny := verdict{rule: "default", deny: 1, mode: modeEnforce, path: "/newdir"}
+	newdir := []string{"/newdir"}
 	for _, tc := range []struct {
 		name     string
 		code     int
 		out      string // what the command printed; not read by judgeDenied
 		verdicts []verdict
+		paths    []string
 		ok       bool
 	}{
-		{"GNU coreutils EPERM", 1, "mkdir: cannot create directory '/newdir': Operation not permitted", []verdict{deny}, true},
-		{"uutils EPERM", 1, "mkdir: Permission denied", []verdict{deny}, true},
-		{"uutils ln EPERM", 1, "ln: failed to create symbolic link '/root/.aws': Permission denied", []verdict{deny}, true},
-		{"DAC EACCES, no verdict", 1, "mkdir: cannot create directory '/newdir': Permission denied", nil, false},
-		{"EPERM text from another cause, no verdict", 1, "unshare: unshare failed: Operation not permitted", nil, false},
-		{"audit verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "default", deny: 1, mode: 1}}, false},
-		{"allow verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "workspace", mode: modeEnforce}}, false},
-		{"succeeded under a deny verdict", 0, "", []verdict{deny}, false},
+		{"GNU coreutils EPERM", 1, "mkdir: cannot create directory '/newdir': Operation not permitted", []verdict{deny}, newdir, true},
+		{"uutils EPERM", 1, "mkdir: Permission denied", []verdict{deny}, newdir, true},
+		{"uutils ln EPERM", 1, "ln: failed to create symbolic link '/root/.aws': Permission denied",
+			[]verdict{{rule: "aws", deny: 1, mode: modeEnforce, path: "/root/.aws"}}, []string{"/tmp/aws", "/root/.aws"}, true},
+		{"DAC EACCES, no verdict", 1, "mkdir: cannot create directory '/newdir': Permission denied", nil, newdir, false},
+		{"EPERM text from another cause, no verdict", 1, "unshare: unshare failed: Operation not permitted", nil, newdir, false},
+		{"failed, deny of another path", 1, "mkdir: cannot create directory '/newdir': No such file or directory",
+			[]verdict{{rule: "default", deny: 1, mode: modeEnforce, path: "/var/upper.txt"}}, newdir, false},
+		{"deny of another path, any path accepted", 1, "", []verdict{{rule: "default", deny: 1, mode: modeEnforce, path: "/var/upper.txt"}}, nil, true},
+		{"audit verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "default", deny: 1, mode: 1, path: "/newdir"}}, newdir, false},
+		{"allow verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "workspace", mode: modeEnforce, path: "/newdir"}}, newdir, false},
+		{"succeeded under a deny verdict", 0, "", []verdict{deny}, newdir, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := judgeDenied(tc.code, tc.verdicts); (err == nil) != tc.ok {
+			if err := judgeDenied(tc.code, tc.verdicts, tc.paths); (err == nil) != tc.ok {
 				t.Errorf("rc %d %q with %v: got %v, want ok=%v", tc.code, tc.out, tc.verdicts, err, tc.ok)
 			}
 		})
