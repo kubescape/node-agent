@@ -102,7 +102,7 @@ type handoffProber struct {
 	noPublish bool
 	recheck   func() error
 	// reported is the standby the unconfirmed-limit report was made for, once per pod; refused is the UID the
-	// ownership refusal was reported for, once while refusing lasts.
+	// ownership refusal was reported for, with its reason, once while refusing lasts.
 	reported, refused string
 	refusing          bool
 	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
@@ -214,9 +214,10 @@ func (p *handoffProber) shouldFlip(ctx context.Context, active, standby Health) 
 	if p.owns != nil {
 		next := p.h.other(p.active)
 		if err := p.owns(ctx, next, standby.PodUID); err != nil {
-			// Once per claimed UID while the refusal lasts: a new start time on each round is the same claim.
-			if !p.refusing || p.refused != standby.PodUID {
-				p.refusing, p.refused = true, standby.PodUID
+			// Once per claimed UID and reason while the refusal lasts: a new start time on each round is the same claim,
+			// and a transient reason (a socket dump past the round's deadline) does not hide the one that follows it.
+			if key := standby.PodUID + "\x00" + err.Error(); !p.refusing || p.refused != key {
+				p.refusing, p.refused = true, key
 				p.reportf("gateway handoff: the pod on port %d claims pod UID %q, but %w, so the redirect stays on port %d", next.Listener, standby.PodUID, err, p.active)
 			}
 			return false
