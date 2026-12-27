@@ -926,7 +926,19 @@ the agent: it is reported as above, with the reason (it wraps
   (below), write `AgentStopping`: enforcement is withdrawn until the agent
   restarts. With an orphaned graph (below) that message adds that the
   orphaned fence keeps denying exec in the Strict pods it holds, and the
-  final status keeps `Degraded` `ExecFenceOrphaned`.
+  final status keeps `Degraded` `ExecFenceOrphaned`. The stop report covers
+  every active policy with a section (`reportStopping` skips `off` ones
+  and ones with no section), not only exec policies: an identity-only policy
+  (also one whose identity section expands to no rule, such as an allow
+  default alone) and a file-, network-, privilege- or HTTP-only policy also end
+  with Ready False, with the same
+  reason and message, and the status writers treat them as non-exec
+  (`WithPolicyExec` false), so no exec fence condition is added. All
+  stop writes share the one 2.5 s bound, and the exec policies are written
+  first, so slow section writes cannot leave an exec policy Ready. An
+  uninstall removes the section pins too. On a plain restart a pinned
+  section can keep enforcing until the next agent adopts it; the stop
+  report then claims less than the kernel enforces, never more.
 - Exec fence not adopted (active fence). The refusal is classified once
   at start. The opened fence handle, if any, is closed without being armed;
   existing pins are retained and nothing claims that they protect anything.
@@ -4541,11 +4553,34 @@ A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted
 from the classes of identity deny rules, as `except` entries, so a provisioned
 service-account token in `credentialStore` stays readable under every path alias.
-Explicit deny paths are not subtracted (deny wins). A `deny` default and `false`
-targets are reported in the `IdentityNotEnforced` condition. A `deny` default in
-enforce mode runs in audit: it is listed under `degraded` (reason
-`not-enforceable`) and the policy is not ready (`NotEnforceable`), as for an
-enforce deny in the file and network sections.
+Explicit deny paths are not subtracted (deny wins). `false` targets are
+reported in the `IdentityNotEnforced` condition.
+
+A `deny` default becomes deny rules in the file and network sections, at the
+default's mode (`defaultMode`, else the policy mode) and origin
+(`defaultOrigin`). The file and network section defaults stay as written:
+- `default/identity-paths`: a read deny on the identity classes
+  `credentialStore`, `sshKeys` and `cloudConfig` (`identityPathClasses`; the
+  class catalog has no category marking, so a new identity class is added
+  there), with their shared and policy additions. The paths of the identity
+  allow rules are subtracted as `except` entries, as for class denies. The
+  container's service account token
+  (`/var/run/secrets/kubernetes.io/serviceaccount/token`, in
+  `credentialStore`) is always subtracted too, with the aliases of an except
+  entry (`/run/...` and the atomic-writer `..<timestamp>` path). An explicit
+  identity deny of the token still denies it.
+- `default/identity-imds`: an egress deny on `imds`, unless an identity
+  `imds: true` allow rule exists.
+- `default/identity-envread`: the envRead deny (all four ways, see above),
+  unless an identity `envRead: true` allow rule exists.
+
+A name that is taken gets a `~N` suffix. The policy's readiness comes from
+those rules alone: an enforce deny default is Ready when the file and network
+translators can enforce its rules (a class that does not resolve is
+`ClassUnresolved`; a node that cannot judge memory reads is degraded with
+reason `envread-memory-unavailable`), and an audit one runs in audit with no
+degraded entry. A policy with only an identity deny default now has file and
+network sections, so it starts the file and network gadgets.
 
 A file `write` also covers a change of a file's access or modification time
 (`touch`, `utimensat`, `futimens`) and of its extended attributes, set or
