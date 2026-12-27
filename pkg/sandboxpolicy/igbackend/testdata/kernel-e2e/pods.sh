@@ -50,6 +50,10 @@
 #                        history for IG's class-change census): "taint rc=N"
 #                        (0 once the process runs it, 1 if not within 3 s)
 #               "untaint" kills those sleeps: "untaint rc=N"
+#               "unknown" runs two execs whose target path the engine
+#                        cannot know: a copy of busybox under a path past
+#                        255 bytes ("long rc=N"), and a deleted copy run
+#                        through a symlink to its open fd ("deleted rc=N")
 #   blind       serve, Unconfined (seccomp and AppArmor), for root-blind
 #   fork        the init forks before it is bound (AdoptionIdentity)
 #   userns      serve; "race" enters a new user namespace (unshare -U)
@@ -79,6 +83,7 @@ mnt) o=\$(unshare -U -r -m sh -c '/tmp/x/true; echo "mnt deny rc=\$?"' 2>/tmp/mn
 chroot) o=\$(chroot /w/fake /bin/sh -c '/tmp/x/true; echo "chroot deny rc=\$?"' 2>/tmp/chroot.err); r=\$?; [ -n "\$o" ] && echo "\$o" >> /tmp/result; echo "chroot rc=\$r \$(head -c 200 /tmp/chroot.err | tr '\n' ' ')" >> /tmp/result;;
 taint) /tmp/x/sleep 3600 2>/tmp/taint.err 3>&- & i=0; until [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ] || [ \$i -ge 30 ]; do i=\$((i+1)); sleep 0.1; done; [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ]; echo "taint rc=\$?" >> /tmp/result;;
 untaint) pkill -f '^/tmp/x/sleep' ; echo "untaint rc=\$?" >> /tmp/result;;
+unknown) l=/tmp/l/\$(printf 'a%.0s' \$(seq 200))/\$(printf 'b%.0s' \$(seq 100)); mkdir -p \$l /tmp/del && cp /bin/busybox \$l/true && cp /bin/busybox /tmp/del/b && \$l/true 2>/tmp/unknown.err; echo "long rc=\$? \$(head -c 200 /tmp/unknown.err | tr '\n' ' ')" >> /tmp/result; ( exec 4< /tmp/del/b; rm -f /tmp/del/b /tmp/del/true; ln -s /proc/self/fd/4 /tmp/del/true; /tmp/del/true 2>/tmp/unknown.err; echo "deleted rc=\$? \$(head -c 200 /tmp/unknown.err | tr '\n' ' ')" >> /tmp/result );;
 race) $1;;
 hold) rm -f /tmp/hold && mkfifo /tmp/hold && { ( read x < /tmp/hold; exec /tmp/y/true ) & echo \$! > /tmp/hold.pid; };;
 fuse) ( /tmp/f/true; echo "fuse rc=\$?" >> /tmp/result ) &;;

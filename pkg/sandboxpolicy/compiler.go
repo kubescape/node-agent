@@ -214,9 +214,27 @@ func validateShape(spec api.PolicySpec) error {
 
 // sourcePlaceholderRule is the one rule of a sources policy without an exec
 // section whose profiles resolve no exec rule. Such a policy has no default
-// action (no decision for an exec no rule matches), and the rule allows a
-// path nothing runs, so it changes no decision. Each call builds a new path
-// slice: the compiled policy owns it, and later steps write it in place.
+// action (no decision for an exec no rule matches), and the rule never
+// matches, so it changes no decision:
+//   - sourcePlaceholderPath ends in '/': the target path fact is built from
+//     the exec file's dentry names and never ends in '/', so the target
+//     conjunct is false whenever the path is known. This is what keeps a known
+//     path from matching on both evaluators.
+//   - sourcePlaceholderContainer is not a Kubernetes container name (a
+//     DNS-1123 label has no '/' or '.'). In IG's reference evaluator the
+//     actor.container conjunct is then known false for every exec, so the
+//     rule is known false also when the target path is UNKNOWN (Kleene AND).
+//     On the shared product (IG at the current pin) container predicates
+//     do not decide yet (an IG bug under investigation; a rule that also
+//     has a uid predicate fails the same way, since the container conjunct
+//     is checked first): there an
+//     exec whose target path is unknown (a deleted file, past 255 bytes,
+//     outside the container root) is an UNKNOWN decision, which a Strict
+//     route blocks as an operational error, as it blocks every UNKNOWN
+//     decision.
+//
+// Each call builds new slices: the compiled policy owns them, and later
+// steps write them in place.
 // Rule names are unique across the policy and any name can be authored, so
 // it takes the first of source-none, source-none-1, ... that no authored
 // rule of spec's other sections has.
@@ -252,14 +270,15 @@ func sourcePlaceholderRule(spec api.PolicySpec) api.ExecRule {
 		name = fmt.Sprintf("%s-%d", sourcePlaceholderName, i)
 	}
 	return api.ExecRule{
-		Rule:   api.Rule{Name: name, Action: api.ActionAllow},
+		Rule:   api.Rule{Name: name, Action: api.ActionAllow, Actor: &api.Actor{Container: []string{sourcePlaceholderContainer}}},
 		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{sourcePlaceholderPath}}},
 	}
 }
 
 const (
-	sourcePlaceholderName = "source-none"
-	sourcePlaceholderPath = "/.kubescape-no-source-exec"
+	sourcePlaceholderName      = "source-none"
+	sourcePlaceholderPath      = "/.kubescape-no-source-exec/"
+	sourcePlaceholderContainer = "kubescape.io/no-source-exec"
 )
 
 // ExecPlaceholder reports whether rule name is Compile's placeholder rule of

@@ -30,10 +30,16 @@ import (
 //	        lease Check, before IG's adoption finish
 //	        (AdoptionUserNamespaceNotHost)
 //
-// For each: bind the pod (adoption refused), remove it and wait for its
-// cgroup to empty and its slot to leave IG's status, then bind two fresh pods
-// at once: both must commit (with 2 slots this proves both free; with the
-// product's 32 the release is shown by the slot leaving IG's status). Opt-in, root,
+// For each: bind the pod (adoption refused), then bind fresh pods into every
+// other slot (the profile's Bindings - 1): all must commit. IG releases a
+// refused slot once its TASK account drained: under Strict when the cgroup is
+// empty, under Audit at once for fork (no task marked) and when the marked
+// init exits for userns. So while the refused pod runs, one more pod must be
+// refused with ErrSharedBindingCapacity (the slot is held), except Audit
+// fork, where it must bind (the slot was released at once). Remove the
+// refused pod, wait for its cgroup to empty and its slot to leave IG's
+// status: a pod left out must then commit (the slot was released). Every
+// fresh pod is then withdrawn and removed. Opt-in, root,
 // BPF LSM. IG_EXEC_E2E_PODS is a script (testdata/kernel-e2e/pods.sh):
 // "<script> create <name> <fork|serve|userns>" prints the container ID,
 // "<script> remove <name>" removes the pod. IG_EXEC_E2E_RACE_AT (default 2,
@@ -55,7 +61,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		_, err := fmt.Sscan(v, &raceAt)
 		require.NoError(t, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Minute)
 	defer cancel()
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
@@ -105,7 +111,22 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		require.True(t, fullContainerID(id), "create %s: %q", name, id)
 		return id
 	}
-	bind := func(id string, race bool) (sandboxpolicy.Binding, error) {
+	var bind func(id string, race bool) (sandboxpolicy.Binding, error)
+	// bindRetry retries a capacity refusal for 30 s: a slot withdrawn just
+	// before may still be recycling. IG refuses capacity before node-agent's
+	// first lease Check, so a retried race bind still races at raceAt.
+	bindRetry := func(id string, race bool) (sandboxpolicy.Binding, error) {
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			b, err := bind(id, race)
+			if !errors.Is(err, fullruntime.ErrSharedBindingCapacity) || time.Now().After(deadline) {
+				return b, err
+			}
+			_, _ = backend.Withdraw(ctx, b)
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	bind = func(id string, race bool) (sandboxpolicy.Binding, error) {
 		evidence, err := source.source.Evidence(ctx, id)
 		require.NoError(t, err)
 		wrapped.checks.Store(0)
@@ -169,7 +190,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 	recycle := func(round int, kind string) bool {
 		ok := true
 		name := fmt.Sprintf("%s-%d", kind, round)
-		refusedBinding, err := bind(create(name, kind), kind == "userns")
+		refusedBinding, err := bindRetry(create(name, kind), kind == "userns")
 		var adoption *fullruntime.ErrSharedAdoptionRefused
 		reason := ""
 		if errors.As(err, &adoption) {
@@ -182,6 +203,47 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			ok = false
 		}
 		health(fmt.Sprintf("round %d %s after refusal", round, kind))
+		// Fill every other slot; the pod after them must be left out.
+		var bound []sandboxpolicy.Binding
+		var pods []string
+		for j := 1; j < int(profile.Bindings); j++ {
+			pod := fmt.Sprintf("fill-%s-%d-%d", kind, round, j)
+			pods = append(pods, pod)
+			b, err := bindRetry(create(pod, "serve"), false)
+			if err != nil {
+				t.Logf("SLOT round %d %s fill pod %d: err=%v", round, kind, j, err)
+				ok = false
+				_, _ = backend.Withdraw(ctx, b)
+				continue
+			}
+			bound = append(bound, b)
+		}
+		t.Logf("SLOT round %d %s filled %d/%d other slots", round, kind, len(bound), profile.Bindings-1)
+		extraPod := fmt.Sprintf("extra-%s-%d", kind, round)
+		pods = append(pods, extraPod)
+		extraID := create(extraPod, "serve")
+		held := mode == api.ModeEnforce || kind == "userns"
+		var extra sandboxpolicy.Binding
+		if held {
+			extra, err = bind(extraID, false)
+			t.Logf("SLOT round %d %s extra pod while the refused pod runs: err=%v", round, kind, err)
+			if !errors.Is(err, fullruntime.ErrSharedBindingCapacity) {
+				t.Logf("SLOT round %d %s: the extra pod was not refused for capacity: the refused pod's slot is not held", round, kind)
+				ok = false
+			}
+		} else {
+			extra, err = bindRetry(extraID, false)
+			t.Logf("SLOT round %d %s extra pod while the refused pod runs (Audit fork: released at once): err=%v", round, kind, err)
+			if err != nil {
+				t.Logf("SLOT round %d %s: the extra pod did not bind: the refused pod's slot was not released", round, kind)
+				ok = false
+			}
+		}
+		if err == nil {
+			bound = append(bound, extra)
+		} else {
+			_, _ = backend.Withdraw(ctx, extra)
+		}
 		require.NoError(t, remove(name), "remove refused pod %s", name)
 		waitEmpty(refusedBinding.CgroupPath)
 		_, werr := backend.Withdraw(ctx, refusedBinding)
@@ -205,25 +267,24 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			t.Logf("SLOT round %d %s RELEASED never (120 s): %s", round, kind, degraded())
 			ok = false
 		}
-		var bound []sandboxpolicy.Binding
-		for j := 1; j <= 2; j++ {
-			pod := fmt.Sprintf("serve-%s-%d-%d", kind, round, j)
-			b, err := bind(create(pod, "serve"), false)
-			t.Logf("SLOT round %d %s fresh pod %d: err=%v", round, kind, j, err)
+		// The released slot takes the pod left out.
+		if held {
+			extra, err = bindRetry(extraID, false)
+			t.Logf("SLOT round %d %s extra pod after the release: err=%v", round, kind, err)
 			if err != nil {
 				ok = false
-				_, _ = backend.Withdraw(ctx, b)
-				require.NoError(t, remove(pod), "remove fresh pod %s", pod)
-				continue
+				_, _ = backend.Withdraw(ctx, extra)
+			} else {
+				bound = append(bound, extra)
 			}
-			bound = append(bound, b)
 		}
 		for _, b := range bound {
 			_, err := backend.Withdraw(ctx, b)
-			t.Logf("SLOT round %d %s withdraw fresh %s: %v", round, kind, b.ContainerID[:8], err)
+			if err != nil {
+				t.Logf("SLOT round %d %s withdraw fresh %s: %v", round, kind, b.ContainerID[:8], err)
+			}
 		}
-		for j := 1; j <= 2; j++ {
-			pod := fmt.Sprintf("serve-%s-%d-%d", kind, round, j)
+		for _, pod := range pods {
 			require.NoError(t, remove(pod), "remove fresh pod %s", pod)
 		}
 		for _, b := range bound {
@@ -241,5 +302,5 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			}
 		}
 	}
-	require.Zero(t, failures, "refusals with an unreleased slot or a fresh pod that did not bind")
+	require.Zero(t, failures, "refusals whose slot was not held while the pod ran, or not released after it was removed")
 }
