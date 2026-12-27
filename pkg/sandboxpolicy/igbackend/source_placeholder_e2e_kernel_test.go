@@ -22,14 +22,17 @@ import (
 // on the shared product engine (SUB-10908), one pod and one policy per case:
 //   - strict-sources: an enforce sources-only policy whose profiles resolve
 //     no exec rule (the placeholder rule) binds Strict and is Ready. Both
-//     execs are blocked (rc 126) and each is reported as a deny in enforce
-//     mode with reason operational_error: a Strict route fails closed on an
-//     unknown target path, whatever the rules.
+//     execs run (rc 0): the placeholder's container conjunct is known
+//     false, so the rule is known false without the path (SUB-10917; IG
+//     before #112 left it UNKNOWN and Strict blocked both execs). Each is
+//     reported as an allow with reason section_default (no rule matched),
+//     with no deny, would-deny or uncertainty.
 //   - strict-exec: the control, a plain exec section (default allow, one
-//     deny rule of another path): the same.
+//     deny rule of another path): its path deny rule is UNKNOWN without the
+//     path, so both execs are blocked (rc 126) and each is reported as a
+//     deny in enforce mode with reason operational_error.
 //   - audit-sources: the sources-only policy in audit mode: both execs run
-//     (rc 0) and each is only reported, as an allow with reason
-//     uncertain_facts; none is a deny or a would-deny.
+//     and are reported as strict-sources are.
 //
 // In every case /tmp/x/true and /tmp/y/true (known paths that no rule
 // denies) run, and the policy stays Ready. Environment as
@@ -46,7 +49,7 @@ func TestSourcePlaceholderE2EKernel(t *testing.T) {
 		exec    *api.ExecSection
 		blocked bool
 	}{
-		{name: "strict-sources", mode: api.ModeEnforce, blocked: true},
+		{name: "strict-sources", mode: api.ModeEnforce},
 		{name: "strict-exec", mode: api.ModeEnforce, exec: control, blocked: true},
 		{name: "audit-sources", mode: api.ModeAudit},
 	} {
@@ -119,8 +122,8 @@ func TestSourcePlaceholderE2EKernel(t *testing.T) {
 				}
 			} else {
 				for _, v := range unknown {
-					if v.Verdict != api.ActionAllow || v.Reason != "uncertain_facts" || v.Policy.UID != "uid-src" {
-						h.fail("%s: verdict %+v, want an allow with reason uncertain_facts of uid-src", tc.name, v)
+					if v.Verdict != api.ActionAllow || v.Reason != "section_default" || v.Policy.UID != "uid-src" {
+						h.fail("%s: verdict %+v, want a decided allow with reason section_default of uid-src", tc.name, v)
 					}
 				}
 				for _, v := range h.verdicts.since(mark) {
