@@ -89,15 +89,6 @@ func skipOrFail(t *testing.T, format string, args ...any) {
 	t.Skipf(format, args...)
 }
 
-type verdict struct {
-	rule              string
-	deny, mode, isDef uint32
-	access            uint32 // enum file_access; anyAccess: not compared
-	path              string
-	fromImage         uint32
-	target            uint32 // target_tgid (ptrace hook); 0: not compared
-}
-
 // Values of enum file_access in the verdict event.
 const (
 	accessRead uint32 = iota
@@ -269,13 +260,30 @@ func (f *kernelFixture) ok(t *testing.T, container, cmd string) string {
 	return out
 }
 
-// denied expects the command to fail with EPERM.
+// denied expects the command to fail and the gadget to deny it
+// (judgeDenied): by the exit status and the verdicts, not the message.
 func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
 	t.Helper()
+	from := f.mark()
 	code, out := f.sh(t, container, cmd)
 	t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
-	if code == 0 || !strings.Contains(out, "Operation not permitted") {
-		t.Errorf("%s: want EPERM, got rc %d: %s", cmd, code, out)
+	if err := judgeDenied(code, f.verdictsSince(from, code != 0)); err != nil {
+		t.Errorf("%s: want a deny: %v (rc %d: %s)", cmd, err, code, out)
+	}
+}
+
+// verdictsSince returns the verdicts after from. With wait, it first waits
+// up to 3 seconds for an enforced deny among them: the event can arrive
+// after the command exits.
+func (f *kernelFixture) verdictsSince(from int, wait bool) []verdict {
+	for i := 0; ; i++ {
+		f.mu.Lock()
+		vs := append([]verdict(nil), f.verdicts[from:]...)
+		f.mu.Unlock()
+		if !wait || i == 30 || judgeDenied(1, vs) == nil {
+			return vs
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -716,8 +724,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		// 16 levels of 250-byte names fit in 4096 bytes, the 17th does not.
 		code, out := f.sh(t, f.id, `n=$(printf 'd%.0s' $(seq 250)); cd /work; i=0; while [ $i -lt 17 ]; do mkdir $n 2>&1 || break; cd $n; i=$((i+1)); done; echo levels=$i`)
 		t.Logf("long path: rc %d %s", code, out)
-		if !strings.Contains(out, "levels=16") || !strings.Contains(out, "Operation not permitted") {
-			t.Errorf("want 16 levels then EPERM, got %s", out)
+		// The 17th mkdir fails; the unresolved-path deny below is its verdict.
+		if !strings.Contains(out, "levels=16") {
+			t.Errorf("want 16 levels, got %s", out)
 		}
 		f.waitVerdict(t, verdict{rule: "unresolved-path", deny: 1, mode: 2, access: accessCreate})
 	})
@@ -968,10 +977,11 @@ func (w *worker) ok(t *testing.T, cmd string) {
 
 func (w *worker) denied(t *testing.T, cmd string) {
 	t.Helper()
+	from := w.f.mark()
 	rc, out := w.run(t, cmd)
 	t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
-	if rc == 0 || !strings.Contains(out, "Operation not permitted") {
-		t.Errorf("worker %s: want EPERM, got rc %d: %s", cmd, rc, out)
+	if err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0)); err != nil {
+		t.Errorf("worker %s: want a deny: %v (rc %d: %s)", cmd, err, rc, out)
 	}
 }
 
