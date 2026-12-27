@@ -26,31 +26,64 @@ type boundPod struct {
 
 // queueLostBindings restores finished containers whose binding is active but
 // whose Added never arrived: the rule binding cache drops a notification when
-// this watcher is too slow to take it. It must run on the notification loop.
-// There a Removed is either handled already, and the cache knows it, or still
-// waits and takes the pod out again.
+// this watcher is too slow to take it. A pod can already be rule-managed then,
+// because of the EOL of another of its containers.
+//
+// It must run on the notification loop. There a Removed is either handled
+// already, and the cache knows it, or still waits and takes the pod out again.
+// It must not make that loop wait, or it would cause such a loss itself.
 func (cw *ContainerWatcher) queueLostBindings(queue workqueue.TypedRateLimitingInterface[boundPod]) {
-	cw.admissionMu.Lock()
+	// The holder can wait for the cache during an API call: skip this round.
+	if !cw.admissionMu.TryLock() {
+		return
+	}
 	var finished []boundPod
 	if cw.removedAfterEOL != nil {
 		finished = cw.removedAfterEOL.Values()
 	}
 	cw.admissionMu.Unlock()
 	cw.bindingMu.Lock()
-	ifUnbound := cw.removeIfUnbound
+	hasBinding := cw.hasBinding
 	cw.bindingMu.Unlock()
-	if ifUnbound == nil {
+	if hasBinding == nil {
 		return
 	}
 	for _, key := range finished {
 		id := utils.CreateK8sPodID(key.namespace, key.name)
-		if cw.ruleManagedPods.Contains(id) || ifUnbound(id, func() {}) {
+		// Re-inclusion admits the bound containers of an excluded namespace.
+		if !hasBinding(id) || cw.cfg.IgnoreContainer(key.namespace, key.name, nil) {
 			continue
 		}
 		cw.bindingMu.Lock()
 		cw.ruleManagedPods.Add(id)
 		cw.bindingMu.Unlock()
+		// restoreBoundPod forgets the containers that no longer run, so a
+		// pod does not come back here for ever.
 		queue.Add(key)
+	}
+}
+
+// finishedContainers returns the remembered runtime IDs of a pod name.
+func (cw *ContainerWatcher) finishedContainers(key boundPod) map[string]struct{} {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	ids := map[string]struct{}{}
+	if cw.removedAfterEOL == nil {
+		return ids
+	}
+	for _, id := range cw.removedAfterEOL.Keys() {
+		if pod, ok := cw.removedAfterEOL.Peek(id); ok && pod.namespace == key.namespace && pod.name == key.name {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func (cw *ContainerWatcher) forgetEOL(ids map[string]struct{}) {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	for id := range ids {
+		cw.removedAfterEOL.Remove(id)
 	}
 }
 
@@ -104,14 +137,21 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, namespaceFilterDiscoveryTimeout)
 	defer cancel()
+	// Taken before the lookups, which then tell which of these are gone.
+	gone := cw.finishedContainers(key)
 	pod, err := cw.k8sClient.GetKubernetesClient().CoreV1().Pods(key.namespace).Get(ctx, key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		cw.forgetEOL(gone)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if key.uid != "" && pod.UID != key.uid || !cw.missingRunningContainer(pod) {
+	if key.uid != "" && pod.UID != key.uid || cw.cfg.IgnoreContainer(pod.Namespace, pod.Name, pod.Labels) {
+		return nil
+	}
+	if !cw.missingRunningContainer(pod) {
+		cw.forgetEOL(gone)
 		return nil
 	}
 	client, closeClient, err := cw.discoveryRuntime(ctx)
@@ -128,6 +168,7 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 			return nil
 		}
 		c := &containers[i]
+		delete(gone, c.Runtime.ContainerID)
 		if cw.admitRunningContainer(c) {
 			// Discovery can beat the runtime add for a new container. Only
 			// re-arm cleanup when this exact runtime ID already reached EOL.
@@ -135,6 +176,9 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 		} else if cw.containerCollection.GetContainer(c.Runtime.ContainerID) == nil {
 			return fmt.Errorf("could not restore container %s", c.Runtime.ContainerID)
 		}
+	}
+	if err == nil {
+		cw.forgetEOL(gone)
 	}
 	return err
 }

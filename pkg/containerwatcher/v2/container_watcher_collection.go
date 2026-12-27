@@ -213,6 +213,9 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	if notf.RemoveIfUnbound != nil {
 		cw.removeIfUnbound = notf.RemoveIfUnbound
 	}
+	if notf.HasBinding != nil {
+		cw.hasBinding = notf.HasBinding
+	}
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.

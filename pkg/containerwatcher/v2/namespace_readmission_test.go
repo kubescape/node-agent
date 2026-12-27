@@ -14,8 +14,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 // The filter file, the binding cache, the notification loop and the CRI
@@ -26,9 +30,11 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		*testing.T
 		cw                      *ContainerWatcher
 		bind, unbind            func()
+		startBind               func()
 		startUnbind, endUnbind  func()
 		exclude, include        func()
 		bindUnnoticed           func()
+		bindUnknown             func()
 		current                 func() *containercollection.Container
 		requireGone, requireOut func(string)
 	}
@@ -77,9 +83,10 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			require.NoError(t, cw.reconcileNamespaceFilter(t.Context(), previous, cw.runningContainersForNamespace))
 		}
 		f := fixture{T: t, cw: cw, current: current}
+		f.startBind = func() { cache.AddHandler(t.Context(), binding) }
 		f.bind = func() {
 			t.Helper()
-			cache.AddHandler(t.Context(), binding)
+			f.startBind()
 			require.Eventually(t, func() bool { return cw.ruleManagedPods.Contains("default/web") }, 5*time.Second, time.Millisecond)
 			settle()
 		}
@@ -89,21 +96,34 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			t.Helper()
 			second := make(chan rulebindingmanager.RuleBindingNotify, 1)
 			cache.AddNotifier(&second)
-			filler := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "filler", Name: "filler"}})
-			cw.bindingMu.Lock()
-			notifications <- filler
-			blocked := assert.Eventually(t, func() bool { return len(notifications) == 0 }, 5*time.Second, time.Millisecond)
-			for blocked && len(notifications) < cap(notifications) {
+			filler := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "filler", Name: "filler"}})
+			entered, release := make(chan struct{}), make(chan struct{})
+			blocking := filler
+			blocking.StillBound = func() bool { close(entered); <-release; return false }
+			notifications <- blocking
+			<-entered
+			for len(notifications) < cap(notifications) {
 				notifications <- filler
 			}
 			cache.AddHandler(t.Context(), binding)
-			select {
-			case <-second:
-			case <-time.After(5 * time.Second):
-				blocked = false
-			}
-			cw.bindingMu.Unlock()
-			require.True(t, blocked, "the cache must have dropped the notification")
+			<-second
+			close(release)
+		}
+		// A binding whose namespace selector cannot be evaluated for this pod.
+		f.bindUnknown = func() {
+			t.Helper()
+			lookups := 0
+			cw.k8sClient.GetKubernetesClient().(*fake.Clientset).PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+				lookups++
+				return true, nil, apierrors.NewServiceUnavailable("temporary test error")
+			})
+			selective := binding.DeepCopy()
+			require.NoError(t, unstructured.SetNestedStringMap(selective.Object, map[string]string{"team": "test"}, "spec", "namespaceSelector", "matchLabels"))
+			cache.AddHandler(t.Context(), selective)
+			changed := pod.DeepCopy()
+			changed.ResourceVersion, changed.Labels = "2", map[string]string{"changed": "yes"}
+			cache.ModifyHandler(t.Context(), changed)
+			require.Equal(t, 2, lookups, "the binding and then the pod must have been evaluated")
 		}
 		f.startUnbind = func() { cache.DeleteHandler(t.Context(), binding) }
 		f.endUnbind = func() {
@@ -183,7 +203,15 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
 	})
+	repaired := func(f fixture) {
+		f.Helper()
+		assert.Eventually(f, func() bool { return f.current() != nil }, 15*time.Second, 10*time.Millisecond)
+		f.Logf("bound, notification dropped: monitored=%t", f.current() != nil)
+		restored(f)
+	}
+	// These cases wait for the interval at which the watcher asks the cache.
 	t.Run("finished_then_binding_lost_after_inclusion", func(t *testing.T) {
+		t.Parallel()
 		f := setup(t)
 		f.bind()
 		f.unbind()
@@ -191,16 +219,84 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		other := makeTestContainer("other", "default", "other", "app", 2)
 		f.cw.containerCollection.AddContainer(other)
 		f.cw.unregisterContainer(other)
+		// The runtime does not list this container of the bound pod.
+		exited := makeTestContainer("exited", "default", "web", "init", 3)
+		f.cw.containerCollection.AddContainer(exited)
+		f.cw.unregisterContainer(exited)
 		f.exclude()
 		f.include()
 		f.requireOut("re-inclusion must not restart a finished container that no rule needs")
 		f.bindUnnoticed()
-		assert.Eventually(t, func() bool { return f.current() != nil }, 15*time.Second, 10*time.Millisecond)
-		t.Logf("bound, notification dropped: monitored=%t", f.current() != nil)
-		restored(f)
+		repaired(f)
 		require.False(t, f.cw.ruleManagedPods.Contains("default/other"), "no binding selects this pod")
+		remembered := func(id string) bool {
+			f.cw.admissionMu.Lock()
+			defer f.cw.admissionMu.Unlock()
+			return f.cw.removedAfterEOL.Contains(id)
+		}
+		require.Eventually(t, func() bool { return !remembered("exited") }, 5*time.Second, time.Millisecond, "a container that no longer runs must not be looked up for ever")
+		require.True(t, remembered("other"))
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
+	})
+	t.Run("finished_then_binding_lost_with_active_sibling", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		f.exclude()
+		f.include()
+		f.requireOut("re-inclusion must not restart a finished container that no rule needs")
+		sibling := makeTestContainer("sibling", "default", "web", "sidecar", 2)
+		f.cw.containerCollection.AddContainer(sibling)
+		f.bindUnnoticed()
+		// The cache refuses this removal, and the pod becomes rule-managed
+		// without any Added.
+		f.cw.unregisterContainer(sibling)
+		require.True(t, f.cw.ruleManagedPods.Contains("default/web"))
+		repaired(f)
+		f.unbind()
+		f.requireGone("unbinding must release the finished container")
+		require.Nil(t, f.cw.containerCollection.GetContainer("sibling"))
+	})
+	t.Run("finished_then_binding_unknown", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		require.Nil(t, f.current())
+		// The cache cannot tell whether this binding selects the pod.
+		f.bindUnknown()
+		assert.Never(t, func() bool { return f.current() != nil }, 6*time.Second, 10*time.Millisecond)
+		t.Logf("binding unknown: monitored=%t", f.current() != nil)
+	})
+	t.Run("finished_while_cache_is_busy", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		release, evaluated := make(chan struct{}), make(chan struct{})
+		looking := make(chan struct{})
+		f.cw.k8sClient.GetKubernetesClient().(*fake.Clientset).PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+			close(looking)
+			<-release
+			return true, nil, apierrors.NewServiceUnavailable("temporary test error")
+		})
+		go func() { defer close(evaluated); f.startBind() }()
+		<-looking
+		// The interval passes while the cache waits for the API server.
+		time.Sleep(6 * time.Second)
+		handled := make(chan struct{})
+		n := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "filler", Name: "filler"}})
+		n.StillBound = func() bool { close(handled); return false }
+		*f.cw.ruleBindingPodNotify <- n
+		free := assert.Eventually(t, func() bool { return isClosed(handled) }, 2*time.Second, time.Millisecond, "the notification loop must not wait for the cache")
+		t.Logf("cache busy: notifications handled=%t", free)
+		close(release)
+		<-evaluated
 	})
 	// The exclusion can win against each of the callers of unregisterContainer.
 	// These cases replay that order step by step.

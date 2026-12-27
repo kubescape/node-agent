@@ -93,6 +93,8 @@ func (c *RBCache) processNotifications() {
 				// The watcher also needs this guard for an ordinary EOL
 				// while another pod's Added is still in the queue.
 				event.RemoveIfUnbound = c.removeIfUnbound
+				// Not under c.mutex, which can be held during an API call.
+				event.HasBinding = c.podToRBNames.Has
 				if event.Action == rulebindingmanager.Removed {
 					id := uniqueName(&event.Pod)
 					event.StillBound = func() bool {

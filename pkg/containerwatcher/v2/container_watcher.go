@@ -138,6 +138,7 @@ type ContainerWatcher struct {
 	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
 	removeIfUnbound         func(podID string, remove func()) bool
+	hasBinding              func(podID string) bool
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
 	metrics                 metricsmanager.MetricsManager
 	ruleBindingPodNotify    *chan rulebindingmanager.RuleBindingNotify
