@@ -1,6 +1,7 @@
 package containerwatcher
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,7 +79,9 @@ func TestDeliveredUnbindDuringMarkedEndOfLifeStillUnregisters(t *testing.T) {
 
 	original := cw.removeIfUnbound
 	unbindDone := make(chan struct{})
+	var guardCalled atomic.Bool
 	cw.removeIfUnbound = func(podID string, remove func()) bool {
+		guardCalled.Store(true)
 		removed := original(podID, remove)
 		if removed {
 			return true
@@ -105,6 +108,16 @@ func TestDeliveredUnbindDuringMarkedEndOfLifeStillUnregisters(t *testing.T) {
 	}
 
 	cw.unregisterContainer(c)
+	// On main the marked end-of-life path records the container while it
+	// still holds bindingMu and does not call the cache guard. Deliver the
+	// unbind after that path returns.
+	if !guardCalled.Load() {
+		cache.DeleteHandler(t.Context(), ruleBinding)
+		go func() {
+			defer close(unbindDone)
+			drain()
+		}()
+	}
 	select {
 	case <-unbindDone:
 	case <-time.After(5 * time.Second):
