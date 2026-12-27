@@ -49,7 +49,7 @@ func TestKernelConstantsMatchHeader(t *testing.T) {
 		"FILE_PATH_MAX": KernelPathMax, "FILE_NAME_MAX": KernelNameMax, "FILE_FNV_PRIME": FNVPrime,
 		"FILE_RULE_FROM_IMAGE": RuleFromImage, "FILE_RULE_ANY_PATH": RuleAnyPath, "FILE_RULE_GUARD": RuleGuard,
 		"FILE_RULE_NEW_NAME_GUARD": RuleNewNameGuard, "FILE_RULE_ID_DEFAULT": RuleIDDefault, "FILE_RULE_ID_UNRESOLVED": RuleIDUnresolved,
-		"FILE_RULE_OTHER_PROCESS": RuleOtherProcess, "FILE_SLOT_FROM_IMAGE": SlotFromImage,
+		"FILE_RULE_OTHER_PROCESS": RuleOtherProcess, "FILE_RULE_PROCESS_MEMORY": RuleProcessMemory, "FILE_SLOT_FROM_IMAGE": SlotFromImage,
 	} {
 		got, ok := defines[name]
 		if !ok || got != want {
@@ -500,6 +500,54 @@ func TestOtherProcessRule(t *testing.T) {
 		if got := s.decide(0, accessIndex(tc.access), s.match(0, tc.path), tc.props); got.rank != tc.want {
 			t.Errorf("%s %s props %d = rank %d, want %d", tc.access, tc.path, tc.props, got.rank, tc.want)
 		}
+	}
+}
+
+// TestProcessMemoryRule: the slot's memory value is the most limiting
+// processMemory rule over the slot's documents, with its rule and origin;
+// file defaults and other rules do not set it, and the rule is validated.
+func TestProcessMemoryRule(t *testing.T) {
+	mem := func(name, action string) Rule {
+		return Rule{Name: name, Action: action, Access: []string{AccessRead}, OtherProcess: true, ProcessMemory: true,
+			Paths: []string{"/**/environ"}}
+	}
+	audit := doc(allDefaults("deny"), mem("env", "deny"), Rule{Name: "plain", Action: "deny", Access: []string{AccessRead},
+		OtherProcess: true, Paths: []string{"/**/environ"}})
+	audit.Name, audit.Policy.Mode = "a", "audit"
+	enforceRule := mem("env", "deny")
+	enforceRule.Origin = strPtr("catalog/E1")
+	enforce := doc(allDefaults("allow"), enforceRule)
+	enforce.Name = "e"
+	c, err := CompileSlots([][]Document{{audit}, {audit, enforce}, {doc(allDefaults("deny"), mem("env", "allow"))},
+		{doc(allDefaults("deny"))}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := c.Slots[0].Memory; m.Rank != RankDenyAudit || c.RuleNames[m.RuleID] != "a/env" {
+		t.Errorf("audit slot memory %+v", m)
+	}
+	if m := c.Slots[1].Memory; m.Rank != RankDenyEnforce || c.RuleNames[m.RuleID] != "e/env" || m.OriginID == 0 {
+		t.Errorf("merged slot memory %+v", m)
+	}
+	if m := c.Slots[2].Memory; m.Rank != RankAllow {
+		t.Errorf("allow slot memory %+v", m)
+	}
+	if m := c.Slots[3].Memory; m.Rank != 0 {
+		t.Errorf("slot with no processMemory rule: memory %+v", m)
+	}
+	for _, r := range []Rule{
+		{Name: "x", Action: "deny", Access: []string{AccessRead}, ProcessMemory: true, Paths: []string{"/**/environ"}},
+		{Name: "x", Action: "deny", Access: []string{AccessWrite}, OtherProcess: true, ProcessMemory: true, Paths: []string{"/**/environ"}},
+		{Name: "x", Action: "deny", Access: []string{AccessRead, AccessWrite}, OtherProcess: true, ProcessMemory: true, Paths: []string{"/**/environ"}},
+	} {
+		if _, err := CompileKernel(doc(allDefaults("allow"), r), 1); err == nil || !strings.Contains(err.Error(), "processMemory") {
+			t.Errorf("%+v: err = %v, want a processMemory error", r, err)
+		}
+	}
+	excepted := mem("env", "deny")
+	excepted.Except = []string{"/proc/1/environ"}
+	if _, err := CompileKernel(doc(allDefaults("allow"), excepted), 1); err == nil || !strings.Contains(err.Error(), "processMemory") {
+		t.Errorf("processMemory with except: err = %v, want a processMemory error", err)
 	}
 }
 

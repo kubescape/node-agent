@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
+	netruntime "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/runtime"
 	privruntime "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_privilege/runtime"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -151,5 +153,35 @@ func TestS6RestartPinsLeft(t *testing.T) {
 	}
 	if _, err := RestartPinsLeft(root, maps); err == nil {
 		t.Fatal("an unreadable section directory proves nothing: want an error")
+	}
+}
+
+// The network section's earlier layout (sbx1_net_) is never opened, but its
+// pins are reported and removed with the current ones.
+func TestRestartPinsLegacyNetworkLayout(t *testing.T) {
+	dir := t.TempDir()
+	root, maps := filepath.Join(dir, "kubescape-sandbox"), filepath.Join(dir, "bpf")
+	if err := os.MkdirAll(maps, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(maps, netruntime.LegacyMapPrefix+"net_slots")
+	if err := os.WriteFile(legacy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := RestartPinsLeft(root, maps); err != nil || !reflect.DeepEqual(left, []string{legacy}) {
+		t.Fatalf("left %v %v, want the legacy pin", left, err)
+	}
+	if netruntime.LegacyMapPrefix == netruntime.MapPrefix {
+		t.Fatal("the legacy prefix must differ from the current one: a load would reopen maps of another layout")
+	}
+	var removed []string
+	saved := removePinnedMaps
+	removePinnedMaps = func(prefix string) error { removed = append(removed, prefix); return nil }
+	defer func() { removePinnedMaps = saved }()
+	if err := RemoveRestartPins(root, sandboxpolicy.SectionNetwork); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(removed, []string{netruntime.MapPrefix, netruntime.LegacyMapPrefix}) {
+		t.Fatalf("removed prefixes %v", removed)
 	}
 }

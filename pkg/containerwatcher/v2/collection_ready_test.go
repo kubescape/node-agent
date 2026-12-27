@@ -44,13 +44,10 @@ func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) 
 	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after failed collection initialization")
 
 	cw.startCollection = func(context.Context) error { return nil }
-	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
-		return cw.workerPool.Invoke(&events.EnrichedEvent{})
-	}
-	var retryErr error
-	assert.NotPanics(t, func() { retryErr = cw.Start(context.Background()) })
-	require.Error(t, retryErr)
-	assert.ErrorContains(t, retryErr, "current lifecycle state")
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
+	require.NoError(t, cw.Start(context.Background()))
+	cw.Stop()
+	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after retry Start and Stop")
 }
 
 func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing.T) {
@@ -71,6 +68,9 @@ func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing
 
 	require.Error(t, cw.Start(context.Background()))
 	assert.Panics(t, func() { _ = cw.containerCollection.Initialize() }, "rollback should leave the failed collection closed")
+	retryErr := cw.Start(context.Background())
+	require.Error(t, retryErr)
+	assert.ErrorContains(t, retryErr, "current lifecycle state")
 }
 
 func TestSuppressFailedCollectionAddCallbacks(t *testing.T) {

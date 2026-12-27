@@ -351,6 +351,10 @@ func (n *fakeSharedNode) KernelEventCounters() (fullruntime.KernelEventCounters,
 func (n *fakeSharedNode) FailClosedHealth() (fullruntime.SharedFailClosedHealth, error) {
 	return n.fail, n.failErr
 }
+func (n *fakeSharedNode) ArgvHealth() (fullruntime.SharedArgvHealth, error) {
+	return fullruntime.SharedArgvHealth{}, fullruntime.ErrSharedNativeUnavailable
+}
+
 func (n *fakeSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
 	return fullruntime.SharedFactHealth{Passes: 3}, nil
 }
@@ -856,22 +860,10 @@ func TestSharedEngineRateLimitsUnboundReports(t *testing.T) {
 	}
 }
 
-func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
-	f := newSharedFixture(t)
-	_, err := f.backend.Replace(context.Background(), f.binding, verdictPlan())
-	if !errors.Is(err, fullruntime.ErrSharedMultiPolicyUnsupported) {
-		t.Fatalf("multi-policy plan: %v", err)
-	}
-	// Refused before Bind: no binding (so no route slot) was taken, and the
-	// untransferred lease is closed by the backend.
-	if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
-		t.Fatalf("multi-policy plan bound %d sessions, records %d, lease closed %d", len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
-	}
-}
-
-// An argv predicate (D1) is refused before Bind with IG's own error, so the
-// refused container takes no route slot and the Ready reason is unchanged.
-// Stdin alone (StdinIsPipe) is not argv and still binds.
+// An argv predicate on an image that does not advertise argv facts
+// (SUB-10871, imageArgv false) is refused before Bind with IG's own error
+// type, so the refused container takes no route slot and the Ready reason
+// is unchanged. Stdin alone (StdinIsPipe) is not argv and still binds.
 func TestSharedEngineRefusesArgvPlans(t *testing.T) {
 	for _, argv := range []*api.ArgvPredicate{{Contains: []string{"--x"}}, {Prefix: []string{"sh"}}} {
 		f := newSharedFixture(t)
@@ -1002,6 +994,12 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	unknown := healthy
 	unknown.FailClosedErr = fullruntime.ErrSharedFailClosedUnknown
 	unknown.FactsErr = errors.New("facts unreadable")
+	// SUB-10871: a failed Strict kill makes the node NotReady and the reason
+	// names the argv check. Ready is left nil: Health samples IG Ready before
+	// the argv witness, so the witness can see the fault first.
+	argvKill := healthy
+	argvKill.HasArgv = true
+	argvKill.ArgvErr = errors.New("shared argv commit check: 1 Strict kills failed, node not ready")
 	for _, tc := range []struct {
 		name                    string
 		health                  SharedNodeHealth
@@ -1014,6 +1012,7 @@ func TestApplySharedNodeHealth(t *testing.T) {
 		{"fail-closed not ready", notReady, "SharedNodeNotReady", ""},
 		{"runtime entry is Degraded only", entry, "", "RuntimeEntry"},
 		{"unknown witness", unknown, "SharedNodeNotReady", "FactWitnessUnavailable"},
+		{"argv kill failed", argvKill, "SharedNodeNotReady", "ArgvCheckFault"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := &api.NodeStatus{AppliedGeneration: 3, Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}, {Type: "ActiveRevision", Status: metav1.ConditionTrue}}}
@@ -1048,9 +1047,24 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	}(), "Ready").Message, "lost=3") {
 		t.Fatal("NotReady message omits verdict counters")
 	}
+	// The argv counts, like the verdict counters, are in diagnostic reports
+	// only: a healthy node writes no message.
+	argvCounts := healthy
+	argvCounts.HasArgv, argvCounts.Argv.Read = true, 17
+	s := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}}
+	ApplySharedNodeHealth(s, argvCounts, 1, now)
+	if ready, deg := condition(s, "Ready"), condition(s, "Degraded"); ready.Message != "" || deg.Message != "" {
+		t.Fatalf("healthy node wrote a message: %+v %+v", ready, deg)
+	}
+	argvCounts.FailClosed.State = fullruntime.SharedFailClosedNotReady
+	s = &api.NodeStatus{}
+	ApplySharedNodeHealth(s, argvCounts, 1, now)
+	if !strings.Contains(condition(s, "Ready").Message, "argv read=17 ") {
+		t.Fatalf("NotReady message omits argv counts: %+v", condition(s, "Ready"))
+	}
 	unreadable := healthy
 	unreadable.CountersErr = errors.New("counters map unreadable")
-	s := &api.NodeStatus{}
+	s = &api.NodeStatus{}
 	ApplySharedNodeHealth(s, unreadable, 1, now)
 	deg, ready := condition(s, "Degraded"), condition(s, "Ready")
 	if !strings.Contains(deg.Reason, "VerdictCountersUnavailable") || !strings.Contains(deg.Message, "counters map unreadable") {

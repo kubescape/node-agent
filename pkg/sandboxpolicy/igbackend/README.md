@@ -49,7 +49,8 @@ engine selection; a reason wrapping
 `ErrKernelNotQualified` is reported as `KernelNotQualified`.
 
 Start binds the trusted cgroup/init/CRI container ID; Activate and `UpdatePlan` compile the
-binding's single policy through IG (multi-policy plans are refused, D3), check
+binding's single policy through IG (several exec policies are merged into one first,
+`mergeFull`), check
 that IG's matched-rule mapping equals the backend's provenance, stage the route
 generation before `PublishCompiled`, and retry stale compilations a bounded
 number of times. The binding's route scope (its registration's scope cookie) is

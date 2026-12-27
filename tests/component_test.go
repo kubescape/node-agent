@@ -152,6 +152,9 @@ func Test_02_AllAlertsFromMaliciousApp(t *testing.T) {
 
 	// Create a random namespace
 	ns := testutils.NewRandomNamespace()
+	// The app dials xmr.pool.minergate.com:45700 (R1008 domain, R1009 port);
+	// answer and accept it in-cluster because the public name no longer resolves.
+	installDNSFixture(t, ns.Name, "xmr.pool.minergate.com", 45700, "xmr.pool.minergate.com")
 
 	// Create a workload
 	wl, err := testutils.NewTestWorkload(ns.Name, path.Join(utils.CurrentDir(), "resources/malicious-job.yaml"))

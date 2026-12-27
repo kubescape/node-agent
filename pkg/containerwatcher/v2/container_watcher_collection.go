@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"k8s.io/client-go/util/workqueue"
 )
 
 // prepareHostFilesystems mounts bpffs, debugfs and tracefs when they are not
@@ -146,10 +147,10 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}
 
 	// Start monitoring for rule bindings notifications
-	cw.collectionDone = make(chan struct{})
+	cw.bindingWatchDone = make(chan struct{})
 	go func() {
-		defer close(cw.collectionDone)
-		cw.startRunningContainers(ctx)
+		defer close(cw.bindingWatchDone)
+		cw.startRunningContainers()
 	}()
 
 	return nil
@@ -191,19 +192,41 @@ func (cw *ContainerWatcher) StopContainerCollection() {
 }
 
 // startRunningContainers monitors for rule binding notifications
-func (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
+func (cw *ContainerWatcher) startRunningContainers() {
 	if cw.ruleBindingPodNotify == nil || *cw.ruleBindingPodNotify == nil {
 		return
 	}
+	lifecycleCtx := cw.collectionCtx
+	if lifecycleCtx == nil {
+		lifecycleCtx = cw.ctx
+	}
+	var queue workqueue.TypedRateLimitingInterface[boundPod]
+	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+		queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
+		ctx, cancel := context.WithCancel(lifecycleCtx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cw.restoreBoundPods(ctx, queue)
+		}()
+		defer func() {
+			cancel()
+			queue.ShutDown()
+			<-done
+		}()
+	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-lifecycleCtx.Done():
 			return
 		case n, ok := <-*cw.ruleBindingPodNotify:
 			if !ok {
 				return
 			}
 			cw.addRunningContainers(&n)
+			if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
+				queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+			}
 		}
 	}
 }
@@ -211,25 +234,48 @@ func (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
 // addRunningContainers handles rule binding notifications
 func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) {
 	pod := notf.GetPod()
+	// Removal calls back into the watcher with the cache locked. Never
+	// acquire that lock while holding bindingMu.
+	stale := notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil && notf.StillBound()
 
 	// Mark that we've received at least one rule binding notification
+	cw.bindingMu.Lock()
 	cw.ruleBindingsInitialized = true
+	if notf.RemoveIfUnbound != nil {
+		cw.removeIfUnbound = notf.RemoveIfUnbound
+	}
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.
 	if cw.cfg.NamespaceFilterFile == "" && cw.cfg.IgnoreContainer(pod.GetNamespace(), pod.GetName(), pod.GetLabels()) {
+		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher - skipping pod", helpers.String("namespace", pod.GetNamespace()), helpers.String("pod name", pod.GetName()))
 		return
 	}
 
 	k8sPodID := utils.CreateK8sPodID(pod.GetNamespace(), pod.GetName())
 
+	var deferred map[*containercollection.Container]struct{}
 	switch notf.GetAction() {
 	case rulebindingmanager.Added:
 		// add to the list of pods that are being monitored because of rules
 		cw.ruleManagedPods.Add(k8sPodID)
 	case rulebindingmanager.Removed:
+		// Binding notifications can wait in two queues. A rebind may already
+		// have committed while the corresponding Added is still in flight.
+		if stale {
+			cw.bindingMu.Unlock()
+			return
+		}
 		cw.ruleManagedPods.Remove(k8sPodID)
+		deferred = cw.deferredEOL[k8sPodID]
+		delete(cw.deferredEOL, k8sPodID)
+	}
+	cw.bindingMu.Unlock()
+
+	// Removal can call back into the watcher. Never hold bindingMu here.
+	for container := range deferred {
+		cw.unregisterIfUnbound(container, notf)
 	}
 }
 

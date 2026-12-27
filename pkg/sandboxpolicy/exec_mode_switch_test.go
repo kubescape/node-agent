@@ -734,10 +734,11 @@ func TestExecModeSwitchUnknownFenceNotInterrupted(t *testing.T) {
 // After the switch committed with the fence weaken pending, a second Audit
 // exec policy selecting the container (no longer one policy, so not
 // eligible for a new switch) keeps the intent: the route already audits.
-// IG refuses that revision for its own cause (another policy UID), and the
-// status names that refusal, never a kept Strict route or a switch that
-// did not commit. Before, the intent was dropped and the fence's refusal
-// reported "this agent keeps the last-good Strict exec route".
+// The two Audit policies merge into one route revision (igbackend
+// mergeFull) under the route's policy ID, which commits on the Audit route;
+// the status never claims a kept Strict route or a switch that did not
+// commit. Before, the intent was dropped and the fence's refusal reported
+// "this agent keeps the last-good Strict exec route".
 func TestExecModeSwitchWeakenPendingKeepsIntent(t *testing.T) {
 	s := switchSetup(t, true, true)
 	key := bindingKey(s.b)
@@ -750,20 +751,20 @@ func TestExecModeSwitchWeakenPendingKeepsIntent(t *testing.T) {
 	}
 	createPolicy(t, s.client, execPolicy("exec2", api.ModeAudit), "uid-exec2")
 	s.routes.intents = nil
-	if err := s.c.Refresh(t.Context(), discover(s.b)); err == nil {
-		t.Fatal("revision with another policy UID committed")
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatalf("merged Audit revision: %v", err)
 	}
-	if !slices.Equal(s.routes.intents, []bool{true}) || s.routes.class[key] != "audit" {
+	if !slices.Equal(s.routes.intents, []bool{true}) || s.routes.class[key] != "audit" || len(execPolicies(s.routes.plans[key])) != 2 {
 		t.Fatalf("intents %v class %q, want the intent kept on the Audit route", s.routes.intents, s.routes.class[key])
 	}
 	ready := s.ready()
 	if strings.Contains(ready.Message, "Strict policy kept") || strings.Contains(ready.Message, "last-good Strict") || ready.Reason == ExecModeSwitching || ready.Reason == ExecModeSwitchUnsupported {
 		t.Fatalf("status claims a kept Strict route over the Audit route: %+v", ready)
 	}
-	// Not Ready: the note keeps the pending weaken and its cause, but
-	// claims no enforcement without current evidence (auditClaimPhrase).
-	if status := s.writer.reports["exec"].Status; !strings.Contains(status.Error, "policy UID") || !strings.Contains(ready.Message, "until its weaken step succeeds") || strings.Contains(ready.Message, auditClaimPhrase) {
-		t.Fatalf("Ready %+v error %q, want the revision's own refusal and the weaken note without the Audit claim", ready, status.Error)
+	// The retried weaken step succeeded with the merged revision: the
+	// route audits and the fence child is Audit.
+	if s.c.execSwitches[key].weakenPending || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("weaken pending %v, Ready %+v", s.c.execSwitches[key].weakenPending, ready)
 	}
 }
 

@@ -40,7 +40,10 @@ type ContainerIdentity = enforcement.ContainerIdentity
 
 // Hooks lists the int LSM hooks with their argument count (without `ret`).
 // Each program reads the previous verdict, `ret`, right after them, so the
-// counts must match the running kernel.
+// counts must match the running kernel: a mismatch refuses the gadget, except
+// for ptrace_access_check and ptrace_traceme, whose programs are then loaded
+// but not attached (memory.go; a missing hook or fewer arguments still fails
+// the load).
 var Hooks = map[string]int{
 	"file_open": 1, "path_truncate": 1, "path_chmod": 2, "path_chown": 3,
 	"inode_setxattr": 6, "inode_removexattr": 3, "inode_set_acl": 4, "inode_remove_acl": 3,
@@ -48,6 +51,7 @@ var Hooks = map[string]int{
 	"path_symlink": 3, "path_unlink": 2, "path_rmdir": 2, "path_link": 3,
 	"path_rename": 5, "task_alloc": 2, "bprm_check_security": 1,
 	"cred_prepare": 3, "cred_alloc_blank": 2, "uring_override_creds": 1,
+	"ptrace_access_check": 2, "ptrace_traceme": 1,
 }
 
 // Programs maps each LSM program of the gadget to its hook: the programs of
@@ -78,6 +82,8 @@ var Programs = map[string]string{
 	"ig_file_cred_prepare":     "cred_prepare",
 	"ig_file_cred_alloc_blank": "cred_alloc_blank",
 	"ig_file_uring_creds":      "uring_override_creds",
+	"ig_file_ptrace":           "ptrace_access_check",
+	"ig_file_traceme":          "ptrace_traceme",
 	"ig_file_cred_free":        "cred_free",
 	"rb_chroot":                "path_chroot",
 	"rb_pivotroot":             "sb_pivotroot",
@@ -102,7 +108,7 @@ var checkKernel = func() error {
 	if err != nil {
 		return fmt.Errorf("kernel BTF: %w", err)
 	}
-	return enforcement.CheckLSMHookArgs(kernel, allHooks())
+	return enforcement.CheckLSMHookArgs(kernel, requiredHooks())
 }
 
 // checkRelease refuses a kernel older than 6.12, the supported floor. Before
@@ -499,6 +505,13 @@ func (*operator) InstantiateDataOperator(gc operators.GadgetContext, _ api.Param
 	if err := checkKernel(); err != nil {
 		return nil, fmt.Errorf("enforce_file: %w", err)
 	}
+	memory := ProcessMemoryUnavailable() == ""
+	if !memory {
+		gc.Logger().Warnf("enforce_file: the processMemory programs are not attached, processMemory rules are not enforced: %s", ProcessMemoryUnavailable())
+		for program := range memoryPrograms {
+			metadata.Set("programs."+program+".attach_to", disabledProgram)
+		}
+	}
 	// The test switches are 0 at load unless the Go config admits fault
 	// injection (the gadget parameters cannot).
 	if !config.FaultInjection {
@@ -539,7 +552,7 @@ func (*operator) InstantiateDataOperator(gc operators.GadgetContext, _ api.Param
 		// TestSwitches): the arming and credential switches of
 		// enforcement.TestSwitches are always checked.
 		FaultInjection: config.FaultInjection,
-		Programs:       Programs,
+		Programs:       attachedPrograms(memory),
 		CredWalk:       "ig_file_cred_walk",
 		CredFree:       "ig_file_cred_free",
 	})

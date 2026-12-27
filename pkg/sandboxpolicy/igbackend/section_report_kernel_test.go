@@ -14,6 +14,8 @@ package igbackend
 //	IG_PRIVILEGE_IMAGE, IG_NETWORK_IMAGE, IG_FILE_IMAGE  image names in the archive
 //	IG_SECTION_CONTAINER_ID   full Docker container ID
 //	IG_SECTION_CGROUP_PATH    its cgroup v2 path, with a leading "/"
+//	IG_SECTION_MEMORY_HELPER  the static memread helper
+//	                          (enforce_file/runtime/testdata/memread.c)
 //
 // It resets the sections' pinned maps (realPinReset): run it alone, or with
 // go test -p 1, never in parallel with another package's kernel tests.
@@ -85,6 +87,13 @@ func TestSectionVerdictExportKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
+	helper := os.Getenv("IG_SECTION_MEMORY_HELPER")
+	if helper == "" {
+		t.Fatal("set IG_SECTION_MEMORY_HELPER (enforce_file/runtime/testdata/memread.c, built static)")
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "cp", helper, id+":/memread").CombinedOutput(); err != nil {
+		t.Fatalf("docker cp: %v: %s", err, out)
+	}
 	run := func(args ...string) error {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -215,6 +224,37 @@ func TestSectionVerdictExportKernel(t *testing.T) {
 					t.Errorf("file default target %+v rule %q", f.Target, f.Verdict.Rule)
 				}
 				t.Logf("file default target %+v origins %#v", f.Target, f.Verdict.Origins)
+			},
+		},
+		{
+			// A child's PTRACE_TRACEME under a processMemory rule: the hook
+			// name and the parent's pid reach the export.
+			section: sandboxpolicy.SectionFile, key: utils.FileAuthorizationEventType,
+			backend: func(r SectionReporter) (sectionKernelBackend, error) {
+				e, err := NewNativeFileEngine(rt, simple.New("no-kubernetes"), store, os.Getenv("IG_FILE_IMAGE"), r)
+				if err != nil {
+					return nil, err
+				}
+				return NewFile(e, nil, "export-test")
+			},
+			policy: func(audit bool) sandboxpolicy.CompiledPolicy {
+				m, s := mode(audit)
+				defaults := map[string]filepolicy.Default{}
+				for _, k := range filepolicy.AccessKinds {
+					defaults[k] = filepolicy.Default{Action: "allow"}
+				}
+				doc := filepolicy.Document{Version: 1, Policy: filepolicy.Policy{Mode: s, File: filepolicy.Section{Defaults: defaults,
+					Rules: []filepolicy.Rule{{Name: "no-environ", Action: "deny", Origin: origin("custom/file/no-environ"), Access: []string{filepolicy.AccessRead},
+						Paths: []string{"/**/environ"}, OtherProcess: true, ProcessMemory: true}}}}}
+				return sandboxpolicy.CompiledPolicy{Identity: identity("file-traceme"), Revision: s, Mode: m, File: &sandboxpolicy.FilePlan{Doc: doc}}
+			},
+			trigger: func() error { return run("/memread", "traceme", "child") },
+			check: func(t *testing.T, e utils.K8sEvent) {
+				f := e.(*sandboxpolicy.FileVerdictEvent)
+				if f.Target.Hook != "ptrace_traceme" || f.Target.Access != filepolicy.AccessRead || f.Target.Path != "" || f.Target.TargetPID == 0 {
+					t.Errorf("file traceme target %+v", f.Target)
+				}
+				t.Logf("file traceme target %+v", f.Target)
 			},
 		},
 		{

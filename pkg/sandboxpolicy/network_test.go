@@ -43,6 +43,15 @@ func ruleByName(plan *NetworkPlan, name string) *netpolicy.Rule {
 	return nil
 }
 
+func listenRuleByName(plan *NetworkPlan, name string) *netpolicy.Rule {
+	for i, r := range plan.Egress.Policy.Listen.Rules {
+		if r.Name == name {
+			return &plan.Egress.Policy.Listen.Rules[i]
+		}
+	}
+	return nil
+}
+
 func degraded(plan *NetworkPlan, rule string) *api.DegradedRule {
 	for i, d := range plan.Report.Degraded {
 		if d.Rule == rule {
@@ -124,18 +133,29 @@ func TestTranslateNetworkRules(t *testing.T) {
 		t.Fatalf("deny %+v", deny)
 	}
 	if ruleByName(plan, "serve") != nil || ruleByName(plan, "ping") != nil {
-		t.Fatal("listen and icmp rules must not reach the gadget")
+		t.Fatal("listen and icmp rules must not reach the egress rules")
 	}
-	notEnforced := strings.Join(plan.Report.NotEnforced, ";")
-	for _, want := range []string{"rule serve: listen direction", "rule ping: proto icmp", "default listen deny"} {
-		if !strings.Contains(notEnforced, want) {
-			t.Errorf("NotEnforced %q lacks %q", notEnforced, want)
-		}
+	// The listen rule and the listen default reach the gadget's listen
+	// section (the default takes the policy mode: no listen defaultMode).
+	serve, ls := listenRuleByName(plan, "serve"), plan.Egress.Policy.Listen
+	if serve == nil || serve.Action != "allow" || serve.Proto != "any" || !reflect.DeepEqual(serve.CIDRs, []string{"127.0.0.0/8"}) ||
+		ls.Default != "deny" || ls.DefaultMode != "" || len(ls.Rules) != 1 {
+		t.Fatalf("listen section %+v", ls)
 	}
-	// The enforce default listen deny is not enforced: NotReady. The allow
-	// rules on listen and icmp alone would not make it NotReady.
-	if plan.Report.NotReady != "NotEnforceable" || len(plan.Report.Degraded) != 0 || plan.Report.Rules != 5 {
+	if got := strings.Join(plan.Report.NotEnforced, ";"); got != "rule ping: proto icmp is not enforceable" {
+		t.Errorf("NotEnforced %q, want only the icmp rule", got)
+	}
+	// The enforce default listen deny is enforced: Ready. The allow rule on
+	// icmp alone does not make it NotReady.
+	if plan.Report.NotReady != "" || len(plan.Report.Degraded) != 0 || plan.Report.Rules != 5 {
 		t.Fatalf("report %+v", plan.Report)
+	}
+	c, err := netpolicy.CompileKernel(plan.Egress, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := c.Slots[0]; v.ListenRank != netpolicy.RankDenyEnforce || v.ListenDenyEnforceDocs != 1 || v.Rank != netpolicy.RankDenyAudit {
+		t.Fatalf("compiled slot %+v", v)
 	}
 }
 
@@ -339,12 +359,13 @@ func TestControllerNetworkPlanAndStatus(t *testing.T) {
 	if report.Status.Counts.Degraded != 1 || report.Status.Compiled == nil || report.Status.Compiled.ClassesUnresolved != 1 {
 		t.Fatalf("status %+v", report.Status)
 	}
-	found := false
 	for _, cond := range report.Status.Conditions {
-		found = found || (cond.Type == "NetworkNotEnforced" && strings.Contains(cond.Message, "rule serve"))
+		if strings.Contains(cond.Message, "rule serve") || strings.Contains(cond.Message, "listen") {
+			t.Fatalf("the enforced listen rule is reported as not enforced: %+v", cond)
+		}
 	}
-	if !found {
-		t.Fatalf("listen rule not reported: %+v", report.Status.Conditions)
+	if ruleByName(plan.Policies[0].Network, "serve") != nil || listenRuleByName(plan.Policies[0].Network, "serve") == nil {
+		t.Fatalf("listen rule not in the listen section of the plan: %+v", plan.Policies[0].Network.Egress.Policy)
 	}
 
 	// The class resolves: the plan changes (new revision) and the policy is ready.
@@ -623,17 +644,28 @@ func TestNetworkMappedCIDRBecomesIPv4(t *testing.T) {
 }
 
 // A part of an enforce deny that the kernel cannot enforce (a class resolved
-// in part, an unsupported proto, the listen direction, a default listen deny)
-// makes the policy NotReady; the same under audit, or as an allow, does not.
+// in part, an unsupported proto) makes the policy NotReady; the same under
+// audit, or as an allow, does not. A listen deny rule and a default listen
+// deny are enforced: Ready in both modes.
 func TestNetworkPartialEnforceIsNotReady(t *testing.T) {
 	shared := DestClasses{Shared: map[string][]string{"modelProvider": {"198.51.100.0/24", "api.example.com"}}}
 	cases := map[string]api.PolicySpec{
 		"class-partial":     netSpec(api.ActionAllow, netRule("models", api.ActionDeny, api.NetworkTarget{DestClass: []string{"modelProvider"}})),
 		"unsupported proto": netSpec(api.ActionAllow, netRule("icmp", api.ActionDeny, api.NetworkTarget{CIDR: []string{"203.0.113.0/24"}, Proto: []string{"tcp", "icmp"}})),
-		"listen":            netSpec(api.ActionAllow, netRule("in", api.ActionDeny, api.NetworkTarget{Direction: "listen"})),
-		"default listen":    netSpec(api.ActionAllow),
 	}
-	cases["default listen"].Network.Default.Listen = api.ActionDeny
+	enforced := map[string]api.PolicySpec{
+		"listen":         netSpec(api.ActionAllow, netRule("in", api.ActionDeny, api.NetworkTarget{Direction: "listen"})),
+		"default listen": netSpec(api.ActionAllow),
+	}
+	enforced["default listen"].Network.Default.Listen = api.ActionDeny
+	for name, spec := range enforced {
+		for _, mode := range []api.PolicyMode{api.ModeEnforce, api.ModeAudit} {
+			spec.Mode = mode
+			if plan := translate(t, spec, shared); plan.Report.NotReady != "" || len(plan.Report.NotEnforced) != 0 {
+				t.Errorf("%s under %s: report %+v, want Ready and nothing not enforced", name, mode, plan.Report)
+			}
+		}
+	}
 	for name, spec := range cases {
 		if plan := translate(t, spec, shared); plan.Report.NotReady != "NotEnforceable" {
 			t.Errorf("%s under enforce: NotReady=%q, want NotEnforceable (%+v)", name, plan.Report.NotReady, plan.Report)
@@ -651,5 +683,31 @@ func TestNetworkPartialAllowStaysReady(t *testing.T) {
 		netRule("ping", api.ActionAllow, api.NetworkTarget{Proto: []string{"icmp"}}))
 	if plan := translate(t, spec, DestClasses{}); plan.Report.NotReady != "" {
 		t.Fatalf("allows on parts that are not judged never weaken enforcement: %+v", plan.Report)
+	}
+}
+
+// A listen except is translated like an egress except: an entry with a DNS
+// name is disabled as a whole and reported, and an entry with a class
+// resolved in part lifts the resolved part and is reported Degraded.
+func TestNetworkListenExceptReported(t *testing.T) {
+	listen := func(except api.NetworkTarget) api.PolicySpec {
+		r := netRule("serve", api.ActionDeny, api.NetworkTarget{Direction: "listen", CIDR: []string{"0.0.0.0/0"}})
+		r.Except = []api.NetworkException{{Target: &except}}
+		return netSpec(api.ActionAllow, r)
+	}
+	plan := translate(t, listen(api.NetworkTarget{CIDR: []string{"127.0.0.1/32"}, DNSName: []string{"service.example"}}), DestClasses{})
+	if r := listenRuleByName(plan, "serve"); r == nil || len(r.Except) != 0 {
+		t.Fatalf("an except with a DNS name lifts nothing: %+v", r)
+	}
+	if plan.Report.NotReady == "" || !strings.Contains(strings.Join(plan.Report.NotEnforced, ";"), "except 0 is disabled") {
+		t.Fatalf("a disabled except of an enforce deny: %+v", plan.Report)
+	}
+	shared := DestClasses{Shared: map[string][]string{"modelProvider": {"198.51.100.0/24", "api.example.com"}}}
+	plan = translate(t, listen(api.NetworkTarget{DestClass: []string{"modelProvider"}}), shared)
+	if r := listenRuleByName(plan, "serve"); r == nil || !reflect.DeepEqual(r.Except, []string{"198.51.100.0/24"}) {
+		t.Fatalf("the resolved part is lifted: %+v", r)
+	}
+	if d := degraded(plan, "serve"); d == nil || d.Reason != "except-class-partial" {
+		t.Fatalf("an except class resolved in part must be reported: %+v", plan.Report.Degraded)
 	}
 }

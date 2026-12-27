@@ -91,6 +91,10 @@ enum file_access : __u32 {
 // Only files of the /proc/<pid> directory of another thread group (another
 // process's environ): the opening process's own files do not match.
 #define FILE_RULE_OTHER_PROCESS 16
+// An otherProcess read rule that also judges reading another process's
+// memory: the ptrace access check of /proc/<pid>/mem, process_vm_readv and
+// ptrace attach (file_slot.memory).
+#define FILE_RULE_PROCESS_MEMORY 32
 
 // Properties of the judged file, for the rule flags above.
 #define FILE_PROP_FROM_IMAGE 1
@@ -157,6 +161,10 @@ struct file_slot {
 	struct file_bits first, star, wild, accept, init;
 	// Merged default per access kind (rule_id 1).
 	struct policy_value defaults[FILE_ACCESS_KINDS];
+	// The most limiting FILE_RULE_PROCESS_MEMORY rule (rank 0: none): the
+	// verdict of an attach-mode ptrace access check of another process. No
+	// default applies to it.
+	struct policy_value memory;
 	// Bit i: policy i of the slot has an enforce default deny for that
 	// access kind (merge rule 5).
 	__u32 deny_enforce_docs[FILE_ACCESS_KINDS];

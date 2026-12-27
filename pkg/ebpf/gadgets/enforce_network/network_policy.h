@@ -2,14 +2,17 @@
 // Copyright 2026 The Kubescape Authors
 
 // Policy maps and the decision function of the network section. The decision
-// needs only a slot, a destination and a protocol. Nothing here reads a hook
+// needs only a slot, a direction, an address and a protocol. Nothing here reads a hook
 // context or the current task. See ../common/policy.h for the ranks.
 //
 // Maps, written by the native owner per publication (../common/slots.h). They
 // are keyed by the storage index of a slot's buffer, not by the slot:
-// - net_slots:  storage -> merged default, mode, generation and the policies
-//               whose default denies in enforce mode (written last).
-// - net_prefix: LPM trie (storage, 16-byte address) -> rule list index. IPv4 is
+// - net_slots:  storage -> merged egress and listen defaults, mode, generation
+//               and the policies whose default denies in enforce mode (written
+//               last).
+// - net_prefix: LPM trie (storage, 16-byte address) -> rule list index. Listen
+//               rules are keyed by storage | NET_KEY_LISTEN, so each direction
+//               has its own prefixes and lists. IPv4 is
 //               stored IPv4-mapped (::ffff:a.b.c.d). The trie returns only the
 //               longest prefix, so the compiler copies every rule that covers a
 //               prefix into its list; an except is a more specific prefix whose
@@ -48,13 +51,29 @@ enum net_proto : __u8 {
 	NET_PROTO_OTHER = 3, // never in a rule: matches NET_PROTO_ANY rules only
 };
 
+// Direction of a decision. Egress judges the destination of a connect or a
+// send; listen judges the local address of a bind, listen or accept.
+enum net_dir : __u8 {
+	NET_DIR_EGRESS = 0,
+	NET_DIR_LISTEN = 1,
+};
+
+// The net_prefix_key.slot bit of the listen direction.
+#define NET_KEY_LISTEN 0x80000000U
+
 struct net_slot {
-	// rank: merged default; rule_id 1 ("default"); mode: 0 = slot not
-	// judged; generation of the instance.
+	// rank: merged egress default; rule_id 1 ("default"); mode: 0 = slot
+	// not judged; generation of the instance.
 	struct policy_value def;
-	// Bit i: policy i of the slot has an enforce default deny (merge rule 5).
+	// Bit i: policy i of the slot has an enforce egress default deny
+	// (merge rule 5).
 	__u32 deny_enforce_docs;
 	__u32 pad;
+	// The merged listen default (rank, rule and origin ids; mode and
+	// generation unused) and its enforce default deny policies.
+	struct policy_value listen;
+	__u32 listen_deny_enforce_docs;
+	__u32 pad2;
 };
 
 struct net_prefix_key {
@@ -180,16 +199,26 @@ static __always_inline __u8 net_proto_of(__u16 ipproto)
 	return NET_PROTO_OTHER;
 }
 
-// net_decide resolves one destination (16-byte address, IPv4 mapped; port in
-// host byte order) for the publication at storage into m: the most limiting matching rule (deny
-// enforce > deny audit > allow), else the slot default. When every matching
+// net_decide resolves one address (16-byte, IPv4 mapped; port in host byte
+// order) of direction dir for the publication at storage into m: the most
+// limiting matching rule of that direction (deny enforce > deny audit >
+// allow), else the direction's slot default. When every matching
 // rule denies, the enforce default deny of each policy without a matching rule
 // still applies, so an audit policy never weakens another policy.
 static __always_inline void net_decide(__u32 storage, const struct net_slot *s,
-				       const __u8 *addr, __u16 port, __u8 proto,
+				       enum net_dir dir, const __u8 *addr,
+				       __u16 port, __u8 proto,
 				       struct policy_match *m)
 {
-	struct net_prefix_key key = { .prefixlen = 32 + 128, .slot = storage };
+	struct net_prefix_key key = {
+		.prefixlen = 32 + 128,
+		.slot = dir == NET_DIR_LISTEN ? storage | NET_KEY_LISTEN : storage,
+	};
+	const struct policy_value *def =
+		dir == NET_DIR_LISTEN ? &s->listen : &s->def;
+	__u32 deny_enforce_docs = dir == NET_DIR_LISTEN ?
+					  s->listen_deny_enforce_docs :
+					  s->deny_enforce_docs;
 	const struct net_list *list = NULL;
 	__u32 *index;
 	__u32 docs = 0;
@@ -222,15 +251,15 @@ static __always_inline void net_decide(__u32 storage, const struct net_slot *s,
 		}
 	}
 	if (m->rank == POLICY_RANK_NONE) {
-		policy_take(m, &s->def, true);
+		policy_take(m, def, true);
 		return;
 	}
-	if (!allowed && (s->deny_enforce_docs & ~docs) &&
+	if (!allowed && (deny_enforce_docs & ~docs) &&
 	    m->rank < POLICY_RANK_DENY_ENFORCE) {
 		m->rank = POLICY_RANK_DENY_ENFORCE;
 		m->is_default = 1;
-		m->rule_id = s->def.rule_id;
-		m->origin_id = s->def.origin_id;
+		m->rule_id = def->rule_id;
+		m->origin_id = def->origin_id;
 	}
 }
 

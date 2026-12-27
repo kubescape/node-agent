@@ -1463,12 +1463,13 @@ func (b *nodeOwner[C]) keepPinned(instance NodeInstance) {
 	}
 }
 
-// statePrefixes names the prefix of each section's state maps at
-// enforcement.PinRoot (a restored state is pinned there again).
-var statePrefixes = map[string]string{
-	sandboxpolicy.SectionPrivilege: privruntime.MapPrefix,
-	sandboxpolicy.SectionNetwork:   netruntime.MapPrefix,
-	sandboxpolicy.SectionFile:      fileruntime.MapPrefix,
+// statePrefixes names the prefixes of each section's state maps at
+// enforcement.PinRoot (a restored state is pinned there again): the current
+// layout first, then the earlier layouts, whose pins are only removed.
+var statePrefixes = map[string][]string{
+	sandboxpolicy.SectionPrivilege: {privruntime.MapPrefix},
+	sandboxpolicy.SectionNetwork:   {netruntime.MapPrefix, netruntime.LegacyMapPrefix},
+	sandboxpolicy.SectionFile:      {fileruntime.MapPrefix},
 }
 
 // RemoveRestartPins removes every pinned set under root, and the sections'
@@ -1479,14 +1480,16 @@ func RemoveRestartPins(root string, sections ...string) error {
 	var errs []error
 	if len(sections) == 0 {
 		errs = append(errs, enforcement.RemovePinned(root))
-		for _, prefix := range statePrefixes {
-			errs = append(errs, removePinnedMaps(prefix))
+		for _, prefixes := range statePrefixes {
+			for _, prefix := range prefixes {
+				errs = append(errs, removePinnedMaps(prefix))
+			}
 		}
 		return errors.Join(errs...)
 	}
 	for _, s := range sections {
 		errs = append(errs, enforcement.RemovePinned(filepath.Join(root, s)))
-		if prefix, ok := statePrefixes[s]; ok {
+		for _, prefix := range statePrefixes[s] {
 			errs = append(errs, removePinnedMaps(prefix))
 		}
 	}
@@ -1516,10 +1519,12 @@ func RestartPinsLeft(root, mapRoot string) ([]string, error) {
 		return nil, err
 	}
 	for _, m := range maps {
-		for _, prefix := range statePrefixes {
-			if strings.HasPrefix(m.Name(), prefix) {
-				left = append(left, filepath.Join(mapRoot, m.Name()))
-				break
+		for _, prefixes := range statePrefixes {
+			for _, prefix := range prefixes {
+				if strings.HasPrefix(m.Name(), prefix) {
+					left = append(left, filepath.Join(mapRoot, m.Name()))
+					break
+				}
 			}
 		}
 	}

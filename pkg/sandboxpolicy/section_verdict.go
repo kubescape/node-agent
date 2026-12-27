@@ -140,13 +140,19 @@ type PrivilegeTarget struct {
 	Fault string
 }
 
-// NetworkTarget is the destination a network verdict judged.
+// NetworkTarget is the address a network verdict judged: the destination of
+// an egress hook (socket_connect, socket_sendmsg) in Addr and Port, the local
+// address of a listen hook (socket_bind, socket_listen, socket_accept) in
+// LocalAddr and LocalPort. The other pair is empty. Proto and Version are of
+// the judged address.
 type NetworkTarget struct {
-	Hook    string
-	Addr    string // "" when the address is unknown
-	Port    uint16
-	Proto   string
-	Version uint8
+	Hook      string
+	Addr      string // "" when the address is unknown
+	Port      uint16
+	LocalAddr string // "" for an egress hook, or when unknown
+	LocalPort uint16
+	Proto     string
+	Version   uint8
 	// Fault is the kind of an operational fault (hook "fault", no
 	// destination): structural.
 	Fault string
@@ -159,6 +165,10 @@ type FileTarget struct {
 	Access    string
 	Path      string
 	FromImage bool
+	// TargetPID is the host pid of the process whose memory a ptrace hook
+	// verdict judged, or for ptrace_traceme the parent that would become the
+	// caller's tracer; 0 for the other hooks.
+	TargetPID uint32
 }
 
 // sectionEvent is the part of the section events that implements
