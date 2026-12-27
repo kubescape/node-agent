@@ -59,6 +59,17 @@ import (
 	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 )
 
+// skipOrFail skips a test whose fixture or kernel feature is missing, and
+// fails it when CI is set: the kernel test job (scripts/kernel-tests) provides
+// every fixture of the tests it does not exclude by name.
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format+" (CI is set)", args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // probe runs one network call and prints OK, timeout or the errno name.
 const probe = `
 import ctypes, errno, socket, struct, sys
@@ -220,7 +231,7 @@ func identity(t *testing.T, runtime, id, cgroupPath string) ContainerIdentity {
 func newKernelFixture(t *testing.T) *kernelFixture {
 	t.Helper()
 	if os.Getenv("NETWORK_KERNEL_TEST") != "1" {
-		t.Skip("explicit disposable kernel fixture opt-in required")
+		skipOrFail(t, "explicit disposable kernel fixture opt-in required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
@@ -635,7 +646,7 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		}
 		parent, image := os.Getenv("NETWORK_PARENT_CGROUP"), os.Getenv("NETWORK_RUN_IMAGE")
 		if parent == "" || image == "" {
-			t.Skip("NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")
+			skipOrFail(t, "NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")
 		}
 		holder := identity(t, "test", "parent-cgroup", parent)
 		// A parent cgroup covers the new containers below it: a subtree

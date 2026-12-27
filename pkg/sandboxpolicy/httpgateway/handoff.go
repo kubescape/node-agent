@@ -102,8 +102,10 @@ type handoffProber struct {
 	noPublish bool
 	recheck   func() error
 	// reported is the standby the unconfirmed-limit report was made for, once per pod; refused is the UID the
-	// ownership refusal was reported for, once while refusing lasts.
+	// ownership refusal was reported for, and refusedWhy the reasons reported for it (at most maxRefusalReasons),
+	// each once while refusing lasts.
 	reported, refused string
+	refusedWhy        map[string]bool
 	refusing          bool
 	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
 	// last move).
@@ -214,17 +216,26 @@ func (p *handoffProber) shouldFlip(ctx context.Context, active, standby Health) 
 	if p.owns != nil {
 		next := p.h.other(p.active)
 		if err := p.owns(ctx, next, standby.PodUID); err != nil {
-			// Once per claimed UID while the refusal lasts: a new start time on each round is the same claim.
+			// Each reason once per claimed UID while the refusal lasts: a new start time on each round is the same claim,
+			// a transient reason (a socket dump past the round's deadline) does not hide the one that follows it, and
+			// reasons that alternate are not reported again.
 			if !p.refusing || p.refused != standby.PodUID {
-				p.refusing, p.refused = true, standby.PodUID
+				p.refusing, p.refused, p.refusedWhy = true, standby.PodUID, map[string]bool{}
+			}
+			if why := err.Error(); !p.refusedWhy[why] && len(p.refusedWhy) < maxRefusalReasons {
+				p.refusedWhy[why] = true
 				p.reportf("gateway handoff: the pod on port %d claims pod UID %q, but %w, so the redirect stays on port %d", next.Listener, standby.PodUID, err, p.active)
 			}
 			return false
 		}
-		p.refusing = false
+		p.refusing, p.refusedWhy = false, nil
 	}
 	return true
 }
+
+// maxRefusalReasons bounds the reasons reported for one claim: a reason naming a varying port or cgroup cannot grow
+// the set, and once it is full nothing more is reported for that claim.
+const maxRefusalReasons = 8
 
 // listener is a TCP listening socket: its port and the cgroup of the task that made it.
 type listener struct {

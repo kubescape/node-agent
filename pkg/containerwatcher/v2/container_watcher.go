@@ -128,8 +128,9 @@ type ContainerWatcher struct {
 	// to namespace re-admission. Collection callbacks never take this lock.
 	admissionMu sync.Mutex
 	// Guarded by admissionMu. Remember runtime IDs, not reusable pod names
-	// or pointers to containers that have left the collection.
-	removedAfterEOL *lru.Cache[string, struct{}]
+	// or pointers to containers that have left the collection. The value
+	// names the pod, for bindings whose notification was lost.
+	removedAfterEOL *lru.Cache[string, boundPod]
 	// Serialize EOL decisions with binding notifications. Only containers
 	// retained at EOL need a second look when their pod loses its rules.
 	bindingMu               sync.Mutex
@@ -137,6 +138,7 @@ type ContainerWatcher struct {
 	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
 	removeIfUnbound         func(podID string, remove func()) bool
+	hasBinding              func(podID string) bool
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
 	metrics                 metricsmanager.MetricsManager
 	ruleBindingPodNotify    *chan rulebindingmanager.RuleBindingNotify

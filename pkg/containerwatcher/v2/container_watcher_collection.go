@@ -164,6 +164,7 @@ func (cw *ContainerWatcher) StopContainerCollection() {
 // startRunningContainers monitors for rule binding notifications
 func (cw *ContainerWatcher) startRunningContainers() {
 	var queue workqueue.TypedRateLimitingInterface[boundPod]
+	var resync <-chan time.Time
 	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
 		queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
 		ctx, cancel := context.WithCancel(cw.ctx)
@@ -177,11 +178,16 @@ func (cw *ContainerWatcher) startRunningContainers() {
 			queue.ShutDown()
 			<-done
 		}()
+		ticker := time.NewTicker(bindingResyncInterval)
+		defer ticker.Stop()
+		resync = ticker.C
 	}
 	for {
 		select {
 		case <-cw.ctx.Done():
 			return
+		case <-resync:
+			cw.queueLostBindings(queue)
 		case n, ok := <-*cw.ruleBindingPodNotify:
 			if !ok {
 				return
@@ -206,6 +212,9 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	cw.ruleBindingsInitialized = true
 	if notf.RemoveIfUnbound != nil {
 		cw.removeIfUnbound = notf.RemoveIfUnbound
+	}
+	if notf.HasBinding != nil {
+		cw.hasBinding = notf.HasBinding
 	}
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is

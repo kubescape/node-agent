@@ -522,7 +522,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit, old.execKeepsStrict = false, false
+			old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -544,7 +544,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 		delete(c.active, key)
 	} else {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit, old.execKeepsStrict = false, false
+		old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 		old.execMappingsNotEnforceable = false
 		c.active[key] = old
 	}

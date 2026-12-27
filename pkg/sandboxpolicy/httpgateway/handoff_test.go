@@ -302,6 +302,83 @@ func TestHandoffRefusesAStandbyNotBoundToItsPod(t *testing.T) {
 	}
 }
 
+// A first check that runs past the round's deadline is reported, and the lasting reason that follows it for the same
+// claimed UID is reported too, once.
+func TestHandoffReportsTheReasonAfterATimedOutCheck(t *testing.T) {
+	f := newHandoffFixture(t)
+	checks := 0
+	f.p.owns = func(context.Context, PortPair, string) error {
+		if checks++; checks == 1 {
+			return fmt.Errorf("httpgateway: socket diagnostics: %w", context.DeadlineExceeded)
+		}
+		return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
+	}
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(0)
+	for range 30 {
+		f.probe(time.Second)
+	}
+	var timedOut, outside int
+	for _, err := range f.errs {
+		timedOut += btoi(errors.Is(err, context.DeadlineExceeded))
+		outside += btoi(strings.Contains(err.Error(), "outside the gateway pods"))
+	}
+	if len(f.sets) != 0 || checks < 3 || timedOut != 1 || outside != 1 {
+		t.Fatalf("sets %v, %d checks, %d timed-out and %d outside reports; want no move, one of each", f.sets, checks, timedOut, outside)
+	}
+}
+
+// Reasons that alternate for the same claimed UID (a timed-out check, a foreign socket, ...) are each reported once,
+// and reasons that vary each round stop being reported once maxRefusalReasons are.
+func TestHandoffReportsEachRefusalReasonOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		why  func(check int) error
+		want int
+	}{
+		{"alternating", func(check int) error {
+			if check%2 == 1 {
+				return fmt.Errorf("httpgateway: socket diagnostics: %w", context.DeadlineExceeded)
+			}
+			return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
+		}, 2},
+		{"varying", func(check int) error {
+			return fmt.Errorf("a socket listening on port 18445 belongs to cgroup %d, outside the gateway pods", check)
+		}, maxRefusalReasons},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			checks := 0
+			f.p.owns = func(context.Context, PortPair, string) error { checks++; return c.why(checks) }
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			*f.b = servingHealth(f.now, f.now)
+			f.probe(0)
+			for range 30 {
+				f.probe(time.Second)
+			}
+			var timedOut, outside int
+			for _, err := range f.errs {
+				timedOut += btoi(errors.Is(err, context.DeadlineExceeded))
+				outside += btoi(strings.Contains(err.Error(), "outside the gateway pods"))
+			}
+			if c.name == "alternating" && (timedOut != 1 || outside != 1) {
+				t.Fatalf("%d checks, %d timed-out and %d outside reports; want one of each", checks, timedOut, outside)
+			}
+			if len(f.sets) != 0 || checks <= c.want || timedOut+outside != c.want {
+				t.Fatalf("sets %v, %d checks, %d reports; want no move and %d reports", f.sets, checks, timedOut+outside, c.want)
+			}
+		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func TestCheckListeners(t *testing.T) {
 	pod, gateways := map[uint64]bool{10: true, 11: true}, map[uint64]bool{20: true}
 	ports := []uint16{18445, 18446}

@@ -78,6 +78,17 @@ import (
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
 )
 
+// skipOrFail skips a test whose fixture or kernel feature is missing, and
+// fails it when CI is set: the kernel test job (scripts/kernel-tests) provides
+// every fixture of the tests it does not exclude by name.
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format+" (CI is set)", args...)
+	}
+	t.Skipf(format, args...)
+}
+
 type verdict struct {
 	rule              string
 	deny, mode, isDef uint32
@@ -124,7 +135,7 @@ func identity(t *testing.T, runtime, id, cgroupPath string) ContainerIdentity {
 func newKernelFixture(t *testing.T) *kernelFixture {
 	t.Helper()
 	if os.Getenv("FILE_KERNEL_TEST") != "1" {
-		t.Skip("explicit disposable kernel fixture opt-in required")
+		skipOrFail(t, "explicit disposable kernel fixture opt-in required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	t.Cleanup(cancel)
@@ -532,7 +543,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 	})
 	t.Run("file capabilities and ACLs are chmod", func(t *testing.T) {
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		// Review 2 finding 2: setfacl and setcap change what a file allows
 		// without path_chmod. chmod is denied by default here.
@@ -592,7 +603,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, "touch -c -d @0 /work/a && test \"$(stat -c %Y /work/a)\" = 0 && touch -c /work/.claude/ok && touch -c /dev/null /dev/zero")
 		noVerdict(from)
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		from = f.mark()
 		f.ok(t, f.id, helper+" setuser /work/a && "+helper+" rmuser /work/a && "+helper+" setacl /work/a && "+helper+" rmacl /work/a")
@@ -609,7 +620,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		// judged: EPERM comes from the capability check, for a bound task,
 		// a task of an unbound container and a host task.
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		f.mu.Lock()
 		before := len(f.verdicts)
@@ -694,7 +705,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		}()
 		f.ok(t, f.id, "chroot / true")
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		// In a chroot to /etc, /etc/shadow is /shadow: the path cannot be
 		// trusted, so the read takes the most limiting read rule, in audit.
@@ -715,7 +726,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, "echo hi >/dev/null")
 		out, err := exec.CommandContext(f.ctx, "docker", "inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", f.id).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) == "" {
-			t.Skipf("no healthcheck on the bound container: %s", out)
+			skipOrFail(t, "no healthcheck on the bound container: %s", out)
 		}
 		since := bound
 		time.Sleep(7 * time.Second)
@@ -758,7 +769,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, "echo a > /etc/sedtest && sed -i s/a/b/ /etc/sedtest && grep -q b /etc/sedtest && mv /etc/sedtest /etc/sedtest2")
 		f.denied(t, f.id, "chmod 600 /etc/sedtest2")
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		f.denied(t, f.id, helper+" setacl /etc/sedtest2")
 		f.denied(t, f.id, helper+" setcap /etc/sedtest2")
@@ -789,7 +800,7 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.waitVerdict(t, verdict{rule: "default", deny: 1, mode: 2, access: accessWrite, path: "/etc/passwd"})
 		f.ok(t, f.id, "test ! -e /tmp/p && echo e > /tmp/e1 && ln /tmp/e1 /tmp/e2 && mv /tmp/e2 /tmp/e3")
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		f.denied(t, f.id, "echo evil > /tmp/evil && "+helper+" exchange /tmp/evil /etc/passwd")
 		f.ok(t, f.id, "grep -q '^root:' /etc/passwd && grep -qx evil /tmp/evil")
@@ -824,12 +835,12 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, "test ! -L /etc/ld.so.preload && ln -s /tmp/pre /etc/new-link.conf && rm /etc/new-link.conf")
 		f.ok(t, f.id, "test ! -e /etc/ld.so.preload && mv /tmp/pre /etc/new-name.conf && ln /etc/new-name.conf /etc/new-name2.conf")
 		if helper == "" {
-			t.Skip("FILE_HELPER_BINARY is not set")
+			skipOrFail(t, "FILE_HELPER_BINARY is not set")
 		}
 		// O_TMPFILE, then linkat through /proc/self/fd. The helper exits 4
 		// when the root file system has no O_TMPFILE (overlayfs on 6.8).
 		if code, out := f.sh(t, f.id, helper+" tmpfile-link /tmp /tmp/tmpfile-probe"); code == 4 {
-			t.Skipf("no O_TMPFILE on the root file system: %s", out)
+			skipOrFail(t, "no O_TMPFILE on the root file system: %s", out)
 		}
 		f.denied(t, f.id, helper+" tmpfile-link /tmp /etc/ld.so.preload")
 		f.ok(t, f.id, helper+" tmpfile-link /tmp /etc/new-name3.conf && grep -qx evil /etc/new-name3.conf")

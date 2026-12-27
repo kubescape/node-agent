@@ -1462,6 +1462,56 @@ func (i *sharedInstance) Check(ctx context.Context) error {
 	return err
 }
 
+// TerminalCheck is Check for a binding IG ended (TerminalError): explained
+// holds the binding status faults that the latched refusal itself causes (the
+// refused adoption, the unpublished or withdrawn route, its generation, a
+// status Fault wrapping the refusal or the withdrawal); other holds every
+// other cause (node not Ready, a protocol fault, unattached receipts, any
+// other Fault), which a container restart alone does not fix.
+func (i *sharedInstance) TerminalCheck(ctx context.Context) (explained, other error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	status := i.session.Inspect()
+	i.genMu.Lock()
+	committed, fault := i.committed, i.fault
+	i.genMu.Unlock()
+	if fault != nil {
+		fault = fmt.Errorf("shared binding protocol fault: %w", fault)
+	}
+	// mine: the status with only the refusal's own faults (Protected's
+	// text for each); rest: the status without them.
+	mine, rest := fullruntime.SharedBindingStatus{Attached: true}, status
+	mine.Removed, mine.WithdrawPending, mine.Adoption = status.Removed, status.WithdrawPending, status.Adoption
+	mine.RoutePublished, mine.Generation = status.RoutePublished, status.Generation
+	rest.Removed, rest.RoutePublished, rest.WithdrawPending, rest.Adoption = false, true, false, nil
+	rest.Generation = max(committed, 1)
+	if status.Fault != nil && refusalOnly(status.Fault) {
+		mine.Fault, rest.Fault = status.Fault, nil
+	}
+	return mine.Protected(committed), errors.Join(i.engine.nodeReady(), fault, rest.Protected(rest.Generation), ctx.Err())
+}
+
+// refusalOnly reports whether every cause in err is IG's adoption refusal
+// or its withdrawal: each branch of a multi-%w wrap must reach one, and any
+// other leaf (a route read error) is not explained by the refusal.
+func refusalOnly(err error) bool {
+	if err == fullruntime.ErrSharedBindingWithdrawn {
+		return true
+	}
+	if _, ok := err.(*fullruntime.ErrSharedAdoptionRefused); ok {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		inner := u.Unwrap()
+		return len(inner) != 0 && !slices.ContainsFunc(inner, func(e error) bool { return !refusalOnly(e) })
+	case interface{ Unwrap() error }:
+		return u.Unwrap() != nil && refusalOnly(u.Unwrap())
+	}
+	return false
+}
+
 // attestFenceGeneration observes the same native receipt used by Check.
 // committed is the shared route generation, not the backend publication counter.
 func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, error) {

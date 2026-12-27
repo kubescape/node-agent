@@ -288,10 +288,11 @@ func TestExecBindingCapacityRefusalIsReported(t *testing.T) {
 // A refused exec adoption is terminal for the container: the backend
 // returns the same typed error on every reconcile, and the Ready reason
 // stays stable. Audit (nothing enforces, ProtectionUnconfirmed false) is
-// ExecBindingTerminal and is never refenced; Strict keeps
-// ProtectionUnconfirmed and is refenced at each reconcile, as before. A
-// terminal error that is not Audit never reads ExecBindingTerminal, even
-// without ProtectionUnconfirmed.
+// ExecBindingTerminal and is never refenced; Strict (unconfirmed, the
+// latched route fails closed) is ExecBindingTerminal too, Ready False, with
+// its own message, and is refenced at each reconcile. A terminal error that
+// is not Audit and not unconfirmed stays NotReady. The reason clears once
+// the container is gone (it restarted: a new cgroup binds afresh).
 func TestExecBindingTerminalReasonIsStable(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -300,7 +301,7 @@ func TestExecBindingTerminalReasonIsStable(t *testing.T) {
 		reason      string
 	}{
 		{"audit", true, false, ExecBindingTerminal},
-		{"strict", false, true, "ProtectionUnconfirmed"},
+		{"strict", false, true, ExecBindingTerminal},
 		{"not audit, confirmed", false, false, "NotReady"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,8 +333,63 @@ func TestExecBindingTerminalReasonIsStable(t *testing.T) {
 					t.Fatalf("reconcile %d: refenced %v (unconfirmed %v)", i, probe.refenced, tc.unconfirmed)
 				}
 			}
-			if tc.audit && first.Message != "exec coverage ended for this container; it returns when the container restarts" {
+			if tc.audit && first.Message != "exec coverage ended for 1 running container(s) of this policy; it returns when they restart (kubectl rollout restart the workload)" {
 				t.Fatalf("message %q", first.Message)
+			}
+			if !tc.audit && tc.unconfirmed && !strings.Contains(first.Message, "may fail closed (over-block)") {
+				t.Fatalf("strict message %q", first.Message)
+			}
+			// The container is gone: nothing terminal is left to report.
+			gone := func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil }
+			if err := c.Refresh(ctx, gone); err != nil {
+				t.Fatal(err)
+			}
+			if ready := w.reports["policy"].Status.Conditions[0]; ready.Status != metav1.ConditionTrue || ready.Reason == ExecBindingTerminal {
+				t.Fatalf("after the container is gone: ready %+v", ready)
+			}
+		})
+	}
+}
+
+// ExecBindingTerminal counts the terminal containers of the policy, and
+// names them only when they are its sole unconfirmed cause: another
+// container of the policy unconfirmed for another reason keeps
+// ProtectionUnconfirmed.
+func TestExecBindingTerminalCountsContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		other  error
+		reason string
+	}{
+		{"both terminal", nil, ExecBindingTerminal},
+		{"one terminal, one unconfirmed otherwise", errors.New("instance externally stopped"), "ProtectionUnconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c, b, w, _ := setup(t, policy("policy", "ns"))
+			c.options.ExecFence = &reconcileFenceProbe{backend: b}
+			first, second := binding(), binding()
+			second.ContainerID, second.CgroupID, second.ContainerName = "container2", 13, "app2"
+			read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{first, second}, nil }
+			b.failKeys = map[string]bool{bindingKey(first): true, bindingKey(second): true}
+			b.protectionUnconfirmed = true
+			terminal := 0
+			b.failErrFor = func(key string) error {
+				if tc.other != nil && key == bindingKey(second) {
+					return tc.other
+				}
+				terminal++
+				return fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Err: fmt.Errorf("adoption refused (AdoptionIdentity) %d", terminal)})
+			}
+			if err := c.Refresh(ctx, read); err == nil {
+				t.Fatal("a refused adoption is reported")
+			}
+			ready := w.reports["policy"].Status.Conditions[0]
+			if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+				t.Fatalf("ready %+v, want %s", ready, tc.reason)
+			}
+			if tc.other == nil && !strings.Contains(ready.Message, "of 2 running container(s)") {
+				t.Fatalf("message %q lacks the count", ready.Message)
 			}
 		})
 	}

@@ -1,0 +1,100 @@
+name: Enforcement kernel tests
+
+# Runs the kernel test suites of the enforce_file, enforce_network and
+# enforce_privilege gadgets (build tags file_kernel, network_kernel and
+# privilege_kernel) in vimto VMs on the kernels below. The VM has no
+# container runtime: scripts/kernel-tests/bin/docker stands in for the
+# docker CLI (docs/features/sandbox-policy.md, "Kernel tests in CI").
+# The job is informational: it is not a required check.
+
+on:
+  pull_request:
+    paths:
+      - "pkg/ebpf/gadgets/enforce_*/**"
+      - "pkg/ebpf/gadgets/common/**"
+      - "scripts/kernel-tests/**"
+      - ".github/workflows/enforcement-kernel-tests.yaml"
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  kernel:
+    name: enforcement kernel tests (amd64 ${{ matrix.kernel }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: "6.12"
+            image: ghcr.io/inspektor-gadget/ci-kernels@sha256:8f479c8e5e5e4cb5c55fc5586a54cc64fb8f0d4f914d4503cd1121f4fa28fb5e
+          - kernel: "6.18"
+            image: ghcr.io/inspektor-gadget/ci-kernels@sha256:d9f83c0271c345821b73a092e77fd2494c6e6ba433158ba6ce401b8da13bbb69
+    # The VM's root file system is the runner's. The tests match GNU
+    # coreutils messages; the uutils of Ubuntu 26.04 print EPERM as
+    # "Permission denied".
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Outside /tmp: the VM has its own /tmp.
+      KERNEL_TEST_DIR: ${{ github.workspace }}/.kernel-tests
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        name: Setup Go
+        with:
+          go-version: "1.27.4"
+
+      - name: Install ig, qemu and vimto
+        run: |
+          curl -fsSL https://github.com/inspektor-gadget/inspektor-gadget/releases/download/v0.57.0/ig_0.57.0_amd64.deb -o ig.deb
+          sudo dpkg -i ig.deb
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+          # vimto runs its own binary in the VM, so it must be static.
+          CGO_ENABLED=0 GOBIN=$(go env GOPATH)/bin go install lmb.io/vimto@fc25e09ed4cd35afaa77eb340cc5879397aa484d # v0.4.0
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+          else
+            echo "::notice::no /dev/kvm on this runner; the VM runs emulated"
+            echo VIMTO_DISABLE_KVM=1 >>"$GITHUB_ENV"
+          fi
+
+      - name: Check the kernel test scripts
+        run: scripts/kernel-tests/test.sh
+
+      - name: Build the gadget images, test binaries and helper
+        id: build
+        run: scripts/kernel-tests/build.sh "$KERNEL_TEST_DIR" ci
+
+      # One VM per suite; each suite runs even when an earlier suite failed.
+      # CI is passed in: a test whose fixture is missing then fails instead
+      # of skipping (skipOrFail). The tests that the VM cannot run are
+      # excluded by name in vm-run.sh, each with its reason.
+      # stdin is /dev/null: with the runner's stdin pipe, vimto never
+      # starts the command and prints nothing until the step times out.
+      - name: network_kernel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$(go env GOPATH)/bin/vimto" -kernel "${{ matrix.image }}" -memory 4096M exec -- \
+            "$PWD/scripts/kernel-tests/vm-run.sh" "$KERNEL_TEST_DIR" ci network </dev/null
+      - name: file_kernel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$(go env GOPATH)/bin/vimto" -kernel "${{ matrix.image }}" -memory 4096M exec -- \
+            "$PWD/scripts/kernel-tests/vm-run.sh" "$KERNEL_TEST_DIR" ci file </dev/null
+      - name: file_kernel with Docker's default capabilities
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$(go env GOPATH)/bin/vimto" -kernel "${{ matrix.image }}" -memory 4096M exec -- \
+            "$PWD/scripts/kernel-tests/vm-run.sh" "$KERNEL_TEST_DIR" ci file-default-caps </dev/null
+      - name: privilege_kernel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$(go env GOPATH)/bin/vimto" -kernel "${{ matrix.image }}" -memory 4096M exec -- \
+            "$PWD/scripts/kernel-tests/vm-run.sh" "$KERNEL_TEST_DIR" ci privilege </dev/null

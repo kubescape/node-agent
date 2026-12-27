@@ -355,19 +355,18 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) {
 	remove := func() {
 		if cw.cfg.EnableRuntimeDetection {
-			// A removed instance may exit without any further callback.
-			// Eviction conservatively lets a later admission profile to EOL.
-			if cw.removedAfterEOL == nil {
-				const maxRemovedContainers = 4096
-				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
-			}
-			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
+			cw.rememberEOL(container)
 		}
 		cw.removeContainer(container)
 	}
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
-	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+	if current := cw.containerCollection.GetContainer(container.Runtime.ContainerID); current != container {
+		// Every caller gets here after the end of profiling. A namespace
+		// exclusion can remove the container first: keep the EOL for its return.
+		if current == nil && cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+			cw.rememberEOL(container)
+		}
 		return
 	}
 	k8sPodID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
@@ -418,11 +417,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 					for sibling := range deferred {
 						if sibling != container && cw.containerCollection.GetContainer(sibling.Runtime.ContainerID) == sibling {
 							if cw.cfg.EnableRuntimeDetection {
-								if cw.removedAfterEOL == nil {
-									const maxRemovedContainers = 4096
-									cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
-								}
-								cw.removedAfterEOL.Add(sibling.Runtime.ContainerID, struct{}{})
+								cw.rememberEOL(sibling)
 							}
 							cw.removeContainer(sibling)
 						}
@@ -458,16 +453,33 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 	if removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
-		// the synchronous collection callback.
+		// the synchronous collection callback. Defer the EOL before that:
+		// once the guard declines, an unbind can be handled at any time.
+		cw.bindingMu.Lock()
+		cw.deferEOLLocked(k8sPodID, container)
+		cw.bindingMu.Unlock()
 		if !removeIfUnbound(k8sPodID, remove) {
 			cw.bindingMu.Lock()
-			cw.ruleManagedPods.Add(k8sPodID)
-			cw.deferEOLLocked(k8sPodID, container)
+			// An unbind that already took the EOL removes the container.
+			if _, deferred := cw.deferredEOL[k8sPodID][container]; deferred {
+				cw.ruleManagedPods.Add(k8sPodID)
+			}
 			cw.bindingMu.Unlock()
 		}
 		return
 	}
 	remove()
+}
+
+// rememberEOL is called with admissionMu held. A removed instance may exit
+// without any further callback, so the number of entries is bounded.
+// Eviction conservatively lets a later admission profile to EOL.
+func (cw *ContainerWatcher) rememberEOL(container *containercollection.Container) {
+	if cw.removedAfterEOL == nil {
+		const maxRemovedContainers = 4096
+		cw.removedAfterEOL, _ = lru.New[string, boundPod](maxRemovedContainers)
+	}
+	cw.removedAfterEOL.Add(container.Runtime.ContainerID, boundPod{namespace: container.K8s.Namespace, name: container.K8s.PodName})
 }
 
 func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {

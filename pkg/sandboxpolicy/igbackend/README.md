@@ -77,7 +77,16 @@ IG; `FullBackend.Replace` then keeps the instance until Withdraw and returns a
 `sandboxpolicy.ExecBindingTerminalError` on every call. It is Audit only while
 the current plan is Audit-only, the first published plan (whose class IG froze
 for the route) and the refused plan were Audit-only, and IG's refusal was not
-Strict. Verdict events are demultiplexed by the bound cgroup (so events
+Strict. Otherwise the health check still runs: the binding status faults
+that the refusal itself causes (the refused adoption, the unpublished or
+withdrawn route and its generation, a status `Fault` wrapping the refusal or
+the withdrawal) go inside the terminal error, so the policy can report
+`ExecBindingTerminal`; any other cause (the node not Ready, a protocol fault,
+unattached receipts, another `Fault`) stays beside it, and the policy reports
+`ProtectionUnconfirmed`. An Audit terminal binding skips the health check (nothing
+enforces); a protocol fault its record latched still stays beside the
+terminal error, unconfirmed. A node that is not Ready is reported for every
+policy by `ApplySharedNodeHealth` (`SharedNodeNotReady`). Verdict events are demultiplexed by the bound cgroup (so events
 between the kernel commit and its receipt are delivered), must carry the
 registered scope, and are translated from route generations to backend
 generations; stopped bindings tombstone their (cgroup, scope), so a reused
