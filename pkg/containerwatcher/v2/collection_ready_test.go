@@ -35,6 +35,7 @@ func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) 
 		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
 		containerCollection:             &containercollection.ContainerCollection{},
 		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		prepareHost:                     func() error { return nil },
 	}
 	cw.startCollection = func(context.Context) error { return errors.New("collection initialization failed") }
 
@@ -55,6 +56,7 @@ func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing
 		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
 		containerCollection:             &containercollection.ContainerCollection{},
 		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		prepareHost:                     func() error { return nil },
 	}
 	cw.startCollection = func(context.Context) error {
 		cw.containerCollectionInitAttempted = true
@@ -97,6 +99,7 @@ func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
 		containerCollection:             &containercollection.ContainerCollection{},
 		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
 		unregisterContainerFn:           func(*containercollection.Container) { close(eolHandled) },
+		prepareHost:                     func() error { return nil },
 	}
 	cw.startCollection = func(context.Context) error {
 		if err := cw.containerCollection.Initialize(); err != nil {
@@ -492,6 +495,7 @@ func TestContainerEOLHandlerStopsWithWatcherLifecycle(t *testing.T) {
 			close(handlerEntered)
 			<-releaseHandler
 		},
+		prepareHost: func() error { return nil },
 	}
 	cw.startCollection = func(context.Context) error { return nil }
 	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
