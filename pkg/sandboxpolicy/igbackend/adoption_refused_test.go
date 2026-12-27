@@ -421,10 +421,35 @@ func TestSharedStrictTerminalHealthIsTheRefusal(t *testing.T) {
 				if !strings.Contains(err.Error(), "binding root-task adoption refused: AdoptionIdentity") {
 					t.Fatalf("replace %d: the status faults are gone from the error: %v", i, err)
 				}
+				// Only the refusal's own faults are inside the terminal error.
+				if tc.outside != "" && strings.Contains(terminal.Err.Error(), tc.outside) {
+					t.Fatalf("replace %d: %q is inside the terminal error: %v", i, tc.outside, terminal.Err)
+				}
 				out := outsideTerminal(err)
 				if tc.outside == "" && len(out) != 0 || tc.outside != "" && !slices.ContainsFunc(out, func(s string) bool { return strings.Contains(s, tc.outside) }) {
 					t.Fatalf("replace %d: causes outside the terminal error %q, want %q", i, out, tc.outside)
 				}
+			}
+		})
+	}
+}
+
+// A terminal Audit binding skips the health check (nothing enforces), but a
+// protocol fault its record latched is a cause of its own: it stays beside
+// the terminal error and the result is unconfirmed, so the policy reports
+// ProtectionUnconfirmed, not ExecBindingTerminal. Without one, the terminal
+// error is the only cause.
+func TestSharedAuditTerminalProtocolFaultStaysBeside(t *testing.T) {
+	for _, fault := range []bool{false, true} {
+		t.Run(fmt.Sprintf("protocolFault=%v", fault), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := adoptionFixture(t, true)
+			r, err := f.backend.Replace(ctx, f.binding, auditPlan())
+			checkTerminal(t, f, "first", true, r, err)
+			f.backend.records[key(f.binding)].protocolFault = fault
+			r, err = f.backend.Replace(ctx, f.binding, auditPlan())
+			if out := outsideTerminal(err); r.ProtectionUnconfirmed != fault || (len(out) != 0) != fault {
+				t.Fatalf("result %+v, causes outside the terminal error %q (protocol fault %v)", r, out, fault)
 			}
 		})
 	}

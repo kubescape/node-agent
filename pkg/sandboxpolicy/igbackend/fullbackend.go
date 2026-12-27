@@ -510,7 +510,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				// An Audit-only plan whose route IG withdrew: nothing
 				// enforces and nothing remains to confirm
 				// (ExecBindingTerminal), unless a protocol fault is latched.
-				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault
+				// A latched protocol fault is a cause of its own, beside the
+				// terminal error (ProtectionUnconfirmed, not ExecBindingTerminal).
+				if r.protocolFault {
+					result.ProtectionUnconfirmed = true
+					resultErr = errors.Join(resultErr, errTerminalProtocolFault)
+				}
 				return
 			}
 			checkCtx := ctx
@@ -782,6 +787,10 @@ func fullTerminal(instance FullInstance) (bool, error) {
 	}
 	return false, nil
 }
+
+// errTerminalProtocolFault: a terminal Audit binding whose record latched
+// a protocol fault; the health check is skipped, so this names it.
+var errTerminalProtocolFault = errors.New("exec binding protocol fault latched; protection unconfirmed until the container restarts")
 
 // fullTerminalChecker is an instance whose Check splits, for a terminal
 // binding, the faults IG's refusal explains from the other ones

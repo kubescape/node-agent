@@ -1479,15 +1479,17 @@ func (i *sharedInstance) TerminalCheck(ctx context.Context) (explained, other er
 	if fault != nil {
 		fault = fmt.Errorf("shared binding protocol fault: %w", fault)
 	}
-	explained = status.Protected(committed)
-	rest := status
+	// mine: the status with only the refusal's own faults (Protected's
+	// text for each); rest: the status without them.
+	mine, rest := fullruntime.SharedBindingStatus{Attached: true}, status
+	mine.Removed, mine.WithdrawPending, mine.Adoption = status.Removed, status.WithdrawPending, status.Adoption
+	mine.RoutePublished, mine.Generation = status.RoutePublished, status.Generation
 	rest.Removed, rest.RoutePublished, rest.WithdrawPending, rest.Adoption = false, true, false, nil
 	rest.Generation = max(committed, 1)
 	if errors.As(status.Fault, new(*fullruntime.ErrSharedAdoptionRefused)) || errors.Is(status.Fault, fullruntime.ErrSharedBindingWithdrawn) {
-		rest.Fault = nil
+		mine.Fault, rest.Fault = status.Fault, nil
 	}
-	other = errors.Join(i.engine.nodeReady(), fault, rest.Protected(rest.Generation), ctx.Err())
-	return explained, other
+	return mine.Protected(committed), errors.Join(i.engine.nodeReady(), fault, rest.Protected(rest.Generation), ctx.Err())
 }
 
 // attestFenceGeneration observes the same native receipt used by Check.

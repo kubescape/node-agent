@@ -83,7 +83,10 @@ withdrawn route and its generation, a status `Fault` wrapping the refusal or
 the withdrawal) go inside the terminal error, so the policy can report
 `ExecBindingTerminal`; any other cause (the node not Ready, a protocol fault,
 unattached receipts, another `Fault`) stays beside it, and the policy reports
-`ProtectionUnconfirmed`. Verdict events are demultiplexed by the bound cgroup (so events
+`ProtectionUnconfirmed`. An Audit terminal binding skips the health check (nothing
+enforces); a protocol fault its record latched still stays beside the
+terminal error, unconfirmed. A node that is not Ready is reported for every
+policy by `ApplySharedNodeHealth` (`SharedNodeNotReady`). Verdict events are demultiplexed by the bound cgroup (so events
 between the kernel commit and its receipt are delivered), must carry the
 registered scope, and are translated from route generations to backend
 generations; stopped bindings tombstone their (cgroup, scope), so a reused
