@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,30 +21,44 @@ import (
 	"github.com/kubescape/workerpool"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/util/workqueue"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 type rebindRuntime struct {
 	runtimeapi.UnimplementedRuntimeServiceServer
+	flakyLookups atomic.Int32
 }
 
-func (*rebindRuntime) ContainerStatus(context.Context, *runtimeapi.ContainerStatusRequest) (*runtimeapi.ContainerStatusResponse, error) {
+// The first lookup of the container "flaky" fails.
+func (s *rebindRuntime) ContainerStatus(_ context.Context, r *runtimeapi.ContainerStatusRequest) (*runtimeapi.ContainerStatusResponse, error) {
+	if r.ContainerId == "flaky" && s.flakyLookups.Add(1) == 1 {
+		return nil, status.Error(codes.Unavailable, "temporary test error")
+	}
 	return &runtimeapi.ContainerStatusResponse{
 		Status: &runtimeapi.ContainerStatus{
-			Id: "current", State: runtimeapi.ContainerState_CONTAINER_RUNNING,
+			Id: r.ContainerId, State: runtimeapi.ContainerState_CONTAINER_RUNNING,
 			Metadata: &runtimeapi.ContainerMetadata{Name: "app"}, Image: &runtimeapi.ImageSpec{Image: "image"}, ImageRef: "image@sha256:abc",
 		},
 		Info: map[string]string{"info": fmt.Sprintf(`{"pid":%d}`, os.Getpid())},
 	}, nil
 }
 
-func (*rebindRuntime) ListContainers(context.Context, *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
-	return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{{Id: "current", PodSandboxId: "sandbox"}}}, nil
+func (*rebindRuntime) ListContainers(_ context.Context, r *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
+	if id := r.GetFilter().GetId(); id != "" {
+		return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{{Id: id, PodSandboxId: "sandbox"}}}, nil
+	}
+	return &runtimeapi.ListContainersResponse{Containers: []*runtimeapi.Container{
+		{Id: "current", PodSandboxId: "sandbox", State: runtimeapi.ContainerState_CONTAINER_RUNNING},
+		{Id: "exited", PodSandboxId: "sandbox", State: runtimeapi.ContainerState_CONTAINER_EXITED},
+	}}, nil
 }
 
 func (*rebindRuntime) ListPodSandbox(context.Context, *runtimeapi.ListPodSandboxRequest) (*runtimeapi.ListPodSandboxResponse, error) {
@@ -92,6 +107,15 @@ func newRebindWatcher(t *testing.T) (*ContainerWatcher, corev1.Pod) {
 	return &cw, pod
 }
 
+// restoreNow returns after one attempt.
+func restoreNow(t *testing.T, cw *ContainerWatcher, key boundPod) {
+	t.Helper()
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
+	queue.Add(key)
+	queue.ShutDown()
+	cw.restoreBoundPods(t.Context(), queue)
+}
+
 func TestUnbindBeforeFirstProfileEOL(t *testing.T) {
 	cw, pod := newRebindWatcher(t)
 	add := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, pod)
@@ -108,7 +132,7 @@ func TestUnbindBeforeFirstProfileEOL(t *testing.T) {
 
 	cw.callbacks = []containercollection.FuncNotify{cw.containerCallbackAsync}
 	cw.addRunningContainers(&add)
-	require.NoError(t, cw.restoreBoundPod(t.Context(), boundPod{pod.Namespace, pod.Name, pod.UID}))
+	restoreNow(t, cw, boundPod{pod.Namespace, pod.Name, pod.UID})
 	current := cw.containerCollection.GetContainer("current")
 	require.NotNil(t, current)
 	shared := cw.objectCache.K8sObjectCache()
