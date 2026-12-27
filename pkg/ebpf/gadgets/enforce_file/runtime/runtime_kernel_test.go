@@ -272,6 +272,17 @@ func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
 	}
 }
 
+// helperErrno expects the file helper command to fail with errno want (as
+// the helper reports it, judgeErrno), whoever denied it.
+func (f *kernelFixture) helperErrno(t *testing.T, container, cmd string, want syscall.Errno) {
+	t.Helper()
+	code, out := f.sh(t, container, cmd)
+	t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
+	if err := judgeErrno(code, out, want); err != nil {
+		t.Errorf("%s: %v", cmd, err)
+	}
+}
+
 // verdictsSince returns the verdicts after from. With wait, it first waits
 // up to 3 seconds for an enforced deny among them: the event can arrive
 // after the command exits.
@@ -633,10 +644,10 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.mu.Lock()
 		before := len(f.verdicts)
 		f.mu.Unlock()
-		f.denied(t, f.id, helper+" setsec /work/a")
-		f.denied(t, f.id, helper+" setsec /usr/lib/os-release")
+		f.helperErrno(t, f.id, helper+" setsec /work/a", syscall.EPERM)
+		f.helperErrno(t, f.id, helper+" setsec /usr/lib/os-release", syscall.EPERM)
 		if code, _ := f.sh(t, f.other, "test -x "+helper); code == 0 {
-			f.denied(t, f.other, helper+" setsec /etc/hostname")
+			f.helperErrno(t, f.other, helper+" setsec /etc/hostname", syscall.EPERM)
 		} else {
 			t.Errorf("the helper is not in the unbound container")
 		}

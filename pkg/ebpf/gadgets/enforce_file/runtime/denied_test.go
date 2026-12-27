@@ -5,6 +5,10 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"syscall"
 	"testing"
 )
 
@@ -35,6 +39,45 @@ func judgeDenied(code int, verdicts []verdict) error {
 		}
 	}
 	return errors.New("the command failed with no enforced deny verdict")
+}
+
+// helperErrno matches the errno that testdata/file-helper.c prints on a
+// failure ("<command> <argument>: <strerror> (errno <n>)").
+var helperErrnoRE = regexp.MustCompile(`(?m)\(errno ([0-9]+)\)$`)
+
+// judgeErrno decides whether a file helper command that exited with code and
+// printed out failed with errno want. It reads the number the helper prints,
+// not the message.
+func judgeErrno(code int, out string, want syscall.Errno) error {
+	if code == 0 {
+		return errors.New("the command succeeded")
+	}
+	m := helperErrnoRE.FindStringSubmatch(out)
+	if m == nil {
+		return fmt.Errorf("rc %d with no errno: %s", code, out)
+	}
+	if n, _ := strconv.Atoi(m[1]); syscall.Errno(n) != want {
+		return fmt.Errorf("errno %d (%v), want %d (%v): %s", n, syscall.Errno(n), int(want), want, out)
+	}
+	return nil
+}
+
+func TestJudgeErrno(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		out  string
+		ok   bool
+	}{
+		{1, "setsec /work/a: Operation not permitted (errno 1)", true},
+		{1, "setsec /work/a: Permission denied (errno 1)", true},
+		{1, "setsec /work/a: Permission denied (errno 13)", false},
+		{1, "setsec /work/a: Operation not permitted", false},
+		{0, "setsec /work/a: Operation not permitted (errno 1)", false},
+	} {
+		if err := judgeErrno(tc.code, tc.out, syscall.EPERM); (err == nil) != tc.ok {
+			t.Errorf("rc %d %q: got %v, want ok=%v", tc.code, tc.out, err, tc.ok)
+		}
+	}
 }
 
 func TestJudgeDenied(t *testing.T) {
