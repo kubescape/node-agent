@@ -484,3 +484,31 @@ func TestRefusalOnly(t *testing.T) {
 		}
 	}
 }
+
+// IG's first-pass refusal (AdoptionRefusedIdentity: tasks besides the init's,
+// the workload forked before the bind) marks the terminal error
+// ForkedBeforeBind, at the refusal and at every later refresh, in either
+// mode: a restart repeats it (ExecForkedBeforeBind). Another adoption refusal
+// does not: a restart ends it (ExecBindingTerminal).
+func TestSharedIdentityRefusalIsForkedBeforeBind(t *testing.T) {
+	for igReason, want := range map[string]bool{fullruntime.AdoptionRefusedIdentity: true, fullruntime.AdoptionCloneRefused: false} {
+		for name, plan := range map[string]sandboxpolicy.Plan{"audit": auditPlan(), "strict": singlePlan()} {
+			t.Run(igReason+"/"+name, func(t *testing.T) {
+				f := newProductFixture(t)
+				refused := &fullruntime.ErrSharedAdoptionRefused{Reason: igReason, Slot: 1, Cgroup: 19, Audit: name == "audit", Err: errors.New("pass 1")}
+				f.node.onBind = func(s *fakeSharedSession) {
+					s.status = func(st *fullruntime.SharedBindingStatus) { st.Attached = true }
+					s.publishErr = fmt.Errorf("publish route slot 1: %w", refused)
+				}
+				for i := 1; i <= 3; i++ {
+					r, err := f.backend.Replace(context.Background(), f.binding, plan)
+					var terminal *sandboxpolicy.ExecBindingTerminalError
+					if !errors.As(err, &terminal) || terminal.ForkedBeforeBind != want {
+						t.Fatalf("replace %d: want ForkedBeforeBind %v, got %+v (%v)", i, want, terminal, err)
+					}
+					checkTerminal(t, f, fmt.Sprintf("replace %d", i), name == "audit", r, err)
+				}
+			})
+		}
+	}
+}

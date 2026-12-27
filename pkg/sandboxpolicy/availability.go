@@ -119,6 +119,25 @@ const (
 	execTerminalStrictMessage = "IG no longer accepts the exec policy of %d running container(s) of this policy (adoption refused or route withdrawn): exec is not enforced as written, and a Strict route may fail closed (over-block), until they restart (kubectl rollout restart the workload)"
 )
 
+// ExecForkedBeforeBind is the Ready reason (Ready False) of a policy whose
+// terminal exec bindings are all refused by IG's first adoption pass
+// (AdoptionIdentity: the cgroup held tasks besides its init when node-agent
+// bound it, because the workload forked first, or holds more threads than
+// IG's TASK quota). node-agent binds after the container started unless the
+// NRI start gate is on, so a restart repeats the refusal: unlike
+// ExecBindingTerminal, the fix is the start gate, not a restart. Audit and
+// Strict alike, with the same precedence as ExecBindingTerminal. The reason
+// stays while the refused container's pod exists, also between restarts of
+// a crash-looping container (Controller.forkRefusals).
+const ExecForkedBeforeBind = "ExecForkedBeforeBind"
+
+// Ready messages of ExecForkedBeforeBind (count of refused containers):
+// every refused binding Audit, or not.
+const (
+	execForkedAuditMessage  = "exec coverage ended for %d container(s) of this policy: IG refused to adopt them because they had processes besides their init when node-agent bound them after start (the workload forks at start, or has more threads than IG's TASK quota); a restart repeats this: enable the NRI start gate (sandboxPolicyStartGateEnabled, containerd 2.0 or later) so exec is bound before the container starts"
+	execForkedStrictMessage = "IG refused to adopt %d container(s) of this policy because they had processes besides their init when node-agent bound them after start (the workload forks at start, or has more threads than IG's TASK quota): exec is not enforced as written, their execs and forks fail closed (the container may crash-loop), and a restart repeats this: enable the NRI start gate (sandboxPolicyStartGateEnabled, containerd 2.0 or later) so exec is bound before the container starts"
+)
+
 // execCoverageEndedMessage is the Ready message of ExecBindingTerminal.
 const execCoverageEndedMessage = "exec coverage ended for this container; it returns when the container restarts"
 
@@ -134,6 +153,9 @@ const execCoverageEndedMessage = "exec coverage ended for this container; it ret
 type ExecBindingTerminalError struct {
 	Audit bool
 	Err   error
+	// ForkedBeforeBind: IG's first adoption pass refused the binding
+	// (AdoptionIdentity); a restart repeats it (ExecForkedBeforeBind).
+	ForkedBeforeBind bool
 	// denied: the exec fence left the container's child Strict and bound to
 	// no route (replaceExec refenced it), so it denies every exec.
 	denied bool
@@ -143,6 +165,13 @@ type ExecBindingTerminalError struct {
 const execTerminalDeniedMessage = "IG no longer accepts an exec policy for %d running container(s): the exec restart fence denies every exec in them until they restart"
 
 func (e *ExecBindingTerminalError) Error() string {
+	if e.ForkedBeforeBind {
+		const forked = "IG found processes besides the container's init when it was bound after start; a restart repeats this unless the NRI start gate binds it before start"
+		if e.Audit {
+			return fmt.Sprintf("exec coverage ended for this container: %s: %v", forked, e.Err)
+		}
+		return fmt.Sprintf("exec binding can no longer be published: %s: %v", forked, e.Err)
+	}
 	if e.Audit {
 		return fmt.Sprintf("%s: %v", execCoverageEndedMessage, e.Err)
 	}
@@ -199,10 +228,11 @@ func terminalOnly(err error) bool {
 
 // terminalExecs counts the distinct ExecBindingTerminalErrors in err (a
 // policy's failures joined over all its bindings), also inside a
-// protectionError; audit: every one is Audit.
-func terminalExecs(err error) (n int, audit bool) {
+// protectionError; audit: every one is Audit; forked: every one is
+// ForkedBeforeBind.
+func terminalExecs(err error) (n int, audit, forked bool) {
 	seen := map[*ExecBindingTerminalError]bool{}
-	audit = true
+	audit, forked = true, true
 	var walk func(error)
 	walk = func(e error) {
 		switch u := e.(type) {
@@ -211,6 +241,7 @@ func terminalExecs(err error) (n int, audit bool) {
 		case *ExecBindingTerminalError:
 			seen[u] = true
 			audit = audit && u.Audit
+			forked = forked && u.ForkedBeforeBind
 			return
 		case *protectionError:
 			walk(u.error)
@@ -224,7 +255,7 @@ func terminalExecs(err error) (n int, audit bool) {
 		walk(errors.Unwrap(e))
 	}
 	walk(err)
-	return len(seen), audit
+	return len(seen), audit, forked
 }
 
 // countTerminalDenied counts the distinct denied ExecBindingTerminalErrors
@@ -237,7 +268,9 @@ func countTerminalDenied(err error) int {
 		case nil:
 			return
 		case *ExecBindingTerminalError:
-			if u.denied {
+			// A forked one's message says the fence fails closed already,
+			// and a restart does not end it.
+			if u.denied && !u.ForkedBeforeBind {
 				seen[u] = true
 			}
 			return

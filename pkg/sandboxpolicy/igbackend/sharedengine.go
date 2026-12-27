@@ -969,8 +969,15 @@ func (i *sharedInstance) Activate(ctx context.Context) (fullruntime.PublicationR
 // ProtectionUnconfirmed (the controller's unconfirmed latch wins; the reason
 // is in status.error), and after an agent restart the rebind IG refuses
 // (ErrSharedBindingWithdrawn) is ProtectionUnconfirmed in either mode.
+//
+// A refusal of IG's first adoption pass (AdoptionRefusedIdentity: tasks
+// besides the init's, as when the workload forked before node-agent bound
+// it after start) is marked ForkedBeforeBind: a restart repeats it, so the
+// policy reports ExecForkedBeforeBind, not ExecBindingTerminal.
 func terminalBindingError(err error) error {
-	return adoptionRefusalReason(&sandboxpolicy.ExecBindingTerminalError{Err: err})
+	var refused *fullruntime.ErrSharedAdoptionRefused
+	forked := errors.As(err, &refused) && refused.Reason == fullruntime.AdoptionRefusedIdentity
+	return adoptionRefusalReason(&sandboxpolicy.ExecBindingTerminalError{Err: err, ForkedBeforeBind: forked})
 }
 
 // adoptionRefusalReason adds the exec reason of IG's root contract adoption

@@ -55,6 +55,11 @@ type Options struct {
 	// hook canary does not prove to run. It is called at every status write
 	// of a Ready-capable section. Nil: no report.
 	HooksUnproven func(section string) HooksUnproven
+	// PodPresent reports whether the API still lists a pod of this node by
+	// UID (an error: unknown, the pod is kept). It bounds forkRefusals: a
+	// refusal is kept only while its pod exists. Nil: no refusal is kept
+	// past its container.
+	PodPresent func(types.UID) (bool, error)
 	// ExecFence coordinates the exec restart fence (nil: none).
 	ExecFence ExecFence
 	// ExecRestartFence: the exec restart fence is active on this node
@@ -173,6 +178,15 @@ type Controller struct {
 	bindings    map[string]Binding
 	active      map[string]installed
 	withdrawals map[string]installed
+
+	// forkRefusals: the containers whose exec binding IG refused as
+	// ForkedBeforeBind, per pod, container name and policy (value: Audit).
+	// A crash-looping refused container has no binding between restarts;
+	// the record keeps its policy at ExecForkedBeforeBind meanwhile. It is
+	// dropped when that container binds without error, its policy is gone,
+	// or its pod is gone (PodPresent: a deleted pod, or a new pod of the
+	// same name, which has another UID).
+	forkRefusals map[forkRefusal]bool
 	// supersededOff holds the running containers whose tombstone skipped
 	// its fence Off step for a replacement exec plan (reconcile), until
 	// that plan commits, the step is done, or the container is gone.
@@ -1739,6 +1753,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 	complete := true
+	touched := map[forkRefusal]bool{}
 	for key, binding := range c.bindings {
 		if c.bindingRetiring(key, binding) {
 			complete = false
@@ -1865,6 +1880,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 			}
 		}
+		c.noteForkRefusals(binding, selected, backendErr, touched)
 		for uid := range failedHere {
 			failedBindings[uid]++
 		}
@@ -1924,6 +1940,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
+	c.keptForkRefusals(policies, touched, policyErrors)
 	c.refreshStrictEligibility()
 	if c.writer != nil {
 		for _, p := range policies {
@@ -3110,4 +3127,59 @@ func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool
 	}
 	b, ok := (*m)[containerID]
 	return b, ok
+}
+
+// forkRefusal is one container's exec refusal that a restart repeats
+// (Controller.forkRefusals).
+type forkRefusal struct {
+	pod       types.UID
+	container string
+	policy    types.UID
+}
+
+// noteForkRefusals records the ForkedBeforeBind refusal of binding for each
+// selected exec policy, or drops its records when the binding had no error.
+// touched collects the records this pass refreshed.
+func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, touched map[forkRefusal]bool) {
+	var terminal *ExecBindingTerminalError
+	forked := errors.As(err, &terminal) && terminal.ForkedBeforeBind
+	for _, p := range selected {
+		k := forkRefusal{pod: binding.PodUID, container: binding.ContainerName, policy: p.identity.UID}
+		touched[k] = true
+		switch {
+		case forked && p.hasExec() && c.options.PodPresent != nil:
+			if c.forkRefusals == nil {
+				c.forkRefusals = map[forkRefusal]bool{}
+			}
+			c.forkRefusals[k] = terminal.Audit
+		case err == nil:
+			delete(c.forkRefusals, k)
+		}
+	}
+}
+
+// keptForkRefusals drops the records whose policy or pod is gone and reports
+// each remaining one this pass did not refresh (its container is between
+// restarts) as its policy's ExecForkedBeforeBind failure.
+func (c *Controller) keptForkRefusals(policies []desiredPolicy, touched map[forkRefusal]bool, policyErrors map[string]error) {
+	desired := map[types.UID]bool{}
+	for _, p := range policies {
+		desired[p.identity.UID] = p.err == nil && p.hasExec() && p.spec.Mode != api.ModeOff
+	}
+	for k, audit := range c.forkRefusals {
+		if !desired[k.policy] || c.options.PodPresent == nil {
+			delete(c.forkRefusals, k)
+			continue
+		}
+		if present, err := c.options.PodPresent(k.pod); err == nil && !present {
+			delete(c.forkRefusals, k)
+			continue
+		}
+		if touched[k] {
+			continue
+		}
+		uid := string(k.policy)
+		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: audit, ForkedBeforeBind: true,
+			Err: fmt.Errorf("container %s of pod %s has no exec binding now (restarting or exited); IG refused its last binding (AdoptionIdentity)", k.container, k.pod)})
+	}
 }

@@ -8,6 +8,7 @@ import (
 	stdmaps "maps"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -546,7 +547,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// the start gate off (SetCgroupGone needs it).
 	sections.SetExecCleanupGone(execCleanupGone(filepath.Join(host.HostRoot, "sys/fs/cgroup"), fdStat, walkCgroupIDs))
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, PodPresent: s.podPresent(), ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -2447,4 +2448,20 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 		return igbackend.KernelEventStats{}, fmt.Errorf("kernel event statistics unavailable")
 	}
 	return source.KernelEventStats(ctx)
+}
+
+// podPresent is sandboxpolicy.Options.PodPresent from the pod informer of
+// this node (nil without one: no refusal is kept past its container).
+func (s *Service) podPresent() func(types.UID) (bool, error) {
+	if s.pods == nil {
+		return nil
+	}
+	lister := s.pods.Core().V1().Pods().Lister()
+	return func(uid types.UID) (bool, error) {
+		pods, err := lister.List(labels.Everything())
+		if err != nil {
+			return false, err
+		}
+		return slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.UID == uid }), nil
+	}
 }
