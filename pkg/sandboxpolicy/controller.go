@@ -110,6 +110,12 @@ type installed struct {
 	// excludes it from the other unconfirmed causes, so an interrupted
 	// switch still reports ExecModeSwitchInterrupted (R7).
 	execKeepsStrict bool
+	// execTerminal: the binding is unconfirmed only because IG will never
+	// publish its exec section again (ExecBindingTerminalError, terminalOnly),
+	// also when another section committed and confirmed (a partial commit).
+	// Status names ExecBindingTerminal only when every unconfirmed binding
+	// of the policy has it.
+	execTerminal bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
@@ -2122,7 +2128,7 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 		err = errors.Join(err, errExecWithdrawPending)
 	}
 	old.protectionUnconfirmed = err != nil
-	old.execKeepsAudit, old.execKeepsStrict = false, false
+	old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
 		if attestErr != nil && c.options.ExecFence != nil {
@@ -2274,7 +2280,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			exec.Held = true
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit, old.execKeepsStrict = false, false
+				old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 				c.active[key] = old
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
@@ -2388,6 +2394,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
 	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && (keepsStrictOnly(err) || adoptedOnly(err))
+	keptTerminal := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && terminalOnly(err)
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2395,7 +2402,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
+		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execTerminal: keptTerminal, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
 		prev := c.active[key]
 		next.execRoute, next.execRevision = prev.execRoute, prev.execRevision
 		if exec.Committed {
@@ -2427,6 +2434,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// the kept Audit route too.
 			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
 			old.execKeepsStrict = keptStrict && (!old.protectionUnconfirmed || old.execKeepsStrict)
+			old.execTerminal = keptTerminal && (!old.protectionUnconfirmed || old.execTerminal)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
 			// The gate ran (or was skipped) in this call: its outcome is
 			// kept also when the replace commits nothing.
@@ -2543,7 +2551,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			// cannot confirm the route leaves it unconfirmed.
 			if result.ProtectionUnconfirmed && hasOld {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit, old.execKeepsStrict = false, false
+				old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 				c.active[bindingKey(binding)] = old
 			}
 			if err == nil {
@@ -2555,7 +2563,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit, old.execKeepsStrict = false, false
+			old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			old.execRoute, old.execRevision = 0, ""
 			// The exec section no longer reports the route (OwnsExec): an
@@ -2589,7 +2597,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	holder, ok := c.backend.(execSections)
 	if !ok {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit, old.execKeepsStrict = false, false
+		old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 		c.active[key] = old
 		return census
 	}
@@ -2597,7 +2605,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit, old.execKeepsStrict = false, false
+			old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2677,7 +2685,7 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 		if result.ProtectionUnconfirmed {
 			if retained, ok := c.active[key]; ok {
 				retained.protectionUnconfirmed = true
-				retained.execKeepsAudit, retained.execKeepsStrict = false, false
+				retained.execKeepsAudit, retained.execKeepsStrict, retained.execTerminal = false, false, false
 				c.active[key] = retained
 			}
 		}
@@ -2709,7 +2717,7 @@ func (c *Controller) reportConfigFailure(ctx context.Context) error {
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit, old.execKeepsStrict = false, false
+		old.execKeepsAudit, old.execKeepsStrict, old.execTerminal = false, false, false
 		c.active[key] = old
 	}
 	failure := errors.Join(c.configError, c.bindingError)

@@ -692,9 +692,21 @@ the agent: it is reported as above, with the reason (it wraps
   plan, the binding's first published plan (IG freezes the route's class at
   the first publication) and the refused plan are all Audit-only (Audit mode,
   no Enforce exec rule) and IG did not refuse a Strict adoption, Ready is
-  False with reason `ExecBindingTerminal` ("exec coverage ended for this
-  container; it returns when the container restarts"). Otherwise (a Strict
-  plan, also after an Audit to Strict edit) the binding stays
+  False with reason `ExecBindingTerminal` ("exec coverage ended for N
+  running container(s) of this policy; it returns when they restart
+  (kubectl rollout restart the workload)"). Otherwise (a Strict plan, also
+  after an Audit to Strict edit) the binding is unconfirmed (the latched
+  route fails closed), and the reason is `ExecBindingTerminal` too, Ready
+  False, with the message "IG no longer accepts the exec policy of N
+  running container(s) of this policy (adoption refused or route
+  withdrawn): exec is not enforced as written, and a Strict route may fail closed
+  (over-block), until they restart (kubectl rollout restart the workload)". N counts the
+  policy's terminal containers on this node. `ExecBindingTerminal` replaces
+  `ProtectionUnconfirmed` only when every unconfirmed binding of the policy
+  is unconfirmed by its terminal exec section alone; any other unconfirmed
+  cause (another section, a pod binding, a fence error, a kept Audit or
+  Strict route, a held census, an earlier unconfirmed state of the binding
+  that nothing attested since, a root contract refusal under Strict) keeps
   `ProtectionUnconfirmed`. A refusal by IG's root contract checks
   (`AdoptionRootNotNamespaceRoot`,
   `AdoptionUserNamespaceNotHost`; see
@@ -712,26 +724,34 @@ the agent: it is reported as above, with the reason (it wraps
   strengthened is latched Strict (a live Strict binding is never weakened to
   Audit). That happens when the Strict plan came before any route of this
   agent existed, for example as the first plan after an agent restart. Such
-  a binding then reports `ProtectionUnconfirmed`, even though the current
-  plan is Audit-only. Under a Strict
-  plan the binding stays `ProtectionUnconfirmed` (IG holds the route latched
-  fail-closed while the container runs); the IG reason is in `status.error`.
-  After an agent restart both report `ProtectionUnconfirmed` (the rebind
-  below). Either way the refused container keeps its exec binding slot until
+  a binding then reports `ExecBindingTerminal` with the Strict message,
+  even though the current plan is Audit-only. Under a Strict
+  plan the binding reports `ExecBindingTerminal` with the Strict message
+  (IG holds the route latched fail-closed while the container runs); the
+  IG reason is in `status.error`. After an agent restart both report
+  `ExecBindingTerminal` with the Strict message (the rebind below). Either way the refused container keeps its exec binding slot until
   it is removed (see the slot paragraph above). If such a binding is withdrawn and selected again
   while the container lives, IG refuses the rebind
   (`ErrSharedBindingWithdrawn`) at each refresh, and the binding reports
-  `ProtectionUnconfirmed` (whatever its plan: no route of this agent vouches
-  for it). Removing a running container's exec policy does not withdraw its
+  `ExecBindingTerminal` with the Strict message (whatever its plan: no
+  route of this agent vouches for it). Removing a running container's exec policy does not withdraw its
   route at once: the route is held allow-all for `sandboxPolicyExecHoldGrace`,
   and an exec policy of the same class added back within it is an in-place
   edit (see [Exec binding hold](#exec-binding-hold)). A container whose
   hold ended keeps its exec classified Off and nothing is published for it,
-  so it reports `ExecHoldExpired` or `ExecHoldModeChange` instead. Known limit: a policy that also binds another section (privilege,
-  network, file) commits in part and reports `ProtectionUnconfirmed`, as for
-  `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
-  the container restarts (a new cgroup binds afresh); the binding is removed
-  when the container ends.
+  so it reports `ExecHoldExpired` or `ExecHoldModeChange` instead. A policy that also binds another section
+  (privilege, network, file) commits those in part; it reports
+  `ExecBindingTerminal` when they bound and are confirmed, and
+  `ProtectionUnconfirmed` when one of them is unconfirmed too. Exec cannot
+  attach to a container that is already running, so adding an exec section
+  to a running pod's policy, or re-creating a policy whose binding was
+  withdrawn, ends this way. Action: restart the workload (`kubectl rollout
+  restart` its Deployment, StatefulSet or DaemonSet). Coverage returns when
+  the container restarts (a new cgroup binds afresh); the binding is
+  removed when the container ends, and the reason clears with it. A change
+  of the exec mode between Audit and Strict on a running container already
+  needs a restart where the live switch does not apply (IG
+  `ErrSharedClassChange`, reason `ExecModeSwitchRestartRequired`).
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not

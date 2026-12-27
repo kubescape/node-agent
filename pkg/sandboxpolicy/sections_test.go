@@ -185,24 +185,32 @@ func TestSectionBackendExecCapacityReason(t *testing.T) {
 	}
 }
 
-// Known limit (review M): a terminal Audit exec binding names
-// ExecBindingTerminal only when nothing else of the policy bound. With
-// another section committed the binding is partial and stays
-// ProtectionUnconfirmed (the safe direction), also on every retry, as for
-// ExecBindingCapacityExhausted.
+// A terminal exec binding (IG refused its adoption or withdrew its route)
+// names ExecBindingTerminal, with the container count and the restart
+// action, under Audit and Strict, exec only and with another section
+// committed. Ready stays False. When another section is unconfirmed too,
+// ProtectionUnconfirmed wins (the safe direction), also on every retry.
 func TestSectionBackendExecBindingTerminalReason(t *testing.T) {
-	refused := fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: true, Err: errors.New("Audit adoption refused (AdoptionCloneRefused)")})
 	for _, tc := range []struct {
-		name      string
-		privilege *api.PrivilegeSection
-		reason    string
+		name               string
+		strict             bool
+		privilege          *api.PrivilegeSection
+		privilegeUnconfirm bool
+		reason, message    string
 	}{
-		{"exec only", nil, ExecBindingTerminal},
-		{"exec and privilege", privilegeSection(api.ActionDeny), "ProtectionUnconfirmed"},
+		{"audit exec only", false, nil, false, ExecBindingTerminal, "exec coverage ended for 1 running container(s)"},
+		{"strict exec only", true, nil, false, ExecBindingTerminal, "may fail closed (over-block)"},
+		{"audit exec and privilege", false, privilegeSection(api.ActionDeny), false, ExecBindingTerminal, "exec coverage ended for 1 running container(s)"},
+		{"strict exec and privilege", true, privilegeSection(api.ActionDeny), false, ExecBindingTerminal, "may fail closed (over-block)"},
+		{"audit exec and unconfirmed privilege", false, privilegeSection(api.ActionDeny), true, "ProtectionUnconfirmed", ""},
+		{"strict exec and unconfirmed privilege", true, privilegeSection(api.ActionDeny), true, "ProtectionUnconfirmed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, _, _ := setup(t)
-			s, err := NewSectionBackend(refusingBackend{&fakeBackend{plans: map[string]Plan{}}, refused}, &fakeBackend{plans: map[string]Plan{}}, nil)
+			refused := fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: !tc.strict, Err: errors.New("adoption refused (AdoptionIdentity)")})
+			// Strict: the latched route fails closed, unconfirmed (FullBackend).
+			exec := &fakeBackend{plans: map[string]Plan{}, fail: true, failErr: refused, protectionUnconfirmed: tc.strict}
+			s, err := NewSectionBackend(exec, &fakeBackend{plans: map[string]Plan{}, protectionUnconfirmed: tc.privilegeUnconfirm}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -210,15 +218,22 @@ func TestSectionBackendExecBindingTerminalReason(t *testing.T) {
 			withSections := policy("policy", "ns")
 			withSections.Spec.Privilege = tc.privilege
 			p := parseTypedPolicy(t, withSections)
-			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
+			mode := api.ModeAudit
+			if tc.strict {
+				mode = api.ModeEnforce
+			}
+			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Mode: mode, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
 			for i := range 3 {
 				failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled), nil)
 				if failure == nil {
 					t.Fatal("a refused exec binding must fail")
 				}
 				ready := c.report(p, failure).Status.Conditions[0]
-				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || !strings.Contains(ready.Message, tc.message) {
 					t.Fatalf("replace %d: ready %+v, want reason %s", i, ready, tc.reason)
+				}
+				if tc.reason == ExecBindingTerminal && !strings.Contains(ready.Message, "kubectl rollout restart the workload") {
+					t.Fatalf("replace %d: message %q names no action", i, ready.Message)
 				}
 			}
 		})
