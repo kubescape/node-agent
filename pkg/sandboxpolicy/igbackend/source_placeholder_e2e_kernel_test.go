@@ -129,6 +129,8 @@ func TestSourcePlaceholderE2EKernel(t *testing.T) {
 					}
 				}
 			}
+			h.writer.forget("uid-src")
+			require.NoError(t, h.refresh("after execs"))
 			h.ready("after execs", "uid-src", metav1.ConditionTrue, "", 1)
 			if n := h.decodeErrors.Load(); n != 0 {
 				h.fail("%d verdicts failed to decode", n)
