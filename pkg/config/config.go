@@ -684,7 +684,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	config.normalizeLists()
-	config.restoreExcludeLabelKeys(raw)
+	if err := config.restoreExcludeLabelKeys(raw); err != nil {
+		return Config{}, fmt.Errorf("decoding excludeLabels: %w", err)
+	}
 
 	// The default above only applies when the key is absent, not when it is set to "".
 	if httpExporter := config.Exporters.HTTPExporterConfig; httpExporter != nil && httpExporter.Method == "" {
@@ -811,13 +813,13 @@ func (raw *configJSON) Decode(data []byte, dst map[string]any) error {
 
 // restoreExcludeLabelKeys preserves the label keys written in the file while
 // using Viper's effective values and environment precedence.
-func (c *Config) restoreExcludeLabelKeys(data []byte) {
+func (c *Config) restoreExcludeLabelKeys(data []byte) error {
 	if c.ExcludeLabels == nil || len(data) == 0 {
-		return
+		return nil
 	}
 	var file map[string]any
 	if err := json.Unmarshal(data, &file); err != nil {
-		return
+		return err
 	}
 	type entry struct {
 		value    any
@@ -830,7 +832,7 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) {
 	written := map[string]entry{}
 	flat := map[string]flatEntry{}
 	baseFound := false
-	listForm := false
+	var list []any
 	for setting, value := range file {
 		prefix, suffix, hasSuffix := strings.Cut(setting, "::")
 		if !strings.EqualFold(prefix, "excludeLabels") {
@@ -838,18 +840,18 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) {
 		}
 		if hasSuffix {
 			if suffix == "" || strings.Contains(suffix, "::") {
-				return
+				return nil
 			}
 			key := strings.ToLower(suffix)
 			if _, duplicate := flat[key]; duplicate {
 				// Viper has already folded these conflicting settings.
-				return
+				return nil
 			}
 			flat[key] = flatEntry{spelling: suffix, value: value}
 			continue
 		}
 		if baseFound {
-			return
+			return nil
 		}
 		baseFound = true
 		switch values := value.(type) {
@@ -858,83 +860,109 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) {
 				written[key] = entry{value: value}
 			}
 		case []any:
-			listForm = true
+			list = values
 			for _, element := range values {
 				object, ok := element.(map[string]any)
 				if !ok {
-					return
+					return nil
 				}
 				for key, value := range object {
 					written[key] = entry{value: value, fromList: true}
 				}
 			}
 		default:
-			return
+			return nil
 		}
 	}
-	// Flattened settings win over nested entries for the same folded key.
-	for folded, item := range flat {
+	// A flattened setting shadows the same folded object key. In a list,
+	// Kubernetes keys that differ only in case are separate exclusions.
+	if list == nil {
 		for key := range written {
-			if strings.ToLower(key) == folded {
+			if _, shadowed := flat[strings.ToLower(key)]; shadowed {
 				delete(written, key)
 			}
 		}
+	}
+	for _, item := range flat {
 		written[item.spelling] = entry{value: item.value}
 	}
-	// Viper can decode either the list or the flattened entries last, losing
-	// the other keys. Resolve both through the same path as case collisions.
-	mixed := listForm && len(flat) > 0
-	needPerKey := mixed
+
+	mixed := list != nil && len(flat) > 0
 	spellings := map[string]int{}
-	listWithEnv := map[string]bool{}
-	for key, e := range written {
-		folded := strings.ToLower(key)
-		spellings[folded]++
-		needPerKey = needPerKey || spellings[folded] > 1
-		if e.fromList {
-			env, present := os.LookupEnv(strings.ToUpper("excludeLabels::" + key))
-			if present && (env != "" || viper.Get("excludeLabels::"+key) != nil) {
-				// Viper does not override keys inside a list. Preserve its
-				// result rather than adding an unexpected exclusion.
-				listWithEnv[folded] = true
-			}
-		}
-	}
-	if needPerKey {
-		// Restore the complete configuration after the temporary single-key reads.
-		defer func() { _ = viper.ReadConfig(bytes.NewReader(data)) }()
-	}
 	labels := maps.Clone(c.ExcludeLabels)
 	for key := range written {
 		folded := strings.ToLower(key)
-		if !listWithEnv[folded] {
-			delete(labels, folded)
-		}
+		spellings[folded]++
+		delete(labels, folded)
 	}
+	// Viper may decode either the list or the flattened keys last. For a
+	// list entry with an unsupported environment override, use the folded
+	// result of decoding the list alone, independent of that order.
+	var foldedList map[string][]string
 	for key, e := range written {
 		folded := strings.ToLower(key)
+		if e.fromList && hasExcludeLabelEnv(key) {
+			if foldedList == nil {
+				v, err := excludeLabelConfig(list)
+				if err != nil {
+					return err
+				}
+				if err := v.UnmarshalKey("excludeLabels", &foldedList); err != nil {
+					return err
+				}
+			}
+			// A flattened setting with that exact lowercase spelling wins.
+			if values, ok := foldedList[folded]; ok && flat[folded].spelling != folded {
+				labels[folded] = values
+			}
+			continue
+		}
+
 		values, ok := c.ExcludeLabels[folded]
-		if listWithEnv[folded] || (!ok && !mixed) {
+		if !ok && !mixed {
 			continue
 		}
 		if mixed || spellings[folded] > 1 {
-			// Decode one file key at a time through the same Viper instance so
-			// flags, overrides, environment and defaults retain their precedence.
-			one, err := json.Marshal(map[string]any{"excludeLabels": map[string]any{key: e.value}})
+			v, err := excludeLabelConfig(map[string]any{key: e.value})
 			if err != nil {
-				return
+				return err
 			}
-			if err := viper.ReadConfig(bytes.NewReader(one)); err != nil {
-				return
+			// A higher-priority parent list shadows every file key. The
+			// original unmarshal already decoded that list in full.
+			if _, object := v.Get("excludeLabels").(map[string]any); !object {
+				return nil
 			}
 			values = nil
-			if err := viper.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
-				return
+			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+				return fmt.Errorf("label %q: %w", key, err)
 			}
 		}
 		labels[key] = values
 	}
 	c.ExcludeLabels = labels
+	return nil
+}
+
+func hasExcludeLabelEnv(key string) bool {
+	path := "excludeLabels::" + key
+	value, present := os.LookupEnv(strings.ToUpper(path))
+	// Only treat an empty value as an override when Viper accepts it.
+	return present && (value != "" || viper.Get(path) == "")
+}
+
+// ReadConfig replaces the receiver's file map. Use a local copy so the
+// original parsed settings stay intact for subsequent presence checks while
+// keeping Viper's flags, environment, overrides and defaults.
+func excludeLabelConfig(value any) (*viper.Viper, error) {
+	data, err := json.Marshal(map[string]any{"excludeLabels": value})
+	if err != nil {
+		return nil, err
+	}
+	v := *viper.GetViper()
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	return &v, nil
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {

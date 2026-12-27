@@ -189,11 +189,32 @@ func TestExcludeLabelsListAndFlattened(t *testing.T) {
 		assert.Equal(t, map[string][]string{"jobName": {"env"}}, cfg.ExcludeLabels)
 		assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "nested"}))
 	})
+	t.Run("different case is a distinct list key", func(t *testing.T) {
+		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobname":["worker"]}],"excludeLabels::jobName":["worker"]}`)
+		assert.Equal(t, map[string][]string{"jobname": {"worker"}, "jobName": {"worker"}}, cfg.ExcludeLabels)
+	})
 	t.Run("list override remains unsupported", func(t *testing.T) {
 		t.Setenv("EXCLUDELABELS::JOBNAME", "env")
 		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobName":["file"]}],"excludeLabels::shardIndex":["flat"]}`)
-		assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "file"}))
-		assert.True(t, cfg.IgnoreContainer("default", "web", map[string]string{"shardIndex": "flat"}))
+		assert.Equal(t, map[string][]string{"jobname": {"file"}, "shardIndex": {"flat"}}, cfg.ExcludeLabels)
+	})
+	t.Run("explicit list replaces the file", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		viper.Set("excludeLabels", []any{map[string]any{"jobname": []string{"override"}}})
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"excludeLabels":[{"jobname":["file"]}],"excludeLabels::shardindex":["flat"]}`), 0600))
+		cfg, err := LoadConfig(dir)
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]string{"jobname": {"override"}}, cfg.ExcludeLabels)
+	})
+	t.Run("invalid list value", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"excludeLabels":[{"jobName":[{"bad":"value"}]}],"excludeLabels::shardIndex":["flat"]}`), 0600))
+		_, err := LoadConfig(dir)
+		require.Error(t, err)
 	})
 }
 
@@ -209,4 +230,28 @@ func TestExcludeLabelsListAllowedEmptyEnvironment(t *testing.T) {
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
 	assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "file"}))
+}
+
+// Mixed decoding can drop either half. Exercise both starting maps without
+// depending on Go's map iteration order.
+func TestExcludeLabelsRecoveryPreservesParsedConfig(t *testing.T) {
+	t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+	data := []byte(`{"excludeLabels":[{"jobName":["file"]}],"excludeLabels::shardIndex":["flat"]}`)
+	for name, decoded := range map[string]map[string][]string{
+		"list last": {"jobname": {"file"}},
+		"flat last": {"shardindex": {"flat"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			viper.SetOptions(viper.KeyDelimiter("::"))
+			viper.SetConfigType("json")
+			viper.AutomaticEnv()
+			require.NoError(t, viper.MergeConfigMap(map[string]any{"additionalSetting": "kept"}))
+			cfg := Config{ExcludeLabels: decoded}
+			require.NoError(t, cfg.restoreExcludeLabelKeys(data))
+			assert.Equal(t, map[string][]string{"jobname": {"file"}, "shardIndex": {"flat"}}, cfg.ExcludeLabels)
+			assert.True(t, viper.InConfig("additionalSetting"), "later presence checks must see the original parsed map")
+		})
+	}
 }
