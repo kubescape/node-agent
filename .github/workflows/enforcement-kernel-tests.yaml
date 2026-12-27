@@ -62,6 +62,22 @@ jobs:
         id: build
         run: scripts/kernel-tests/build.sh "$KERNEL_TEST_DIR" ci
 
+      - name: DIAG boot the VM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set +e
+          ls -l /proc/self/fd/ ; nproc; free -m; qemu-system-x86_64 --version; ls -l /dev/kvm; id
+          V="$(go env GOPATH)/bin/vimto"; K="${{ matrix.image }}"
+          echo "== a: sudo, inherited stdin"; time timeout -v 90 sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$V" -kernel "$K" -memory 4096M exec -- /bin/echo vm-up-a; echo rc=$?
+          echo "== b: sudo, /dev/null"; time timeout -v 90 sudo --preserve-env=CI,VIMTO_DISABLE_KVM PATH="$PATH" "$V" -kernel "$K" -memory 4096M exec -- /bin/echo vm-up-b </dev/null; echo rc=$?
+          echo "== c: no sudo, default memory"; time timeout -v 90 "$V" -kernel "$K" exec -- /bin/echo vm-up-c; echo rc=$?
+          echo "== d: sudo, default memory"; time timeout -v 90 sudo PATH="$PATH" "$V" -kernel "$K" exec -- /bin/echo vm-up-d; echo rc=$?
+          echo "== e: raw qemu console"; sudo find /root/.cache/vimto -maxdepth 3 | head;
+          kimg=$(sudo find /root/.cache/vimto -name 'vmlinuz*' -o -name bzImage | head -1); echo "kernel: $kimg"
+          [ -n "$kimg" ] && sudo timeout -v 60 qemu-system-x86_64 -enable-kvm -nodefaults -display none -cpu max -m 512M -serial stdio -kernel "$kimg" -append "console=ttyS0 earlyprintk=serial panic=-1" -no-reboot | tail -40
+          true
+
       # One VM per suite; each suite runs even when an earlier suite failed.
       # CI is passed in: a test whose fixture is missing then fails instead
       # of skipping (skipOrFail). The tests that the VM cannot run are
