@@ -187,13 +187,16 @@ fresh `serve` pod more than the free slots: the profile's `Bindings` (32 in
 the product) after a node-agent refusal, `Bindings - 1` while an IG refusal
 holds its slot. It records each container's last exec `Replace` error. While
 the refused pod runs, every fresh pod but one must be protected, and exactly
-one must be refused with `ErrSharedBindingCapacity` (no other error). After
+one must be refused with `ErrSharedBindingCapacity` (no other error), and
+each refresh must report Ready False. After
 the refused pod is removed, every fresh pod must bind and be protected after
 an IG refusal (its slot was released), and still all but one after a
-node-agent refusal (it held no slot). So the test fails if an IG refusal's
+node-agent refusal (it held no slot). After an IG refusal, recovery also
+requires a refresh that returns no error. So the test fails if an IG refusal's
 slot is freed while the pod runs, if it is not freed within 120 s of the
-removal, or if a node-agent refusal takes a slot. The run creates 33 fresh
-pods.
+removal, or if a node-agent refusal takes a slot. With 32 slots, a run
+creates 32 fresh pods after an IG refusal (31 free slots and one more) and 33
+after a node-agent refusal (32 and one more).
 
 ### Slot recycle (`TestExecSlotRecycleE2EKernel`)
 

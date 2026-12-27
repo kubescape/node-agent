@@ -297,10 +297,14 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	// the fresh pods fill every other slot and exactly one is left out.
 	withRefused := append([]sandboxpolicy.Binding{refused}, fresh...)
 	for i := 1; i <= 3; i++ {
-		// Ready may name the capacity refusal of the pod left out.
+		// Ready may name the capacity refusal of the pod left out, but it
+		// must stay False while a pod is refused.
 		err := refresh(withRefused...)
-		ready, _ := writer.ready("uid-e2e")
+		ready, ok := writer.ready("uid-e2e")
 		t.Logf("READY refused+%d fresh %d: refresh err=%.300v | Ready=%s reason=%s status.error=%.300q", len(fresh), i, err, ready.Status, ready.Reason, writer.statusError("uid-e2e"))
+		if !ok || ready.Status != metav1.ConditionFalse {
+			fail("refused+%d fresh %d: Ready %s (present %v), want False", len(fresh), i, ready.Status, ok)
+		}
 	}
 	if capacity, other := capacityRefused("alive"); capacity != 1 || other != 0 {
 		fail("%d fresh pods refused for capacity and %d for another reason while the refused container runs, want 1 and 0 (%d free slots)", capacity, other, free)
@@ -321,12 +325,16 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	t.Logf("remove refused %s: %v %s", refused.PodName, err, strings.TrimSpace(string(out)))
 	require.NoError(t, err, "the refused pod must be removed before recovery is tested")
 	released := false
+	var lastErr error
 	for i := 0; i < 24; i++ {
 		err := refresh(fresh...)
+		lastErr = err
 		ready, _ := writer.ready("uid-e2e")
 		state := health()
 		capacity, other := capacityRefused(fmt.Sprintf("t=%ds after removal", i*5))
-		if !strings.Contains(state, marker) && other == 0 && capacity == len(fresh)-wantBound {
+		// After an IG refusal, recovery also needs a clean refresh: the
+		// recorder sees only Replace, not a withdrawal cleanup error.
+		if !strings.Contains(state, marker) && other == 0 && capacity == len(fresh)-wantBound && (!igRefusal || err == nil) {
 			t.Logf("SLOT settled after removal (%ds): Ready=%s reason=%s node %s", i*5, ready.Status, ready.Reason, state)
 			released = true
 			break
@@ -335,7 +343,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		time.Sleep(5 * time.Second)
 	}
 	if !released {
-		fail("fresh pods not bound as expected (or the refused slot still listed) 120 s after removal: %s", health())
+		fail("fresh pods not bound as expected, the refused slot still listed, or (IG refusal) refresh still failing 120 s after removal: refresh err=%.300v; %s", lastErr, health())
 	}
 	if capacity, other := capacityRefused("after removal"); capacity != len(fresh)-wantBound || other != 0 {
 		fail("%d fresh pods refused for capacity and %d for another reason after removal, want %d and 0", capacity, other, len(fresh)-wantBound)
