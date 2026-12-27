@@ -817,6 +817,18 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) error {
 	if c.ExcludeLabels == nil || len(data) == 0 {
 		return nil
 	}
+	// A replacement list supplies both keys and values. If the effective
+	// setting stays a list even with an object in the file, the original
+	// unmarshal already decoded the entire override. Never rename its keys.
+	if _, object := viper.Get("excludeLabels").(map[string]any); !object {
+		v, err := excludeLabelConfig(map[string]any{})
+		if err != nil {
+			return err
+		}
+		if _, object := v.Get("excludeLabels").(map[string]any); !object {
+			return nil
+		}
+	}
 	var file map[string]any
 	if err := json.Unmarshal(data, &file); err != nil {
 		return err
@@ -926,11 +938,6 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) error {
 			v, err := excludeLabelConfig(map[string]any{key: e.value})
 			if err != nil {
 				return err
-			}
-			// A higher-priority parent list shadows every file key. The
-			// original unmarshal already decoded that list in full.
-			if _, object := v.Get("excludeLabels").(map[string]any); !object {
-				return nil
 			}
 			values = nil
 			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {

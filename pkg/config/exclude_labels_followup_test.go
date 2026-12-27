@@ -199,14 +199,23 @@ func TestExcludeLabelsListAndFlattened(t *testing.T) {
 		assert.Equal(t, map[string][]string{"jobname": {"file"}, "shardIndex": {"flat"}}, cfg.ExcludeLabels)
 	})
 	t.Run("explicit list replaces the file", func(t *testing.T) {
-		viper.Reset()
-		t.Cleanup(viper.Reset)
-		viper.Set("excludeLabels", []any{map[string]any{"jobname": []string{"override"}}})
-		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"excludeLabels":[{"jobname":["file"]}],"excludeLabels::shardindex":["flat"]}`), 0600))
-		cfg, err := LoadConfig(dir)
-		require.NoError(t, err)
-		assert.Equal(t, map[string][]string{"jobname": {"override"}}, cfg.ExcludeLabels)
+		for name, file := range map[string]string{
+			"mixed":  `{"excludeLabels":[{"jobname":["file"]}],"excludeLabels::shardindex":["flat"]}`,
+			"list":   `{"excludeLabels":[{"jobName":["file"]}]}`,
+			"object": `{"excludeLabels":{"jobName":["file"]}}`,
+			"flat":   `{"excludeLabels::jobName":["file"]}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				viper.Set("excludeLabels", []any{map[string]any{"jobname": []string{"override"}}})
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(file), 0600))
+				cfg, err := LoadConfig(dir)
+				require.NoError(t, err)
+				assert.Equal(t, map[string][]string{"jobname": {"override"}}, cfg.ExcludeLabels)
+			})
+		}
 	})
 	t.Run("invalid list value", func(t *testing.T) {
 		viper.Reset()
