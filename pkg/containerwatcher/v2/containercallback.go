@@ -424,11 +424,17 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 	if removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
-		// the synchronous collection callback.
+		// the synchronous collection callback. Defer the EOL before that:
+		// once the guard declines, an unbind can be handled at any time.
+		cw.bindingMu.Lock()
+		cw.deferEOLLocked(k8sPodID, container)
+		cw.bindingMu.Unlock()
 		if !removeIfUnbound(k8sPodID, remove) {
 			cw.bindingMu.Lock()
-			cw.ruleManagedPods.Add(k8sPodID)
-			cw.deferEOLLocked(k8sPodID, container)
+			// An unbind that already took the EOL removes the container.
+			if _, deferred := cw.deferredEOL[k8sPodID][container]; deferred {
+				cw.ruleManagedPods.Add(k8sPodID)
+			}
 			cw.bindingMu.Unlock()
 		}
 		return

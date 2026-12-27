@@ -11,6 +11,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	rbcache "github.com/kubescape/node-agent/pkg/rulebindingmanager/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecreator"
+	rulemanagertypesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +22,18 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
+
+type waitingRuleCreator struct {
+	rulecreator.RuleCreatorMock
+	wait func()
+}
+
+func (c *waitingRuleCreator) CreateRuleByID(id string) rulemanagertypesv1.Rule {
+	if c.wait != nil {
+		c.wait()
+	}
+	return c.RuleCreatorMock.CreateRuleByID(id)
+}
 
 // The filter file, the binding cache, the notification loop and the CRI
 // discovery are real. Only the API server and the container runtime are fake.
@@ -35,6 +48,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		exclude, include        func()
 		bindUnnoticed           func()
 		bindUnknown             func()
+		bindElsewhere           func(wait func())
+		settle                  func()
 		current                 func() *containercollection.Container
 		requireGone, requireOut func(string)
 	}
@@ -50,7 +65,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		require.NoError(t, err)
 		notifications := make(chan rulebindingmanager.RuleBindingNotify, 8)
 		cw.ruleBindingPodNotify = &notifications
-		cache := rbcache.NewCache(cw.cfg, cw.k8sClient, &rulecreator.RuleCreatorMock{})
+		creator := &waitingRuleCreator{}
+		cache := rbcache.NewCache(cw.cfg, cw.k8sClient, creator)
 		cache.AddNotifier(&notifications)
 		done := make(chan struct{})
 		go func() { defer close(done); cw.startRunningContainers() }()
@@ -82,7 +98,7 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			cw.removeExcludedNamespaceContainers()
 			require.NoError(t, cw.reconcileNamespaceFilter(t.Context(), previous, cw.runningContainersForNamespace))
 		}
-		f := fixture{T: t, cw: cw, current: current}
+		f := fixture{T: t, cw: cw, current: current, settle: settle}
 		f.startBind = func() { cache.AddHandler(t.Context(), binding) }
 		f.bind = func() {
 			t.Helper()
@@ -124,6 +140,15 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			changed.ResourceVersion, changed.Labels = "2", map[string]string{"changed": "yes"}
 			cache.ModifyHandler(t.Context(), changed)
 			require.Equal(t, 2, lookups, "the binding and then the pod must have been evaluated")
+		}
+		// The cache keeps the old match until it has evaluated the update. The
+		// fake API server cannot block here: it handles one request at a time.
+		f.bindElsewhere = func(wait func()) {
+			t.Helper()
+			creator.wait = wait
+			elsewhere := binding.DeepCopy()
+			require.NoError(t, unstructured.SetNestedStringMap(elsewhere.Object, map[string]string{"team": "other"}, "spec", "namespaceSelector", "matchLabels"))
+			cache.AddHandler(t.Context(), elsewhere)
 		}
 		f.startUnbind = func() { cache.DeleteHandler(t.Context(), binding) }
 		f.endUnbind = func() {
@@ -209,6 +234,11 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.Logf("bound, notification dropped: monitored=%t", f.current() != nil)
 		restored(f)
 	}
+	remembered := func(f fixture, id string) bool {
+		f.cw.admissionMu.Lock()
+		defer f.cw.admissionMu.Unlock()
+		return f.cw.removedAfterEOL.Contains(id)
+	}
 	// These cases wait for the interval at which the watcher asks the cache.
 	t.Run("finished_then_binding_lost_after_inclusion", func(t *testing.T) {
 		t.Parallel()
@@ -229,13 +259,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.bindUnnoticed()
 		repaired(f)
 		require.False(t, f.cw.ruleManagedPods.Contains("default/other"), "no binding selects this pod")
-		remembered := func(id string) bool {
-			f.cw.admissionMu.Lock()
-			defer f.cw.admissionMu.Unlock()
-			return f.cw.removedAfterEOL.Contains(id)
-		}
-		require.Eventually(t, func() bool { return !remembered("exited") }, 5*time.Second, time.Millisecond, "a container that no longer runs must not be looked up for ever")
-		require.True(t, remembered("other"))
+		require.Eventually(t, func() bool { return !remembered(f, "exited") }, 5*time.Second, time.Millisecond, "a container that no longer runs must not be looked up for ever")
+		require.True(t, remembered(f, "other"))
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
 	})
@@ -259,6 +284,42 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
 		require.Nil(t, f.cw.containerCollection.GetContainer("sibling"))
+	})
+	t.Run("finished_then_binding_lost_and_pod_replaced", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		f.bindUnnoticed()
+		// The cache has not seen this replacement yet.
+		pods := f.cw.k8sClient.GetKubernetesClient().CoreV1().Pods("default")
+		pod, err := pods.Get(t.Context(), "web", metav1.GetOptions{})
+		require.NoError(t, err)
+		pod.UID, pod.Status.ContainerStatuses[0].ContainerID = "successor", "containerd://successor"
+		_, err = pods.Update(t.Context(), pod, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return !remembered(f, "current") || f.cw.containerCollection.GetContainer("successor") != nil
+		}, 15*time.Second, 10*time.Millisecond)
+		f.settle()
+		assert.Never(t, func() bool { return f.cw.containerCollection.GetContainer("successor") != nil }, 100*time.Millisecond, time.Millisecond, "the binding of the old pod must not admit its successor")
+		t.Logf("pod replaced: successor monitored=%t", f.cw.containerCollection.GetContainer("successor") != nil)
+	})
+	t.Run("finished_then_unbound_while_restoring", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		f.bindUnnoticed()
+		release, evaluated := make(chan struct{}), make(chan struct{})
+		go func() { defer close(evaluated); f.bindElsewhere(func() { <-release }) }()
+		repaired(f)
+		close(release)
+		<-evaluated
+		f.endUnbind()
+		f.requireGone("the update of the binding must release the restored container")
 	})
 	t.Run("finished_then_binding_unknown", func(t *testing.T) {
 		t.Parallel()
@@ -351,6 +412,47 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.endUnbind()
 		f.exclude()
 		reincluded(f)
+	})
+	t.Run("unbound_after_the_cache_kept_it", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.bindUnnoticed()
+		f.settle()
+		f.cw.bindingMu.Lock()
+		guard := f.cw.removeIfUnbound
+		f.cw.removeIfUnbound = func(id string, remove func()) bool {
+			removed := guard(id, remove)
+			assert.False(t, removed, "the cache has a binding")
+			// The pod becomes rule-managed and is unbound before the caller
+			// can react to that answer.
+			f.cw.ruleManagedPods.Add(id)
+			f.startUnbind()
+			assert.Eventually(t, func() bool { return !f.cw.ruleManagedPods.Contains(id) }, 5*time.Second, time.Millisecond)
+			return removed
+		}
+		f.cw.bindingMu.Unlock()
+		f.cw.unregisterContainer(f.current())
+		f.settle()
+		f.requireGone("the unbind must release the finished container")
+	})
+	t.Run("terminating_while_restoring", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		f.cw.k8sClient.GetKubernetesClient().(*fake.Clientset).PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web", UID: "pod", DeletionTimestamp: &metav1.Time{Time: time.Now()}},
+				Spec:       corev1.PodSpec{NodeName: "node"},
+				Status:     corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://current", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
+			}, nil
+		})
+		f.cw.ruleManagedPods.Add("default/web")
+		require.NoError(t, f.cw.restoreBoundPod(t.Context(), boundPod{namespace: "default", name: "web"}))
+		require.Nil(t, f.current())
+		t.Logf("not restored: end of profiling remembered=%t", remembered(f, "current"))
+		require.True(t, remembered(f, "current"), "the container still runs")
 	})
 	stillProfiling := func(f fixture) {
 		f.Helper()

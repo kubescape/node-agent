@@ -32,10 +32,10 @@ type rebindRuntime struct {
 	runtimeapi.UnimplementedRuntimeServiceServer
 }
 
-func (*rebindRuntime) ContainerStatus(context.Context, *runtimeapi.ContainerStatusRequest) (*runtimeapi.ContainerStatusResponse, error) {
+func (*rebindRuntime) ContainerStatus(_ context.Context, r *runtimeapi.ContainerStatusRequest) (*runtimeapi.ContainerStatusResponse, error) {
 	return &runtimeapi.ContainerStatusResponse{
 		Status: &runtimeapi.ContainerStatus{
-			Id: "current", State: runtimeapi.ContainerState_CONTAINER_RUNNING,
+			Id: r.ContainerId, State: runtimeapi.ContainerState_CONTAINER_RUNNING,
 			Metadata: &runtimeapi.ContainerMetadata{Name: "app"}, Image: &runtimeapi.ImageSpec{Image: "image"}, ImageRef: "image@sha256:abc",
 		},
 		Info: map[string]string{"info": fmt.Sprintf(`{"pid":%d}`, os.Getpid())},

@@ -3,6 +3,7 @@ package containerwatcher
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 
 const bindingResyncInterval = 5 * time.Second
 
-// An empty uid means whichever pod has this name now.
+// An empty uid means the pod with this name that still runs a finished container.
 type boundPod struct {
 	namespace, name string
 	uid             types.UID
@@ -87,14 +88,8 @@ func (cw *ContainerWatcher) forgetEOL(ids map[string]struct{}) {
 	}
 }
 
-// A binding can arrive after EOL removed the collection entry. Avoid a
-// runtime lookup for pods already monitored or without running containers.
-func (cw *ContainerWatcher) missingRunningContainer(pod *corev1.Pod) bool {
-	if pod.Spec.NodeName != cw.cfg.NodeName || pod.DeletionTimestamp != nil || cw.cfg.IgnoreContainer(pod.Namespace, pod.Name, pod.Labels) {
-		return false
-	}
-	cw.admissionMu.Lock()
-	defer cw.admissionMu.Unlock()
+func runningContainerIDs(pod *corev1.Pod) []string {
+	var ids []string
 	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses} {
 		for _, status := range statuses {
 			if status.State.Running == nil || status.ContainerID == "" {
@@ -104,12 +99,23 @@ func (cw *ContainerWatcher) missingRunningContainer(pod *corev1.Pod) bool {
 			if _, raw, ok := strings.Cut(id, "://"); ok {
 				id = raw
 			}
-			if cw.containerCollection.GetContainer(id) == nil {
-				return true
-			}
+			ids = append(ids, id)
 		}
 	}
-	return false
+	return ids
+}
+
+// A binding can arrive after EOL removed the collection entry. Avoid a
+// runtime lookup for pods already monitored or without running containers.
+func (cw *ContainerWatcher) missingRunningContainer(pod *corev1.Pod) bool {
+	if pod.Spec.NodeName != cw.cfg.NodeName || pod.DeletionTimestamp != nil || cw.cfg.IgnoreContainer(pod.Namespace, pod.Name, pod.Labels) {
+		return false
+	}
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	return slices.ContainsFunc(runningContainerIDs(pod), func(id string) bool {
+		return cw.containerCollection.GetContainer(id) == nil
+	})
 }
 
 // Keep Kubernetes and runtime I/O off the notification loop. Retries are
@@ -137,7 +143,7 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, namespaceFilterDiscoveryTimeout)
 	defer cancel()
-	// Taken before the lookups, which then tell which of these are gone.
+	// Taken before the lookup, which then tells which of these are gone.
 	gone := cw.finishedContainers(key)
 	pod, err := cw.k8sClient.GetKubernetesClient().CoreV1().Pods(key.namespace).Get(ctx, key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -147,11 +153,17 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	if err != nil {
 		return err
 	}
-	if key.uid != "" && pod.UID != key.uid || cw.cfg.IgnoreContainer(pod.Namespace, pod.Name, pod.Labels) {
-		return nil
+	finished := false
+	for _, id := range runningContainerIDs(pod) {
+		if _, ok := gone[id]; ok {
+			finished = true
+			delete(gone, id)
+		}
 	}
-	if !cw.missingRunningContainer(pod) {
-		cw.forgetEOL(gone)
+	cw.forgetEOL(gone)
+	// Without a uid, a finished container that still runs identifies the pod.
+	// The cache can still hold the binding of a replaced pod with this name.
+	if key.uid == "" && !finished || key.uid != "" && pod.UID != key.uid || !cw.missingRunningContainer(pod) {
 		return nil
 	}
 	client, closeClient, err := cw.discoveryRuntime(ctx)
@@ -168,7 +180,6 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 			return nil
 		}
 		c := &containers[i]
-		delete(gone, c.Runtime.ContainerID)
 		if cw.admitRunningContainer(c) {
 			// Discovery can beat the runtime add for a new container. Only
 			// re-arm cleanup when this exact runtime ID already reached EOL.
@@ -176,9 +187,6 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 		} else if cw.containerCollection.GetContainer(c.Runtime.ContainerID) == nil {
 			return fmt.Errorf("could not restore container %s", c.Runtime.ContainerID)
 		}
-	}
-	if err == nil {
-		cw.forgetEOL(gone)
 	}
 	return err
 }
