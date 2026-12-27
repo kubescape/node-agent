@@ -1486,10 +1486,30 @@ func (i *sharedInstance) TerminalCheck(ctx context.Context) (explained, other er
 	mine.RoutePublished, mine.Generation = status.RoutePublished, status.Generation
 	rest.Removed, rest.RoutePublished, rest.WithdrawPending, rest.Adoption = false, true, false, nil
 	rest.Generation = max(committed, 1)
-	if errors.As(status.Fault, new(*fullruntime.ErrSharedAdoptionRefused)) || errors.Is(status.Fault, fullruntime.ErrSharedBindingWithdrawn) {
+	if status.Fault != nil && refusalOnly(status.Fault) {
 		mine.Fault, rest.Fault = status.Fault, nil
 	}
 	return mine.Protected(committed), errors.Join(i.engine.nodeReady(), fault, rest.Protected(rest.Generation), ctx.Err())
+}
+
+// refusalOnly reports whether every cause in err is IG's adoption refusal
+// or its withdrawal: each branch of a multi-%w wrap must reach one, and any
+// other leaf (a route read error) is not explained by the refusal.
+func refusalOnly(err error) bool {
+	if err == fullruntime.ErrSharedBindingWithdrawn {
+		return true
+	}
+	if _, ok := err.(*fullruntime.ErrSharedAdoptionRefused); ok {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		inner := u.Unwrap()
+		return len(inner) != 0 && !slices.ContainsFunc(inner, func(e error) bool { return !refusalOnly(e) })
+	case interface{ Unwrap() error }:
+		return u.Unwrap() != nil && refusalOnly(u.Unwrap())
+	}
+	return false
 }
 
 // attestFenceGeneration observes the same native receipt used by Check.

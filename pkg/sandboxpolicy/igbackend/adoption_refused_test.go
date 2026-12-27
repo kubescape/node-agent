@@ -391,14 +391,22 @@ func TestSharedStrictTerminalHealthIsTheRefusal(t *testing.T) {
 		ready   error
 		fault   func(refused error) error
 		outside string
+		// unread: IG could not read the route back (not published, no
+		// generation).
+		unread bool
 	}{
 		{"refusal only", nil, func(refused error) error {
 			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
-		}, ""},
+		}, "", false},
 		{"node not ready", errors.New("shared node not ready"), func(refused error) error {
 			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
-		}, "shared node not ready"},
-		{"other fault", nil, func(error) error { return errors.New("receipt lost") }, "receipt lost"},
+		}, "shared node not ready", false},
+		{"other fault", nil, func(error) error { return errors.New("receipt lost") }, "receipt lost", false},
+		// Two causes in one Fault (IG's unconfirmedFirstRoute): the route
+		// read error is not the refusal's, so the route state is unknown.
+		{"refusal and route read error", nil, func(refused error) error {
+			return fmt.Errorf("route slot 1 unknown after a failed first publication (%w): %w", refused, errors.New("route read failed"))
+		}, "route read failed", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newProductFixture(t)
@@ -406,7 +414,7 @@ func TestSharedStrictTerminalHealthIsTheRefusal(t *testing.T) {
 			refused := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19, Err: errors.New("pass 1 found tasks that are not the init's")}
 			f.node.onBind = func(s *fakeSharedSession) {
 				s.status = func(st *fullruntime.SharedBindingStatus) {
-					st.Attached, st.RoutePublished, st.Generation = true, true, 1
+					st.Attached, st.RoutePublished, st.Generation = true, !tc.unread, map[bool]uint64{false: 1, true: 0}[tc.unread]
 					st.Adoption = &fullruntime.SharedAdoptionStatus{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19}
 					st.Fault = tc.fault(refused)
 				}
@@ -452,5 +460,27 @@ func TestSharedAuditTerminalProtocolFaultStaysBeside(t *testing.T) {
 				t.Fatalf("result %+v, causes outside the terminal error %q (protocol fault %v)", r, out, fault)
 			}
 		})
+	}
+}
+
+// refusalOnly: every branch must reach the refusal or the withdrawal.
+func TestRefusalOnly(t *testing.T) {
+	refused := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionRefusedIdentity}
+	other := errors.New("route read failed")
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"refusal":            {refused, true},
+		"wrapped refusal":    {fmt.Errorf("slot 1: %w", refused), true},
+		"wrapped withdrawal": {fmt.Errorf("slot 1: %w", fullruntime.ErrSharedBindingWithdrawn), true},
+		"both":               {fmt.Errorf("(%w): %w", refused, fullruntime.ErrSharedBindingWithdrawn), true},
+		"refusal and other":  {fmt.Errorf("(%w): %w", refused, other), false},
+		"joined other":       {errors.Join(refused, other), false},
+		"other":              {other, false},
+	} {
+		if got := refusalOnly(tc.err); got != tc.want {
+			t.Errorf("%s: refusalOnly %v, want %v", name, got, tc.want)
+		}
 	}
 }
