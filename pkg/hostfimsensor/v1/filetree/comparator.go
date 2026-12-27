@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -367,15 +368,17 @@ func (tc *TreeComparator) populateEventMetadata(event *fimtypes.FimEventImpl, no
 	event.Gid = node.Gid
 	event.Mode = node.Mode
 
-	// Try to get file hash for files
-	if !node.IsDir {
-		event.FileHash = tc.calculateFileHash(node.Path)
+	// Only a regular file has content to hash. Opening a pipe can block the scan.
+	if os.FileMode(node.Mode).IsRegular() {
+		event.FileHash = tc.calculateFileHash(node)
 	}
 }
 
 // calculateFileHash calculates SHA256 hash of a file
-func (tc *TreeComparator) calculateFileHash(filePath string) string {
-	file, err := os.Open(filePath)
+func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
+	filePath := node.Path
+	// the file can have become a pipe after the scan
+	file, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		logger.L().Debug("Could not open file for hashing",
 			helpers.String("path", filePath),
@@ -383,6 +386,17 @@ func (tc *TreeComparator) calculateFileHash(filePath string) string {
 		return ""
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	// or a symlink, or another file. A new file can have the inode of the deleted one.
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Ino != node.Inode || uint64(stat.Dev) != node.Device) {
+		return ""
+	}
+	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+		return ""
+	}
 
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {

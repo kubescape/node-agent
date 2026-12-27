@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
+	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -666,13 +667,14 @@ func (p *NetworkPlan) deepCopy() *NetworkPlan {
 		return nil
 	}
 	out := *p
-	e := &out.Egress.Policy.Egress
-	e.DefaultOrigin = clonePtr(e.DefaultOrigin)
-	e.Rules = slices.Clone(e.Rules)
-	for i := range e.Rules {
-		r := &e.Rules[i]
-		r.Origin = clonePtr(r.Origin)
-		r.CIDRs, r.Except, r.Ports = slices.Clone(r.CIDRs), slices.Clone(r.Except), slices.Clone(r.Ports)
+	for _, e := range []*netpolicy.Section{&out.Egress.Policy.Egress, &out.Egress.Policy.Listen} {
+		e.DefaultOrigin = clonePtr(e.DefaultOrigin)
+		e.Rules = slices.Clone(e.Rules)
+		for i := range e.Rules {
+			r := &e.Rules[i]
+			r.Origin = clonePtr(r.Origin)
+			r.CIDRs, r.Except, r.Ports = slices.Clone(r.CIDRs), slices.Clone(r.Except), slices.Clone(r.Ports)
+		}
 	}
 	out.Report.Degraded = slices.Clone(out.Report.Degraded)
 	out.Report.NotEnforced = slices.Clone(out.Report.NotEnforced)
@@ -741,8 +743,8 @@ func clonePtr[T any](v *T) *T {
 // p.spec is the spec after expandIdentity, which removes the identity
 // section (s.Identity is always nil here): whether it had one, recorded
 // before the removal, and what it requested are in p.identityStatus. An
-// identity section counts even when it expands to nothing (a deny default
-// only), so an enforce policy with identity, alone or next to http, is
+// identity section counts even when it expands to nothing (an allow default
+// with no rules), so an enforce policy with identity, alone or next to http, is
 // Strict; with no section a pod mark holds, the gate refuses its pod (D1).
 func (p desiredPolicy) gateStrict() bool {
 	s := p.spec

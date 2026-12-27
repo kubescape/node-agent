@@ -81,7 +81,11 @@ static __always_inline struct qstr get_d_name_from_dentry(struct dentry *dentry)
 	return BPF_CORE_READ(dentry, d_name);
 }
 
-static __always_inline void *get_path_str(struct path *path)
+/* Share the unrolled walk across the fd, relative path and executable
+ * lookups. Inlining all three can cause JIT compilation to fail
+ * with constant blinding enabled (bpf_jit_harden=2).
+ */
+static __noinline void *get_path_str(struct path *path)
 {
 	struct path f_path;
 	bpf_probe_read(&f_path, sizeof(struct path), path);

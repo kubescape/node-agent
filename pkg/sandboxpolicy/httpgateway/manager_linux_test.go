@@ -71,6 +71,9 @@ func newManagerEnv(t *testing.T) *managerEnv {
 	e.env.mu.Unlock()
 	e.mu.Unlock()
 	e.socket = filepath.Join(shortTempDir(t), "lookup.sock")
+	// The first TempDir call registers the removal of the directory. Call it here, so that
+	// the manager, which writes the handoff file there, stops before the removal.
+	t.TempDir()
 	// Before the environment's cleanup (cleanups run last first): a test
 	// that fails while the manager runs must not leave its loops running.
 	t.Cleanup(func() {

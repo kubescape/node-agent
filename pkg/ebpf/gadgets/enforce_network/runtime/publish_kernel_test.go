@@ -7,7 +7,6 @@ package runtime
 
 import (
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,6 +58,9 @@ func TestMissingPublicationDenies(t *testing.T) {
 	}
 	// Loopback is allowed by the policy; with no publication it is denied.
 	f.expect(t, f.id, "tcp4", "127.0.0.1", 9, "EPERM")
+	// Listen too: the policy allows serving (no listen section).
+	f.expect(t, f.id, "tcp4-listen", "127.0.0.1", 18100, "EPERM")
+	f.expect(t, f.id, "udp4-bind", "127.0.0.1", 18100, "EPERM")
 	after, err := f.bindings.Counters(1)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +105,7 @@ print(" ".join("%s=%d" % kv for kv in sorted(counts.items())))
 `
 	done := make(chan string, 1)
 	go func() {
-		out, err := exec.CommandContext(f.ctx, "docker", "exec", f.id, "python3", "-c", loop).CombinedOutput()
+		out, err := f.exec(f.id, "python3", "-c", loop).CombinedOutput()
 		done <- fmt.Sprintf("%s %v", strings.TrimSpace(string(out)), err)
 	}()
 	// A replaced buffer stays in quarantine before the next publication of

@@ -17,6 +17,7 @@ import (
 type FIMManager struct {
 	cfg           config.Config
 	sensor        hostfimsensor.HostFimSensor
+	newFallback   func() (hostfimsensor.HostFimSensor, error) // nil without a fallback
 	exporter      exporters.Exporter
 	clusterName   string
 	nodeName      string
@@ -58,11 +59,31 @@ func NewFIMManager(cfg config.Config, clusterName string, exporter exporters.Exp
 		PeriodicConfig: cfg.FIM.PeriodicConfig,
 	}
 
-	sensor, err := hostfimsensor.NewHostFimSensorWithBackend(
-		hostRoot, // host root path mount
-		hostFimConfig,
-		exporter,
-	)
+	newSensor := func(backend hostfimsensor.FimBackendType) (hostfimsensor.HostFimSensor, error) {
+		sensorConfig := hostFimConfig
+		sensorConfig.BackendConfig.BackendType = backend
+		return hostfimsensor.NewHostFimSensorWithBackend(
+			hostRoot, // host root path mount
+			sensorConfig,
+			exporter,
+		)
+	}
+
+	// The periodic scanner stands in for fanotify where fanotify cannot be used.
+	var newFallback func() (hostfimsensor.HostFimSensor, error)
+	if hostFimConfig.BackendConfig.BackendType == hostfimsensor.FimBackendFanotify && hostFimConfig.PeriodicConfig != nil {
+		newFallback = func() (hostfimsensor.HostFimSensor, error) {
+			return newSensor(hostfimsensor.FimBackendPeriodic)
+		}
+	}
+
+	sensor, err := newSensor(hostFimConfig.BackendConfig.BackendType)
+	if err != nil && newFallback != nil {
+		warnFallback("FIM backend is not available, using the periodic backend", err, hostFimConfig.PeriodicConfig)
+		cfg.FIM.BackendConfig.BackendType = hostfimsensor.FimBackendPeriodic
+		sensor, err = newFallback()
+		newFallback = nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create FIM sensor: %w", err)
 	}
@@ -70,12 +91,23 @@ func NewFIMManager(cfg config.Config, clusterName string, exporter exporters.Exp
 	return &FIMManager{
 		cfg:           cfg,
 		sensor:        sensor,
+		newFallback:   newFallback,
 		exporter:      exporter,
 		clusterName:   clusterName,
 		nodeName:      cfg.NodeName,
 		cloudMetadata: cloudMetadata,
 		running:       false,
 	}, nil
+}
+
+// warnFallback logs the reason for the periodic backend and what limits it
+func warnFallback(message string, err error, periodicConfig *hostfimsensor.HostFimPeriodicConfig) {
+	logger.L().Warning(message,
+		helpers.Error(err),
+		helpers.String("scanInterval", periodicConfig.ScanInterval.String()),
+		helpers.Int("maxScanDepth", periodicConfig.MaxScanDepth),
+		helpers.String("maxFileSize", fmt.Sprint(periodicConfig.MaxFileSize)),
+		helpers.String("includeHidden", fmt.Sprint(periodicConfig.IncludeHidden)))
 }
 
 // Start starts the FIM monitoring
@@ -96,6 +128,13 @@ func (fm *FIMManager) Start(ctx context.Context) error {
 
 	// Start the FIM sensor
 	err := fm.sensor.Start()
+	if err != nil && fm.newFallback != nil {
+		warnFallback("FIM backend failed to start, using the periodic backend", err, fm.cfg.FIM.PeriodicConfig)
+		fm.cfg.FIM.BackendConfig.BackendType = hostfimsensor.FimBackendPeriodic
+		if fm.sensor, err = fm.newFallback(); err == nil {
+			err = fm.sensor.Start()
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to start FIM sensor: %w", err)
 	}

@@ -36,7 +36,7 @@ type nativeNetworkEngine struct{ nativeNodeEngine }
 
 func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netruntime.Config) (NodeInstance, error) {
 	instance := &nativeNodeInstance{manager: e.manager, id: id, section: "network", revision: config.Policy.Generation, faults: true}
-	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, 0)
+	instance.remember(config.Policy.Generation, config.Policy.RuleNames, config.Policy.Origins, config.Policy.DefaultOrigins, config.Policy.ListenDefaultOrigins, 0)
 	events := simple.New("sandbox-network-verdict", simple.WithPriority(100), simple.OnInit(func(gc operators.GadgetContext) error {
 		ds := gc.GetDataSources()["verdict"]
 		if ds == nil {
@@ -57,7 +57,7 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 			if !ok {
 				return fmt.Errorf("a network publication holds a compiled network policy")
 			}
-			instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, slot)
+			instance.remember(c.Generation, c.RuleNames, c.Origins, c.DefaultOrigins, c.ListenDefaultOrigins, slot)
 			if err := publish(slot, c); err != nil {
 				instance.forgetTable(c.Generation)
 				return err
@@ -71,15 +71,21 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 		}
 		addr, port, version := ds.GetField("dst.addr_raw"), ds.GetField("dst.port"), ds.GetField("dst.version")
 		proto, protoRaw := ds.GetField("dst.proto"), ds.GetField("dst.proto_raw")
+		lAddr, lPort, lVersion := ds.GetField("local.addr_raw"), ds.GetField("local.port"), ds.GetField("local.version")
+		lProto, lProtoRaw := ds.GetField("local.proto"), ds.GetField("local.proto_raw")
 		return ds.Subscribe(func(ds datasource.DataSource, data datasource.Data) error {
 			v, hook := common.read(data, sandboxpolicy.SectionNetwork, instance.ids)
 			t := destination(data, addr, port, version, proto, protoRaw)
 			t.Hook = enumName(hook, "NET_HOOK_")
+			if listenHooks[t.Hook] {
+				l := destination(data, lAddr, lPort, lVersion, lProto, lProtoRaw)
+				t = sandboxpolicy.NetworkTarget{Hook: t.Hook, LocalAddr: l.Addr, LocalPort: l.Port, Proto: l.Proto, Version: l.Version}
+			}
 			if t.Hook == hookFault {
 				// No destination: the event's port and protocol are zero.
 				t = sandboxpolicy.NetworkTarget{Hook: hookFault, Fault: asFault(&v, 0, true)} // structural only
 			}
-			if origins, ok := instance.defaultOrigins(v); ok {
+			if origins, ok := instance.defaultOrigins(v, listenHooks[t.Hook]); ok {
 				v.Origins = origins
 			}
 			logger.L().Info("sandbox network verdict",
@@ -87,7 +93,8 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 				helpers.String("mode", string(v.Mode)), helpers.String("wouldDeny", fmt.Sprint(v.WouldDeny)), helpers.String("reason", v.Reason),
 				helpers.Int("slot", int(v.Slot)), helpers.Int("pid", int(v.PID)), helpers.String("cgroup", fmt.Sprint(v.CgroupID)),
 				helpers.String("generation", fmt.Sprint(v.Generation)), helpers.String("comm", v.Comm), helpers.String("hook", t.Hook),
-				helpers.String("dst", t.Addr), helpers.Int("port", int(t.Port)), helpers.String("proto", t.Proto))
+				helpers.String("dst", t.Addr), helpers.Int("port", int(t.Port)),
+				helpers.String("local", t.LocalAddr), helpers.Int("localPort", int(t.LocalPort)), helpers.String("proto", t.Proto))
 			if e.report != nil {
 				e.report(sandboxpolicy.NewNetworkVerdictEvent(v, sandboxpolicy.Binding{}, t))
 			}
@@ -101,7 +108,10 @@ func (e *nativeNetworkEngine) Start(ctx context.Context, id string, config netru
 	return instance, nil
 }
 
-// destination decodes the destination of a verdict. A field the gadget does
+// listenHooks are the hooks whose verdict carries the local address.
+var listenHooks = map[string]bool{"socket_bind": true, "socket_listen": true, "socket_accept": true}
+
+// destination decodes an endpoint (dst or local) of a verdict. A field the gadget does
 // not have stays empty; Addr is "" when the address is unknown.
 func destination(data datasource.Data, addr, port, version, proto, protoRaw datasource.FieldAccessor) sandboxpolicy.NetworkTarget {
 	var t sandboxpolicy.NetworkTarget
