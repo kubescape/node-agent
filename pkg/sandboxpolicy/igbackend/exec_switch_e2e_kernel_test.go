@@ -101,7 +101,8 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 		sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList", sandboxpolicy.NodeStatusGVR: "SandboxPolicyNodeStatusList"})
 	h.policies = client.Resource(sandboxpolicy.PolicyGVR).Namespace("rc")
 	h.writer = &e2eStatusWriter{reports: map[string]*api.SandboxPolicyNodeStatus{}}
-	h.controller, err = sandboxpolicy.NewController(client, h.sections, nil, h.writer, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecHoldGrace: 2 * time.Minute})
+	// noExecs: a sources policy's profiles resolve no exec rule.
+	h.controller, err = sandboxpolicy.NewController(client, h.sections, noExecs{}, h.writer, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecHoldGrace: 2 * time.Minute})
 	require.NoError(t, err)
 	return h
 }
