@@ -284,7 +284,7 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 		}
 		if !c.isOutdated(pod) {
 			name := uniqueName(pod)
-			if c.podToState.Get(name).pendingRemoval {
+			if c.podToRBNames.Has(name) || c.podToState.Get(name).pendingRemoval {
 				// There will be no later evaluation to notify the watcher.
 				rbs = append(rbs, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
 			}
@@ -667,6 +667,9 @@ func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 func (c *RBCache) deletePod(uniqueName string) {
 	c.allPods.Remove(uniqueName)
 	c.podToState.Delete(uniqueName)
+	if c.rulesForPod != nil {
+		c.rulesForPod.Remove(uniqueName)
+	}
 
 	// selectors match, add the rule binding to the pod
 	if rbNames, ok := c.podToRBNames.Load(uniqueName); ok {

@@ -309,3 +309,168 @@ func TestDeferredEOLRebindDuringDrain(t *testing.T) {
 	require.Empty(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}))
 	require.Empty(t, cw.deferredEOL)
 }
+
+func TestBoundPodDeletionReconcilesWatcherMembership(t *testing.T) {
+	newHarness := func(t *testing.T) (*k8sfake.Clientset, *rbcache.RBCache, *ContainerWatcher, func() []rulebindingmanager.RuleBindingNotify, *bool) {
+		t.Helper()
+		api := k8sfake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: "default", Labels: map[string]string{"team": "test"},
+		}})
+		failNext := false
+		api.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+			if !failNext {
+				return false, nil, nil
+			}
+			failNext = false
+			return true, nil, k8serrors.NewServiceUnavailable("temporary test error")
+		})
+		cfg := config.Config{EnableRuntimeDetection: true}
+		cache := rbcache.NewCache(cfg, &k8sinterface.KubernetesApi{KubernetesClient: api}, &rulecreator.RuleCreatorMock{})
+		cw := &ContainerWatcher{
+			cfg:                 cfg,
+			ruleManagedPods:     mapset.NewSet[string](),
+			containerCollection: &containercollection.ContainerCollection{},
+			objectCache:         &objectcache.ObjectCacheMock{},
+		}
+		require.NoError(t, cw.containerCollection.Initialize(containercollection.WithPubSub(cw.containerCallback)))
+		t.Cleanup(cw.containerCollection.Close)
+
+		notifications := make(chan rulebindingmanager.RuleBindingNotify, 16)
+		cache.AddNotifier(&notifications)
+		drain := func() (events []rulebindingmanager.RuleBindingNotify) {
+			t.Helper()
+			cache.RefreshRuleBindingsRules()
+			timeout := time.NewTimer(5 * time.Second)
+			defer timeout.Stop()
+			for {
+				select {
+				case n := <-notifications:
+					if n.Pod.Name == "" {
+						return events
+					}
+					cw.addRunningContainers(&n)
+					events = append(events, n)
+				case <-timeout.C:
+					t.Fatal("timed out waiting for notifications")
+				}
+			}
+		}
+
+		ruleBinding := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kubescape.io/v1",
+			"kind":       "RuntimeRuleAlertBinding",
+			"metadata":   map[string]any{"name": "fixture"},
+			"spec": map[string]any{
+				"podSelector":       map[string]any{"matchLabels": map[string]any{"app": "fixture"}},
+				"namespaceSelector": map[string]any{"matchLabels": map[string]any{"team": "test"}},
+				"rules":             []any{map[string]any{"ruleID": "fixture"}},
+			},
+		}}
+		cache.AddHandler(t.Context(), ruleBinding)
+		return api, cache, cw, drain, &failNext
+	}
+
+	t.Run("unbound same-name successor unregisters on profiling EOL", func(t *testing.T) {
+		_, cache, cw, drain, _ := newHarness(t)
+
+		oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("old"), ResourceVersion: "1",
+			Labels: map[string]string{"app": "fixture"},
+		}}
+		cache.AddHandler(t.Context(), oldPod)
+		require.Len(t, drain(), 1)
+		require.True(t, cw.ruleManagedPods.Contains("default/web"))
+
+		// Delete the bound pod without pendingRemoval.
+		cache.DeleteHandler(t.Context(), oldPod)
+		events := drain()
+		require.Len(t, events, 1)
+		require.Equal(t, rulebindingmanager.Removed, events[0].Action)
+		assert.False(t, cw.ruleManagedPods.Contains("default/web"))
+
+		// An unbound same-name replacement reaches profiling EOL and must be unregistered.
+		successor := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("new"), ResourceVersion: "2",
+			Labels: map[string]string{"app": "other"},
+		}}
+		cache.AddHandler(t.Context(), successor)
+		assert.Empty(t, drain())
+
+		c := makeTestContainer("successor", "default", "web", "app", 1)
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+		assert.Nil(t, cw.containerCollection.GetContainer("successor"), "unbound successor must not inherit stale rule-managed mark")
+	})
+
+	t.Run("concurrent bound same-name replacement keeps monitoring", func(t *testing.T) {
+		_, cache, cw, drain, _ := newHarness(t)
+
+		oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("old"), ResourceVersion: "1",
+			Labels: map[string]string{"app": "fixture"},
+		}}
+		cache.AddHandler(t.Context(), oldPod)
+		require.Len(t, drain(), 1)
+		require.True(t, cw.ruleManagedPods.Contains("default/web"))
+
+		// Delete old pod and immediately add a bound replacement before the watcher drains notifications.
+		cache.DeleteHandler(t.Context(), oldPod)
+		boundSuccessor := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("new"), ResourceVersion: "2",
+			Labels: map[string]string{"app": "fixture"},
+		}}
+		cache.AddHandler(t.Context(), boundSuccessor)
+
+		c := makeTestContainer("bound-successor", "default", "web", "app", 1)
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+		drain()
+
+		assert.True(t, cw.ruleManagedPods.Contains("default/web"))
+		assert.Same(t, c, cw.containerCollection.GetContainer("bound-successor"), "stale Removed must not drop bound replacement")
+	})
+
+	t.Run("concurrent replacement with incomplete selector evaluation defers removal until retry", func(t *testing.T) {
+		api, cache, cw, drain, failNext := newHarness(t)
+
+		oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("old"), ResourceVersion: "1",
+			Labels: map[string]string{"app": "fixture"},
+		}}
+		cache.AddHandler(t.Context(), oldPod)
+		require.Len(t, drain(), 1)
+
+		// Delete old pod, then add replacement while namespace selector evaluation fails.
+		cache.DeleteHandler(t.Context(), oldPod)
+		*failNext = true
+		successor := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "web", UID: k8stypes.UID("new"), ResourceVersion: "2",
+			Labels: map[string]string{"app": "fixture"},
+		}}
+		cache.AddHandler(t.Context(), successor)
+
+		c := makeTestContainer("pending-successor", "default", "web", "app", 1)
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+		drain()
+
+		// Removal must be deferred while selector evaluation is incomplete.
+		assert.True(t, cw.ruleManagedPods.Contains("default/web"))
+		assert.Same(t, c, cw.containerCollection.GetContainer("pending-successor"))
+
+		// When namespace labels no longer match and retry completes, the watcher must clear membership and unregister.
+		ns, err := api.CoreV1().Namespaces().Get(t.Context(), "default", metav1.GetOptions{})
+		require.NoError(t, err)
+		ns.Labels = map[string]string{"team": "other"}
+		_, err = api.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		successor.ResourceVersion = "3"
+		cache.ModifyHandler(t.Context(), successor)
+		events := drain()
+		require.Len(t, events, 1)
+		require.Equal(t, rulebindingmanager.Removed, events[0].Action)
+		assert.False(t, cw.ruleManagedPods.Contains("default/web"))
+		assert.Nil(t, cw.containerCollection.GetContainer("pending-successor"))
+	})
+}
