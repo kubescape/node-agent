@@ -3,7 +3,9 @@
 package exporters
 
 import (
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,27 +17,44 @@ import (
 )
 
 // gatedConn is a net.Conn whose Write reports that it was entered and then
-// blocks until the test releases it, like a receiver that stops reading.
+// blocks until the test releases it, like a receiver that stops reading. At
+// cleanup every blocked Write is cancelled, so a failed test leaves no
+// goroutine behind.
 type gatedConn struct {
 	net.Conn
-	entered chan struct{}
-	release chan struct{}
+	entered    chan struct{}
+	release    chan struct{}
+	cancelled  chan struct{}
+	cancelOnce sync.Once
 }
 
 func newGatedConn(t *testing.T) *gatedConn {
 	t.Helper()
 	client, server := net.Pipe()
+	c := &gatedConn{
+		Conn:      client,
+		entered:   make(chan struct{}, 8),
+		release:   make(chan struct{}, 8),
+		cancelled: make(chan struct{}),
+	}
 	t.Cleanup(func() {
+		c.cancel()
 		_ = client.Close()
 		_ = server.Close()
 	})
-	return &gatedConn{Conn: client, entered: make(chan struct{}, 8), release: make(chan struct{}, 8)}
+	return c
 }
+
+func (c *gatedConn) cancel() { c.cancelOnce.Do(func() { close(c.cancelled) }) }
 
 func (c *gatedConn) Write(b []byte) (int, error) {
 	c.entered <- struct{}{}
-	<-c.release
-	return len(b), nil
+	select {
+	case <-c.release:
+		return len(b), nil
+	case <-c.cancelled:
+		return 0, errors.New("gated write cancelled")
+	}
 }
 
 func (*gatedConn) SetWriteDeadline(time.Time) error { return nil }
@@ -64,23 +83,34 @@ func exporterOn(conn net.Conn) *SyslogExporter {
 	return &SyslogExporter{conn: conn, protocol: "tcp", writeTimeout: time.Minute}
 }
 
-// startFimSend sends a FIM alert on exp in the background. The returned
-// channel is closed when the send returns.
-func startFimSend(exp *SyslogExporter) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+// startFimSend sends a FIM alert on exp, whose connection is conn, in the
+// background. The returned channel is closed when the send returns. Cleanup
+// cancels conn and waits for the send, so it never outlives the test.
+func startFimSend(t *testing.T, exp *SyslogExporter, conn *gatedConn) <-chan struct{} {
+	return startSend(t, conn, func() {
 		exp.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
-	}()
-	return done
+	})
 }
 
-func startRuleSend(exp *SyslogExporter) <-chan struct{} {
+func startRuleSend(t *testing.T, exp *SyslogExporter, conn *gatedConn) <-chan struct{} {
+	return startSend(t, conn, func() { exp.SendRuleAlert(&types.GenericRuleFailure{}) })
+}
+
+func startSend(t *testing.T, conn *gatedConn, send func()) <-chan struct{} {
+	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		exp.SendRuleAlert(&types.GenericRuleFailure{})
+		send()
 	}()
+	t.Cleanup(func() {
+		conn.cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("a send did not return after its connection was cancelled")
+		}
+	})
 	return done
 }
 
@@ -98,10 +128,10 @@ func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 func TestSyslogExporter_StalledFimAndRuntimeAlerts(t *testing.T) {
 	t.Run("separate instances: the runtime alert is not delayed", func(t *testing.T) {
 		fimConn, runtimeConn := newGatedConn(t), newGatedConn(t)
-		fimDone := startFimSend(exporterOn(fimConn))
+		fimDone := startFimSend(t, exporterOn(fimConn), fimConn)
 		fimConn.waitEntered(t, "the FIM alert")
 
-		runtimeDone := startRuleSend(exporterOn(runtimeConn))
+		runtimeDone := startRuleSend(t, exporterOn(runtimeConn), runtimeConn)
 		runtimeConn.waitEntered(t, "the runtime alert")
 		runtimeConn.release <- struct{}{}
 		waitClosed(t, runtimeDone, "the runtime send")
@@ -118,10 +148,10 @@ func TestSyslogExporter_StalledFimAndRuntimeAlerts(t *testing.T) {
 	t.Run("shared instance: the runtime alert waits for the FIM write", func(t *testing.T) {
 		conn := newGatedConn(t)
 		shared := exporterOn(conn)
-		fimDone := startFimSend(shared)
+		fimDone := startFimSend(t, shared, conn)
 		conn.waitEntered(t, "the FIM alert")
 
-		runtimeDone := startRuleSend(shared)
+		runtimeDone := startRuleSend(t, shared, conn)
 		// The FIM write holds connMu, so the runtime alert cannot reach the
 		// connection until that write returns.
 		conn.assertNotEntered(t, 200*time.Millisecond, "the runtime alert, while the FIM write was stalled,")
