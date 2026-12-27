@@ -154,6 +154,11 @@ func (c *RBCache) WatchResources() []watcher.WatchResource {
 // ------------------ rulebindingmanager.RuleBindingCache methods -----------------------
 
 func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.Rule {
+	// Hold the lock while reading memberships and filling the cache, so a fill
+	// cannot store rules read before a deletion or replacement that has since
+	// invalidated the entry.
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
 	if c.config.IgnoreRuleBindings {
 		podID := utils.CreateK8sPodID(namespace, name)
 		rules, ok := c.rulesForPod.Get(podID)

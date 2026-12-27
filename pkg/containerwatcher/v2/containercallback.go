@@ -353,6 +353,18 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 }
 
 func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) {
+	remove := func() {
+		if cw.cfg.EnableRuntimeDetection {
+			// A removed instance may exit without any further callback.
+			// Eviction conservatively lets a later admission profile to EOL.
+			if cw.removedAfterEOL == nil {
+				const maxRemovedContainers = 4096
+				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+			}
+			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
+		}
+		cw.removeContainer(container)
+	}
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
 	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
@@ -388,6 +400,24 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 			cw.ruleManagedPods.Add(k8sPodID)
 		}
 		if cw.ruleManagedPods.Contains(k8sPodID) {
+			// The mark can be stale when the Removed notification for a deleted
+			// pod was dropped. Check the cache before keeping the container.
+			if removal == nil && removeIfUnbound != nil {
+				cw.bindingMu.Unlock()
+				stale := false
+				removeIfUnbound(k8sPodID, func() {
+					cw.bindingMu.Lock()
+					stale = cw.ruleManagedPods.Contains(k8sPodID)
+					cw.ruleManagedPods.Remove(k8sPodID)
+					delete(cw.deferredEOL, k8sPodID)
+					cw.bindingMu.Unlock()
+				})
+				if stale {
+					remove()
+					return
+				}
+				cw.bindingMu.Lock()
+			}
 			cw.deferEOLLocked(k8sPodID, container)
 			cw.bindingMu.Unlock()
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (in ruleManagedPods)",
@@ -410,18 +440,6 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
-	remove := func() {
-		if cw.cfg.EnableRuntimeDetection {
-			// A removed instance may exit without any further callback.
-			// Eviction conservatively lets a later admission profile to EOL.
-			if cw.removedAfterEOL == nil {
-				const maxRemovedContainers = 4096
-				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
-			}
-			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
-		}
-		cw.removeContainer(container)
-	}
 	if removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
