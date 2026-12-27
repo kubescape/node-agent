@@ -28,6 +28,11 @@ type FileNode struct {
 	mu       sync.RWMutex         // Mutex for thread-safe access
 
 	BirthTime time.Time // Creation time of a directory, zero if the filesystem does not store it
+
+	// sampledCtime is the status change time reported when the file was sampled, used to verify
+	// that a hash describes the sampled version. It is zero where the platform has no status
+	// change time.
+	sampledCtime time.Time
 }
 
 // FileTree represents the complete file system tree
@@ -111,12 +116,16 @@ func (n *FileNode) SetMetadata(info os.FileInfo, stat *syscall.Stat_t) {
 	n.Mode = uint32(info.Mode())
 	n.Mtime = info.ModTime()
 	n.Ctime = info.ModTime() // Use mtime as fallback for ctime
+	n.sampledCtime = time.Time{}
 
 	if stat != nil {
 		n.Inode = stat.Ino
 		n.Device = uint64(stat.Dev)
 		n.Uid = stat.Uid
 		n.Gid = stat.Gid
+		if ctime, ok := statusChangeTime(stat); ok {
+			n.sampledCtime = ctime
+		}
 	}
 }
 
