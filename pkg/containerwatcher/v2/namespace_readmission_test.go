@@ -1,8 +1,10 @@
 package containerwatcher
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +37,16 @@ func (c *waitingRuleCreator) CreateRuleByID(id string) rulemanagertypesv1.Rule {
 	return c.RuleCreatorMock.CreateRuleByID(id)
 }
 
+// receive fails the test when nothing arrives, where a bare receive would hang.
+func receive[T any](t testing.TB, from <-chan T, what string) {
+	t.Helper()
+	select {
+	case <-from:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for "+what)
+	}
+}
+
 // The filter file, the binding cache, the notification loop and the CRI
 // discovery are real. Only the API server and the container runtime are fake.
 func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
@@ -55,6 +67,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 	}
 	setup := func(t *testing.T) fixture {
 		cw, pod := newRebindWatcher(t)
+		ctx, stop := context.WithCancel(cw.ctx)
+		cw.ctx = ctx
 		path := filepath.Join(t.TempDir(), "filter.json")
 		require.NoError(t, os.WriteFile(path, []byte(included), 0600))
 		cw.cfg = config.Config{EnableRuntimeDetection: true, NodeName: "node", NamespaceFilterFile: path}
@@ -114,16 +128,16 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			cache.AddNotifier(&second)
 			filler := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "filler", Name: "filler"}})
 			entered, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
 			blocking := filler
 			blocking.StillBound = func() bool { close(entered); <-release; return false }
 			notifications <- blocking
-			<-entered
+			receive(t, entered, "the notification loop")
 			for len(notifications) < cap(notifications) {
 				notifications <- filler
 			}
 			cache.AddHandler(t.Context(), binding)
-			<-second
-			close(release)
+			receive(t, second, "the event of the binding")
 		}
 		// A binding whose namespace selector cannot be evaluated for this pod.
 		f.bindUnknown = func() {
@@ -174,7 +188,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			require.Nil(t, current(), message)
 			require.Eventually(t, func() bool { return shared.GetSharedContainerData("current") == nil }, 5*time.Second, time.Millisecond, message)
 		}
-		t.Cleanup(func() { close(notifications); <-done })
+		// The cache can still send, so the channel stays open.
+		t.Cleanup(func() { stop(); <-done })
 
 		cw.containerCollection.AddContainer(makeTestContainer("current", "default", "web", "app", 1))
 		return f
@@ -314,10 +329,12 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.cw.unregisterContainer(f.current())
 		f.bindUnnoticed()
 		release, evaluated := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
 		go func() { defer close(evaluated); f.bindElsewhere(func() { <-release }) }()
 		repaired(f)
-		close(release)
-		<-evaluated
+		resume()
+		receive(t, evaluated, "the cache")
 		f.endUnbind()
 		f.requireGone("the update of the binding must release the restored container")
 	})
@@ -340,6 +357,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.unbind()
 		f.cw.unregisterContainer(f.current())
 		release, evaluated := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
 		looking := make(chan struct{})
 		f.cw.k8sClient.GetKubernetesClient().(*fake.Clientset).PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
 			close(looking)
@@ -347,7 +366,7 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			return true, nil, apierrors.NewServiceUnavailable("temporary test error")
 		})
 		go func() { defer close(evaluated); f.startBind() }()
-		<-looking
+		receive(t, looking, "the namespace lookup")
 		// The interval passes while the cache waits for the API server.
 		time.Sleep(6 * time.Second)
 		handled := make(chan struct{})
@@ -356,8 +375,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		*f.cw.ruleBindingPodNotify <- n
 		free := assert.Eventually(t, func() bool { return isClosed(handled) }, 2*time.Second, time.Millisecond, "the notification loop must not wait for the cache")
 		t.Logf("cache busy: notifications handled=%t", free)
-		close(release)
-		<-evaluated
+		resume()
+		receive(t, evaluated, "the cache")
 	})
 	// The exclusion can win against each of the callers of unregisterContainer.
 	// These cases replay that order step by step.
