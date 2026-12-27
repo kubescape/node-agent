@@ -223,7 +223,8 @@ and 6.18.56 (x86): the controller refusal with an IG refusal (`userns`, race
 at 2) and a node-agent refusal (`userns-pre`) in both modes, and three slot
 recycle rounds in both modes. Both tests failed with IG changed to free a
 refused adoption's slot at the refusal, and with IG changed to never free
-it.
+it. arm64 was not run: no arm64 guest with containerd is available (arm64
+CI runs under TCG and only loads the programs).
 
 ### Exec binding hold (`TestExecHoldControllerE2EKernel`)
 
