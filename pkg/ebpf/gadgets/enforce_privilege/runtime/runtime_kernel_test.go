@@ -1341,6 +1341,10 @@ func TestOverlayCopyUpWithDACDeny(t *testing.T) {
 	// The whiteout case alone: its directory is copied up before the bind,
 	// so the bound part has no copy-up, only the create over the whiteout.
 	file := files[0]
+	// The entries come from the image (in the kernel test VM, the runner's
+	// root): log them with their owners and modes.
+	picked, _ := exec.Command("docker", append([]string{"exec", f.id, "ls", "-ld", file, filepath.Dir(file)}, dirs[:min(2, len(dirs))]...)...).CombinedOutput()
+	t.Logf("whiteout case %s, copy-up candidates %v:\n%s", file, dirs[:min(2, len(dirs))], picked)
 	if err := sh("touch " + filepath.Dir(file) + "/.sbx-upper"); err != nil {
 		t.Fatal(err)
 	}
