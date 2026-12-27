@@ -701,7 +701,11 @@ the agent: it is reported as above, with the reason (it wraps
   running container(s) of this policy (adoption refused or route
   withdrawn): exec is not enforced as written, and a Strict route may fail closed
   (over-block), until they restart (kubectl rollout restart the workload)". N counts the
-  policy's terminal containers on this node. `ExecBindingTerminal` replaces
+  policy's terminal containers on this node. Under Strict, IG's status
+  faults that the refusal itself causes (the refused adoption, the route
+  with nothing committed, a status fault wrapping the refusal) are part of
+  the terminal cause; a node that is not Ready, a protocol fault or another
+  fault is not. `ExecBindingTerminal` replaces
   `ProtectionUnconfirmed` only when every unconfirmed binding of the policy
   is unconfirmed by its terminal exec section alone; any other unconfirmed
   cause (another section, a pod binding, a fence error, a kept Audit or

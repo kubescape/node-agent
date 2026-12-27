@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -349,5 +350,82 @@ func TestSharedTerminalClearsRootStatus(t *testing.T) {
 		if report, ok := f.backend.ExecRootStatus(uid); ok {
 			t.Fatalf("replace %d: terminal binding still reported %+v", i, report)
 		}
+	}
+}
+
+// outsideTerminal lists the leaf causes of err not reached through an
+// ExecBindingTerminalError (the controller's terminalOnly reads the same).
+func outsideTerminal(err error) []string {
+	var out []string
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+		case *sandboxpolicy.ExecBindingTerminalError:
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+		default:
+			if inner := errors.Unwrap(e); inner != nil {
+				walk(inner)
+			} else {
+				out = append(out, e.Error())
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// A Strict adoption refusal as on a live node (an exec section added to a
+// pod that already forked): IG's status then reports the refused adoption,
+// the route at generation 1 with nothing committed, and a Fault wrapping
+// the refusal. Those faults are the refusal's own: they go inside the
+// terminal error, so the policy can name ExecBindingTerminal. A node that is
+// not Ready, or a Fault of another cause, stays beside it
+// (ProtectionUnconfirmed).
+func TestSharedStrictTerminalHealthIsTheRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ready   error
+		fault   func(refused error) error
+		outside string
+	}{
+		{"refusal only", nil, func(refused error) error {
+			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
+		}, ""},
+		{"node not ready", errors.New("shared node not ready"), func(refused error) error {
+			return fmt.Errorf("route slot 1 holds {Generation:1} from a failed first publication: %w", refused)
+		}, "shared node not ready"},
+		{"other fault", nil, func(error) error { return errors.New("receipt lost") }, "receipt lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProductFixture(t)
+			f.node.ready = tc.ready
+			refused := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19, Err: errors.New("pass 1 found tasks that are not the init's")}
+			f.node.onBind = func(s *fakeSharedSession) {
+				s.status = func(st *fullruntime.SharedBindingStatus) {
+					st.Attached, st.RoutePublished, st.Generation = true, true, 1
+					st.Adoption = &fullruntime.SharedAdoptionStatus{Reason: fullruntime.AdoptionRefusedIdentity, Slot: 1, Cgroup: 19}
+					st.Fault = tc.fault(refused)
+				}
+				s.publishErr = fmt.Errorf("publish route slot 1: %w", refused)
+			}
+			for i := range 2 {
+				r, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+				var terminal *sandboxpolicy.ExecBindingTerminalError
+				if !errors.As(err, &terminal) || terminal.Audit || !r.ProtectionUnconfirmed || r.Committed {
+					t.Fatalf("replace %d: %+v %v", i, r, err)
+				}
+				if !strings.Contains(err.Error(), "binding root-task adoption refused: AdoptionIdentity") {
+					t.Fatalf("replace %d: the status faults are gone from the error: %v", i, err)
+				}
+				out := outsideTerminal(err)
+				if tc.outside == "" && len(out) != 0 || tc.outside != "" && !slices.ContainsFunc(out, func(s string) bool { return strings.Contains(s, tc.outside) }) {
+					t.Fatalf("replace %d: causes outside the terminal error %q, want %q", i, out, tc.outside)
+				}
+			}
+		})
 	}
 }

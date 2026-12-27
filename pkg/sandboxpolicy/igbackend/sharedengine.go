@@ -1462,6 +1462,34 @@ func (i *sharedInstance) Check(ctx context.Context) error {
 	return err
 }
 
+// TerminalCheck is Check for a binding IG ended (TerminalError): explained
+// holds the binding status faults that the latched refusal itself causes (the
+// refused adoption, the unpublished or withdrawn route, its generation, a
+// status Fault wrapping the refusal or the withdrawal); other holds every
+// other cause (node not Ready, a protocol fault, unattached receipts, any
+// other Fault), which a container restart alone does not fix.
+func (i *sharedInstance) TerminalCheck(ctx context.Context) (explained, other error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	status := i.session.Inspect()
+	i.genMu.Lock()
+	committed, fault := i.committed, i.fault
+	i.genMu.Unlock()
+	if fault != nil {
+		fault = fmt.Errorf("shared binding protocol fault: %w", fault)
+	}
+	explained = status.Protected(committed)
+	rest := status
+	rest.Removed, rest.RoutePublished, rest.WithdrawPending, rest.Adoption = false, true, false, nil
+	rest.Generation = max(committed, 1)
+	if errors.As(status.Fault, new(*fullruntime.ErrSharedAdoptionRefused)) || errors.Is(status.Fault, fullruntime.ErrSharedBindingWithdrawn) {
+		rest.Fault = nil
+	}
+	other = errors.Join(i.engine.nodeReady(), fault, rest.Protected(rest.Generation), ctx.Err())
+	return explained, other
+}
+
 // attestFenceGeneration observes the same native receipt used by Check.
 // committed is the shared route generation, not the backend publication counter.
 func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, error) {
