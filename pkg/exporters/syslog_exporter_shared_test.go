@@ -14,73 +14,123 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stalledFimExporter returns an exporter whose connection is never read, so a
-// FIM write blocks until writeTimeout, and starts a FIM send on it. The
-// returned channel is closed when that send returns.
-func stalledFimExporter(t *testing.T, writeTimeout time.Duration) (*SyslogExporter, <-chan struct{}) {
-	t.Helper()
-	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = serverConn.Close()
-		_ = clientConn.Close()
-	})
-	exp := &SyslogExporter{conn: clientConn, protocol: "tcp", writeTimeout: writeTimeout}
+// gatedConn is a net.Conn whose Write reports that it was entered and then
+// blocks until the test releases it, like a receiver that stops reading.
+type gatedConn struct {
+	net.Conn
+	entered chan struct{}
+	release chan struct{}
+}
 
-	fimDone := make(chan struct{})
+func newGatedConn(t *testing.T) *gatedConn {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	return &gatedConn{Conn: client, entered: make(chan struct{}, 8), release: make(chan struct{}, 8)}
+}
+
+func (c *gatedConn) Write(b []byte) (int, error) {
+	c.entered <- struct{}{}
+	<-c.release
+	return len(b), nil
+}
+
+func (*gatedConn) SetWriteDeadline(time.Time) error { return nil }
+
+// waitEntered fails unless a Write is entered within a second.
+func (c *gatedConn) waitEntered(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-c.entered:
+	case <-time.After(time.Second):
+		t.Fatalf("%s did not reach the connection", what)
+	}
+}
+
+// assertNotEntered fails if a Write is entered within d.
+func (c *gatedConn) assertNotEntered(t *testing.T, d time.Duration, what string) {
+	t.Helper()
+	select {
+	case <-c.entered:
+		t.Fatalf("%s reached the connection", what)
+	case <-time.After(d):
+	}
+}
+
+func exporterOn(conn net.Conn) *SyslogExporter {
+	return &SyslogExporter{conn: conn, protocol: "tcp", writeTimeout: time.Minute}
+}
+
+// startFimSend sends a FIM alert on exp in the background. The returned
+// channel is closed when the send returns.
+func startFimSend(exp *SyslogExporter) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
-		defer close(fimDone)
+		defer close(done)
 		exp.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd"}})
 	}()
-	// Wait until the FIM send holds the connection lock.
-	require.Eventually(t, func() bool {
-		if exp.connMu.TryLock() {
-			exp.connMu.Unlock()
-			return false
-		}
-		return true
-	}, time.Second, time.Millisecond)
-	return exp, fimDone
+	return done
+}
+
+func startRuleSend(exp *SyslogExporter) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		exp.SendRuleAlert(&types.GenericRuleFailure{})
+	}()
+	return done
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatalf("%s did not return", what)
+	}
 }
 
 // TestSyslogExporter_StalledFimAndRuntimeAlerts pins down how a stalled FIM
 // write affects a runtime alert sent at the same time.
 func TestSyslogExporter_StalledFimAndRuntimeAlerts(t *testing.T) {
-	ruleAlert := &types.GenericRuleFailure{}
-
 	t.Run("separate instances: the runtime alert is not delayed", func(t *testing.T) {
-		const fimStall = 2 * time.Second
-		_, fimDone := stalledFimExporter(t, fimStall)
+		fimConn, runtimeConn := newGatedConn(t), newGatedConn(t)
+		fimDone := startFimSend(exporterOn(fimConn))
+		fimConn.waitEntered(t, "the FIM alert")
 
-		receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
-		require.NoError(t, err)
-		defer func() { _ = receiver.Close() }()
-		t.Setenv("SYSLOG_PROTOCOL", "udp")
-		runtimeExp := InitSyslogExporter(receiver.LocalAddr().String())
-		require.NotNil(t, runtimeExp)
-
-		start := time.Now()
-		runtimeExp.SendRuleAlert(ruleAlert)
-		require.NoError(t, receiver.SetReadDeadline(time.Now().Add(time.Second)))
-		buf := make([]byte, 64*1024)
-		_, _, err = receiver.ReadFrom(buf)
-		require.NoError(t, err, "the runtime alert was not delivered")
-		assert.Less(t, time.Since(start), fimStall/2, "the runtime alert waited for the FIM write")
+		runtimeDone := startRuleSend(exporterOn(runtimeConn))
+		runtimeConn.waitEntered(t, "the runtime alert")
+		runtimeConn.release <- struct{}{}
+		waitClosed(t, runtimeDone, "the runtime send")
 
 		select {
 		case <-fimDone:
 			t.Fatal("the FIM write was expected to still be stalled")
 		default:
 		}
+		fimConn.release <- struct{}{}
+		waitClosed(t, fimDone, "the FIM send")
 	})
 
 	t.Run("shared instance: the runtime alert waits for the FIM write", func(t *testing.T) {
-		const fimStall = 300 * time.Millisecond
-		shared, fimDone := stalledFimExporter(t, fimStall)
+		conn := newGatedConn(t)
+		shared := exporterOn(conn)
+		fimDone := startFimSend(shared)
+		conn.waitEntered(t, "the FIM alert")
 
-		start := time.Now()
-		shared.SendRuleAlert(ruleAlert)
-		assert.GreaterOrEqual(t, time.Since(start), fimStall/2, "the runtime alert did not wait for the connection lock")
-		<-fimDone
+		runtimeDone := startRuleSend(shared)
+		// The FIM write holds connMu, so the runtime alert cannot reach the
+		// connection until that write returns.
+		conn.assertNotEntered(t, 200*time.Millisecond, "the runtime alert, while the FIM write was stalled,")
+
+		conn.release <- struct{}{}
+		waitClosed(t, fimDone, "the FIM send")
+		conn.waitEntered(t, "the runtime alert")
+		conn.release <- struct{}{}
+		waitClosed(t, runtimeDone, "the runtime send")
 	})
 }
 
