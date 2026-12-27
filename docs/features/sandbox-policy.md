@@ -902,9 +902,12 @@ the agent: it is reported as above, with the reason (it wraps
   that node-agent adds (`node-agent-loader-deny`), or, when an authored
   allow rule names a loader and none is added, its own path deny rules
   whose other conjuncts are not known false. A sources policy with no
-  resolved exec rule has none: its placeholder rule's container predicate
-  is known false (see `sourcePlaceholderRule` below; before IG #112 the
-  shared product left it unknown, so such an exec was blocked). A policy whose rules have
+  exec section and no resolved exec rule has none: the compiler gives it
+  only the placeholder rule, whose container predicate is known false (see `sourcePlaceholderRule` below; before IG #112 the
+  shared product left it unknown, so such an exec was blocked). A sources
+  policy with an exec section gets no placeholder; a `default: deny`
+  section gets the loader deny above, so on a Strict route such an exec
+  is still blocked. A policy whose rules have
   no target-path predicate (for example only `actor.uid` rules, or a default
   with no rules) decides such an exec by those rules or its default. The
   kernel e2e `TestSourcePlaceholderE2EKernel` pins the sources policy under
@@ -1394,10 +1397,12 @@ the agent: it is reported as above, with the reason (it wraps
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
 - Container predicates (`actor.container`, alone or with other actor
-  predicates such as `actor.uid`) decide on the product: a match denies
-  (Strict EPERM, Audit a recorded would-deny), a miss allows, with no
-  uncertainty (IG `TestSharedProductContainerAttached`, amd64 Linux 6.12.113
-  and 6.18.56). Product objects from before IG #112 found no container
+  predicates such as `actor.uid`) decide on the product, with no
+  uncertainty: the conjunct is known true or known false, and the rule's
+  action and the policy's default then apply as for any other predicate.
+  For example, with a deny rule and an allow default, a match denies
+  (Strict EPERM, Audit a recorded would-deny) and a miss allows (IG
+  `TestSharedProductContainerAttached`, amd64 Linux 6.12.113 and 6.18.56). Product objects from before IG #112 found no container
   string, so every exec that such a rule reached was undecided: Strict denied
   it with error 2 (`operational_error`, uncertain), also when the container
   matched or did not match, and Audit reported it uncertain instead of a
