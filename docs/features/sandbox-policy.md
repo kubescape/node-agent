@@ -1402,14 +1402,15 @@ the agent: it is reported as above, with the reason (it wraps
   action and the policy's default then apply as for any other predicate.
   For example, with a deny rule and an allow default, a match denies
   (Strict EPERM, Audit a recorded would-deny) and a miss allows (IG
-  `TestSharedProductContainerAttached`, amd64 Linux 6.12.113 and 6.18.56). Product objects from before IG #112 found no container
-  string, so every exec that such a rule reached was undecided: Strict denied
+  `TestSharedProductContainerAttached`, amd64 Linux 6.12.113 and 6.18.56).
+  Product objects from before IG #112 found no container string, so every exec that such a rule reached was undecided: Strict denied
   it with error 2 (`operational_error`, uncertain), also when the container
   matched or did not match, and Audit reported it uncertain instead of a
   would-deny. This also applies to the never-matching rule that keeps a
   merged route Strict (`mergeClassContainer` in
   `pkg/sandboxpolicy/igbackend/fullcompile.go`), whose container conjunct is
-  known false only on such an object.
+  unknown on objects built before IG #112 and known false on objects built
+  with IG #112 or later.
 - Argv predicates (`target.argv.contains`, `target.argv.prefix`) are
   enforced on an image that advertises them (annotation
   `enforce-exec-shared-argv: "1"` on the digest-pinned product image, read at

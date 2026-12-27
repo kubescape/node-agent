@@ -21,7 +21,8 @@ import (
 // path past 255 bytes, a deleted file run through a symlink to its open fd)
 // on the shared product engine (SUB-10908), one pod and one policy per case:
 //   - strict-sources: an enforce sources-only policy whose profiles resolve
-//     no exec rule (the placeholder rule) binds Strict and is Ready. Both
+//     no exec rule (the placeholder rule) binds Strict (exec class 2 on
+//     each unknown-target verdict) and is Ready. Both
 //     execs run (rc 0): the placeholder's container conjunct is known
 //     false, so the rule is known false without the path (SUB-10917; IG
 //     before #112 left it UNKNOWN and Strict blocked both execs). Each is
@@ -31,8 +32,8 @@ import (
 //     deny rule of another path): its path deny rule is UNKNOWN without the
 //     path, so both execs are blocked (rc 126) and each is reported as a
 //     deny in enforce mode with reason operational_error.
-//   - audit-sources: the sources-only policy in audit mode: both execs run
-//     and are reported as strict-sources are.
+//   - audit-sources: the sources-only policy in audit mode binds Audit
+//     (exec class 1): both execs run and are reported as strict-sources are.
 //
 // In every case /tmp/x/true and /tmp/y/true (known paths that no rule
 // denies) run, and the policy stays Ready. Environment as
@@ -48,10 +49,11 @@ func TestSourcePlaceholderE2EKernel(t *testing.T) {
 		mode    api.PolicyMode
 		exec    *api.ExecSection
 		blocked bool
+		class   uint32 // the route class of each unknown-target verdict: 2 Strict, 1 Audit
 	}{
-		{name: "strict-sources", mode: api.ModeEnforce},
-		{name: "strict-exec", mode: api.ModeEnforce, exec: control, blocked: true},
-		{name: "audit-sources", mode: api.ModeAudit},
+		{name: "strict-sources", mode: api.ModeEnforce, class: 2},
+		{name: "strict-exec", mode: api.ModeEnforce, exec: control, blocked: true, class: 2},
+		{name: "audit-sources", mode: api.ModeAudit, class: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -108,11 +110,22 @@ func TestSourcePlaceholderE2EKernel(t *testing.T) {
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
+			class := func(v sandboxpolicy.Verdict) string {
+				if v.ExecClass == nil {
+					return "nil"
+				}
+				return fmt.Sprint(*v.ExecClass)
+			}
 			for _, v := range unknown {
-				t.Logf("VERDICT %s: %s would_deny=%v mode %s reason %s rule %q policy %s", tc.name, v.Verdict, v.WouldDeny, v.Mode, v.Reason, v.Rule, v.Policy.UID)
+				t.Logf("VERDICT %s: %s would_deny=%v mode %s reason %s rule %q policy %s class %s", tc.name, v.Verdict, v.WouldDeny, v.Mode, v.Reason, v.Rule, v.Policy.UID, class(v))
 			}
 			if len(unknown) != 2 {
 				h.fail("%s: %d unknown-target verdicts, want 2", tc.name, len(unknown))
+			}
+			for _, v := range unknown {
+				if v.ExecClass == nil || *v.ExecClass != tc.class {
+					h.fail("%s: exec class %s, want %d", tc.name, class(v), tc.class)
+				}
 			}
 			if tc.blocked {
 				for _, v := range unknown {
