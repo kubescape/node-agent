@@ -329,6 +329,49 @@ func TestHandoffReportsTheReasonAfterATimedOutCheck(t *testing.T) {
 	}
 }
 
+// Reasons that alternate for the same claimed UID (a timed-out check, a foreign socket, ...) are each reported once,
+// and reasons that vary each round stop being reported once maxRefusalReasons are.
+func TestHandoffReportsEachRefusalReasonOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		why  func(check int) error
+		want int
+	}{
+		{"alternating", func(check int) error {
+			if check%2 == 1 {
+				return fmt.Errorf("httpgateway: socket diagnostics: %w", context.DeadlineExceeded)
+			}
+			return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
+		}, 2},
+		{"varying", func(check int) error {
+			return fmt.Errorf("a socket listening on port 18445 belongs to cgroup %d, outside the gateway pods", check)
+		}, maxRefusalReasons},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			checks := 0
+			f.p.owns = func(context.Context, PortPair, string) error { checks++; return c.why(checks) }
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			*f.b = servingHealth(f.now, f.now)
+			f.probe(0)
+			for range 30 {
+				f.probe(time.Second)
+			}
+			var timedOut, outside int
+			for _, err := range f.errs {
+				timedOut += btoi(errors.Is(err, context.DeadlineExceeded))
+				outside += btoi(strings.Contains(err.Error(), "outside the gateway pods"))
+			}
+			if c.name == "alternating" && (timedOut != 1 || outside != 1) {
+				t.Fatalf("%d checks, %d timed-out and %d outside reports; want one of each", checks, timedOut, outside)
+			}
+			if len(f.sets) != 0 || checks <= c.want || timedOut+outside != c.want {
+				t.Fatalf("sets %v, %d checks, %d reports; want no move and %d reports", f.sets, checks, timedOut+outside, c.want)
+			}
+		})
+	}
+}
+
 func btoi(b bool) int {
 	if b {
 		return 1
