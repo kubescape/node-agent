@@ -300,6 +300,27 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.requireGone("unbinding must release the finished container")
 		require.Nil(t, f.cw.containerCollection.GetContainer("sibling"))
 	})
+	t.Run("finished_then_binding_lost_and_sibling_lookup_fails", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		// The runtime cannot look up this container of the pod at first.
+		pods := f.cw.k8sClient.GetKubernetesClient().CoreV1().Pods("default")
+		pod, err := pods.Get(t.Context(), "web", metav1.GetOptions{})
+		require.NoError(t, err)
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name: "sidecar", ContainerID: "containerd://flaky", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		})
+		_, err = pods.Update(t.Context(), pod, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		f.bindUnnoticed()
+		repaired(f)
+		sibling := func() bool { return f.cw.containerCollection.GetContainer("flaky") != nil }
+		assert.Eventually(t, sibling, 8*time.Second, 10*time.Millisecond, "the retry must still know the pod")
+		t.Logf("first lookup failed: sibling monitored=%t", sibling())
+	})
 	t.Run("finished_then_binding_lost_and_pod_replaced", func(t *testing.T) {
 		t.Parallel()
 		f := setup(t)
@@ -468,7 +489,7 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			}, nil
 		})
 		f.cw.ruleManagedPods.Add("default/web")
-		require.NoError(t, f.cw.restoreBoundPod(t.Context(), boundPod{namespace: "default", name: "web"}))
+		restoreNow(t, f.cw, boundPod{namespace: "default", name: "web"})
 		require.Nil(t, f.current())
 		t.Logf("not restored: end of profiling remembered=%t", remembered(f, "current"))
 		require.True(t, remembered(f, "current"), "the container still runs")

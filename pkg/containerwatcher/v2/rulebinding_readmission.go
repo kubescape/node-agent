@@ -126,9 +126,13 @@ func (cw *ContainerWatcher) restoreBoundPods(ctx context.Context, queue workqueu
 		if shutdown {
 			return
 		}
-		if err := cw.restoreBoundPod(ctx, key); err != nil && ctx.Err() == nil {
+		retry := key
+		if err := cw.restoreBoundPod(ctx, &retry); err != nil && ctx.Err() == nil {
 			logger.L().Warning("Retrying rule binding admission", helpers.String("pod", key.name), helpers.Error(err))
-			queue.AddRateLimited(key)
+			if retry != key {
+				queue.Forget(key)
+			}
+			queue.AddRateLimited(retry)
 		} else {
 			queue.Forget(key)
 		}
@@ -136,7 +140,9 @@ func (cw *ContainerWatcher) restoreBoundPods(ctx context.Context, queue workqueu
 	}
 }
 
-func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) error {
+// restoreBoundPod adds the uid to the key once it knows the pod. A partial
+// restore can use up the finished container that a retry would look for.
+func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key *boundPod) error {
 	id := utils.CreateK8sPodID(key.namespace, key.name)
 	if ctx.Err() != nil || !cw.ruleManagedPods.Contains(id) {
 		return nil
@@ -144,7 +150,7 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	ctx, cancel := context.WithTimeout(ctx, namespaceFilterDiscoveryTimeout)
 	defer cancel()
 	// Taken before the lookup, which then tells which of these are gone.
-	gone := cw.finishedContainers(key)
+	gone := cw.finishedContainers(*key)
 	pod, err := cw.k8sClient.GetKubernetesClient().CoreV1().Pods(key.namespace).Get(ctx, key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		cw.forgetEOL(gone)
@@ -166,6 +172,7 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	if key.uid == "" && !finished || key.uid != "" && pod.UID != key.uid || !cw.missingRunningContainer(pod) {
 		return nil
 	}
+	key.uid = pod.UID
 	client, closeClient, err := cw.discoveryRuntime(ctx)
 	if err != nil {
 		return err
