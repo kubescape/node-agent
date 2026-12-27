@@ -20,19 +20,17 @@ permissions: read-all
 
 jobs:
   kernel:
-    name: enforcement kernel tests (amd64 ${{ matrix.kernel }}, ${{ matrix.runner }})
+    name: enforcement kernel tests (amd64 ${{ matrix.kernel }})
     strategy:
       fail-fast: false
       matrix:
-        # TEMPORARY (SUB-10921): both runners until the move is proven.
-        runner: [ubuntu-24.04, ubuntu-latest]
         kernel: ["6.12", "6.18"]
         include:
           - kernel: "6.12"
             image: ghcr.io/inspektor-gadget/ci-kernels@sha256:8f479c8e5e5e4cb5c55fc5586a54cc64fb8f0d4f914d4503cd1121f4fa28fb5e
           - kernel: "6.18"
             image: ghcr.io/inspektor-gadget/ci-kernels@sha256:d9f83c0271c345821b73a092e77fd2494c6e6ba433158ba6ce401b8da13bbb69
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
       # Outside /tmp: the VM has its own /tmp.
