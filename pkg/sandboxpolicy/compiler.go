@@ -221,17 +221,13 @@ func validateShape(spec api.PolicySpec) error {
 //     conjunct is false whenever the path is known. This is what keeps a known
 //     path from matching on both evaluators.
 //   - sourcePlaceholderContainer is not a Kubernetes container name (a
-//     DNS-1123 label has no '/' or '.'). In IG's reference evaluator the
-//     actor.container conjunct is then known false for every exec, so the
-//     rule is known false also when the target path is UNKNOWN (Kleene AND).
-//     On the shared product (IG at the current pin) container predicates
-//     do not decide yet (an IG bug under investigation; a rule that also
-//     has a uid predicate fails the same way, since the container conjunct
-//     is checked first): there an
-//     exec whose target path is unknown (a deleted file, past 255 bytes,
-//     outside the container root) is an UNKNOWN decision, which a Strict
-//     route blocks as an operational error, as it blocks every UNKNOWN
-//     decision.
+//     DNS-1123 label has no '/' or '.'). The actor.container conjunct is
+//     then known false for every exec, so the rule is known false also when
+//     the target path is UNKNOWN (a deleted file, past 255 bytes, outside
+//     the container root; Kleene AND). This holds in IG's reference
+//     evaluator and on the shared product (IG #112 on; before it, the
+//     product left every container conjunct UNKNOWN, and a Strict route
+//     blocked such an exec as an operational error).
 //
 // Each call builds new slices: the compiled policy owns them, and later
 // steps write them in place.
