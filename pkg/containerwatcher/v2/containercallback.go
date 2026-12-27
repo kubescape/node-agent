@@ -402,18 +402,26 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		if cw.ruleManagedPods.Contains(k8sPodID) {
 			// The mark can be stale when the Removed notification for a deleted
 			// pod was dropped. Check the cache before keeping the container.
+			// removeIfUnbound runs the removal while it holds the cache lock, so a
+			// binding cannot commit between the check and the removal. The decision
+			// uses the cache result, not the mark, because a delivered Removed may
+			// clear the mark in between.
 			if removal == nil && removeIfUnbound != nil {
 				cw.bindingMu.Unlock()
-				stale := false
-				removeIfUnbound(k8sPodID, func() {
+				removed := removeIfUnbound(k8sPodID, func() {
 					cw.bindingMu.Lock()
-					stale = cw.ruleManagedPods.Contains(k8sPodID)
 					cw.ruleManagedPods.Remove(k8sPodID)
+					deferred := cw.deferredEOL[k8sPodID]
 					delete(cw.deferredEOL, k8sPodID)
 					cw.bindingMu.Unlock()
-				})
-				if stale {
 					remove()
+					for sibling := range deferred {
+						if sibling != container && cw.containerCollection.GetContainer(sibling.Runtime.ContainerID) == sibling {
+							cw.removeContainer(sibling)
+						}
+					}
+				})
+				if removed {
 					return
 				}
 				cw.bindingMu.Lock()

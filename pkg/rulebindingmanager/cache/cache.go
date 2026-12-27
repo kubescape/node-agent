@@ -4,6 +4,7 @@ import (
 	"context"
 	stdmaps "maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -65,6 +66,7 @@ type RBCache struct {
 	notifiers         []*chan rulebindingmanager.RuleBindingNotify
 	mutex             sync.RWMutex
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
+	rulesGeneration   atomic.Uint64
 	notificationQueue chan pendingNotification
 }
 
@@ -154,11 +156,10 @@ func (c *RBCache) WatchResources() []watcher.WatchResource {
 // ------------------ rulebindingmanager.RuleBindingCache methods -----------------------
 
 func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.Rule {
-	// Hold the lock while reading memberships and filling the cache, so a fill
-	// cannot store rules read before a deletion or replacement that has since
-	// invalidated the entry.
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
+	// A fill stores its result only if no invalidation happened while the
+	// rules were being read, so it cannot restore rules from before a
+	// deletion or replacement. Warm lookups do not take the lock.
+	generation := c.rulesGeneration.Load()
 	if c.config.IgnoreRuleBindings {
 		podID := utils.CreateK8sPodID(namespace, name)
 		rules, ok := c.rulesForPod.Get(podID)
@@ -166,7 +167,11 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 			return rules
 		}
 		rules = c.getRules()
-		c.rulesForPod.Add(podID, rules)
+		c.mutex.Lock()
+		if c.rulesGeneration.Load() == generation {
+			c.rulesForPod.Add(podID, rules)
+		}
+		c.mutex.Unlock()
 		return rules
 	}
 
@@ -191,7 +196,13 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 		}
 	}
 
-	c.rulesForPod.Add(podID, rulesSlice)
+	// Invalidations bump the generation under the write lock, so checking
+	// and storing under the same lock cannot interleave with one.
+	c.mutex.Lock()
+	if c.rulesGeneration.Load() == generation {
+		c.rulesForPod.Add(podID, rulesSlice)
+	}
+	c.mutex.Unlock()
 
 	return rulesSlice
 }
@@ -401,6 +412,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 			c.rbNameToPods.Get(rbName).Add(podName)
 			c.rulesForPod.Remove(podName)
+			c.rulesGeneration.Add(1)
 			if !c.allPods.Contains(podName) {
 				rbs = append(rbs, c.evaluatePod(context.Background(), &pod)...)
 			}
@@ -454,6 +466,7 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 		}
 		rbNames.Remove(rbName)
 		c.rulesForPod.Remove(podName)
+		c.rulesGeneration.Add(1)
 
 		if rbNames.Cardinality() != 0 {
 			// if this pod is still bound to other rule bindings, continue
@@ -607,6 +620,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 	// Even a partial evaluation can change the rules. Retry incomplete
 	// checks on the next event, even if the pod's labels stay the same.
 	c.rulesForPod.Remove(podName)
+	c.rulesGeneration.Add(1)
 	if state, ok := c.podToState.Load(podName); ok {
 		state.incomplete = !complete
 		c.podToState.Set(podName, state)
@@ -686,6 +700,9 @@ func (c *RBCache) deletePod(uniqueName string) {
 		})
 	}
 	c.podToRBNames.Delete(uniqueName)
+	// Bump after the memberships are gone, so a reader that saw the old
+	// memberships also saw the old generation.
+	c.rulesGeneration.Add(1)
 }
 
 func (c *RBCache) createRules(rulesForPod []typesv1.RuntimeAlertRuleBindingRule) []rulemanagertypesv1.Rule {
