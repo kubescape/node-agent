@@ -873,10 +873,10 @@ func (c *Config) restoreExcludeLabelKeys(data []byte) error {
 			}
 		case []any:
 			list = values
-			for _, element := range values {
+			for i, element := range values {
 				object, ok := element.(map[string]any)
 				if !ok {
-					return nil
+					return fmt.Errorf("list element %d must be an object", i)
 				}
 				for key, value := range object {
 					written[key] = entry{value: value, fromList: true}

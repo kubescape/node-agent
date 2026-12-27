@@ -190,8 +190,8 @@ func TestExcludeLabelsListAndFlattened(t *testing.T) {
 		assert.False(t, cfg.IgnoreContainer("default", "web", map[string]string{"jobName": "nested"}))
 	})
 	t.Run("different case is a distinct list key", func(t *testing.T) {
-		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobname":["worker"]}],"excludeLabels::jobName":["worker"]}`)
-		assert.Equal(t, map[string][]string{"jobname": {"worker"}, "jobName": {"worker"}}, cfg.ExcludeLabels)
+		cfg := loadConfigFile(t, `{"excludeLabels":[{"jobname":["worker"]}],"excludeLabels::jobName":["shard"]}`)
+		assert.Equal(t, map[string][]string{"jobname": {"worker"}, "jobName": {"shard"}}, cfg.ExcludeLabels)
 	})
 	t.Run("list override remains unsupported", func(t *testing.T) {
 		t.Setenv("EXCLUDELABELS::JOBNAME", "env")
@@ -217,14 +217,19 @@ func TestExcludeLabelsListAndFlattened(t *testing.T) {
 			})
 		}
 	})
-	t.Run("invalid list value", func(t *testing.T) {
-		viper.Reset()
-		t.Cleanup(viper.Reset)
-		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"excludeLabels":[{"jobName":[{"bad":"value"}]}],"excludeLabels::shardIndex":["flat"]}`), 0600))
-		_, err := LoadConfig(dir)
-		require.Error(t, err)
-	})
+	for name, file := range map[string]string{
+		"invalid list value":   `{"excludeLabels":[{"jobName":[{"bad":"value"}]}],"excludeLabels::shardIndex":["flat"]}`,
+		"invalid list element": `{"excludeLabels":[5],"excludeLabels::shardIndex":["flat"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(file), 0600))
+			_, err := LoadConfig(dir)
+			require.Error(t, err)
+		})
+	}
 }
 
 // When Viper is configured to accept empty environment values, restoring a
@@ -263,4 +268,14 @@ func TestExcludeLabelsRecoveryPreservesParsedConfig(t *testing.T) {
 			assert.True(t, viper.InConfig("additionalSetting"), "later presence checks must see the original parsed map")
 		})
 	}
+}
+
+// Force the successful initial decode that has already dropped the bad list.
+func TestExcludeLabelsInvalidListAfterFlattenedDecode(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.SetConfigType("json")
+	cfg := Config{ExcludeLabels: map[string][]string{"shardindex": {"flat"}}}
+	err := cfg.restoreExcludeLabelKeys([]byte(`{"excludeLabels":[5],"excludeLabels::shardIndex":["flat"]}`))
+	require.ErrorContains(t, err, "list element 0")
 }
