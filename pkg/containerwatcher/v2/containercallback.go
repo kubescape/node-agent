@@ -406,6 +406,11 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 			// uses the cache result, not the mark, because a delivered Removed may
 			// clear the mark in between.
 			if removal == nil && removeIfUnbound != nil {
+				// Record the end of profiling before releasing bindingMu.
+				// If the cache still sees a binding, an unbind delivered
+				// before this call takes bindingMu again must find this
+				// container and unregister it.
+				cw.deferEOLLocked(k8sPodID, container)
 				cw.bindingMu.Unlock()
 				removed := removeIfUnbound(k8sPodID, func() {
 					cw.bindingMu.Lock()

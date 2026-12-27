@@ -169,11 +169,15 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 			return rules
 		}
 		rules = c.getRules()
-		c.mutex.Lock()
-		if c.rulesGeneration.Load() == generation {
-			c.rulesForPod.Add(podID, rules)
+		// Binding handlers hold this lock across Kubernetes list calls.
+		// Store the fill only when the lock is free, so a lookup does not
+		// wait behind those requests. Skipping the store leaves the entry uncached.
+		if c.mutex.TryLock() {
+			if c.rulesGeneration.Load() == generation {
+				c.rulesForPod.Add(podID, rules)
+			}
+			c.mutex.Unlock()
 		}
-		c.mutex.Unlock()
 		return rules
 	}
 
@@ -200,11 +204,15 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 
 	// Invalidations bump the generation under the write lock, so checking
 	// and storing under the same lock cannot interleave with one.
-	c.mutex.Lock()
-	if c.rulesGeneration.Load() == generation {
-		c.rulesForPod.Add(podID, rulesSlice)
+	// Binding handlers hold this lock across Kubernetes list calls.
+	// Store the fill only when the lock is free, so a lookup does not
+	// wait behind those requests. Skipping the store leaves the entry uncached.
+	if c.mutex.TryLock() {
+		if c.rulesGeneration.Load() == generation {
+			c.rulesForPod.Add(podID, rulesSlice)
+		}
+		c.mutex.Unlock()
 	}
-	c.mutex.Unlock()
 
 	return rulesSlice
 }
