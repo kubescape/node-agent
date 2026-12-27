@@ -25,7 +25,9 @@ type ExporterBus struct {
 	exporters []Exporter
 }
 
-// InitExporters initializes all exporters.
+// InitExporters initializes all exporters. Every call creates new exporter
+// instances, so runtime alerts and FIM, which each get their own bus, never
+// share a connection or its lock; see SyslogExporter.
 func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager) *ExporterBus {
 	var exporters []Exporter
 	alertManagerRefused := false
