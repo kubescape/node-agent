@@ -268,6 +268,10 @@ func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
 	f.deniedAt(t, container, cmd, pathsIn(cmd))
 }
 
+// pathless, as the paths of deniedAt: only a deny verdict with no path (a
+// fault, the root barrier, an unresolved path).
+var pathless = []string{""}
+
 // deniedAt is denied with the paths a deny verdict may name; nil: any.
 func (f *kernelFixture) deniedAt(t *testing.T, container, cmd string, paths []string) {
 	t.Helper()
@@ -703,8 +707,10 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		// The barrier denies the chroot itself, so a task of an enforcing
 		// slot cannot change the paths it opens. Even a chroot to / is
 		// denied: the barrier judges the call, not the target.
-		f.denied(t, f.id, "chroot /etc /bin/true")
-		f.denied(t, f.id, "chroot / true")
+		// The barrier's verdict has no path (pathless); the hooks check below
+		// ties it to the barrier.
+		f.deniedAt(t, f.id, "chroot /etc /bin/true", pathless)
+		f.deniedAt(t, f.id, "chroot / true", pathless)
 		// Each barrier denial is exported as a file verdict.
 		found := false
 		for i := 0; i < 20 && !found; i++ {
@@ -808,7 +814,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, helper+" setcap /usr/bin/tail && "+helper+" setacl /usr/lib/os-release && test \"$(stat -c %a /usr/lib/os-release)\" = 646")
 		f.ok(t, f.id, "tail -n1 /etc/sedtest2")
 		// A volume (the /dev/shm tmpfs) is another file system: unresolved.
-		f.denied(t, f.id, helper+" setcap /dev/shm/volume-file")
+		// An unresolved path has no path in its verdict (pathless); the
+		// waitVerdict below checks its rule.
+		f.deniedAt(t, f.id, helper+" setcap /dev/shm/volume-file", pathless)
 		f.waitVerdict(t, verdict{rule: "unresolved-path", deny: 1, mode: 2, access: accessChmod})
 	})
 	t.Run("pathless delete deny keeps rename and link", func(t *testing.T) {

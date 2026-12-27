@@ -132,6 +132,8 @@ func TestJudgeDenied(t *testing.T) {
 		{"failed, deny of another path", 1, "mkdir: cannot create directory '/newdir': No such file or directory",
 			[]verdict{{rule: "default", deny: 1, mode: modeEnforce, path: "/var/upper.txt"}}, newdir, false},
 		{"deny of another path, any path accepted", 1, "", []verdict{{rule: "default", deny: 1, mode: modeEnforce, path: "/var/upper.txt"}}, nil, true},
+		{"pathless deny, pathless wanted", 1, "", []verdict{{rule: "unresolved-path", deny: 1, mode: modeEnforce}}, []string{""}, true},
+		{"deny of a path, pathless wanted", 1, "", []verdict{deny}, []string{""}, false},
 		{"audit verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "default", deny: 1, mode: 1, path: "/newdir"}}, newdir, false},
 		{"allow verdict only", 1, "mkdir: Permission denied", []verdict{{rule: "workspace", mode: modeEnforce, path: "/newdir"}}, newdir, false},
 		{"succeeded under a deny verdict", 0, "", []verdict{deny}, newdir, false},
