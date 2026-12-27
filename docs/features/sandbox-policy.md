@@ -4529,6 +4529,13 @@ builds the three gadget images, exports them, compiles the test binaries
   security attributes case alone with Docker's default capabilities (it needs
   a container without `CAP_SYS_ADMIN`).
 
+The VM's root file system is the runner's (vimto shares it read-only), so
+the commands the tests run in a container are the runner's. The job pins
+`ubuntu-24.04`: the tests match the GNU coreutils message for EPERM
+("Operation not permitted"), and the uutils coreutils of Ubuntu 26.04 print
+"Permission denied" for EPERM too. The job runs vimto with stdin from
+`/dev/null`: with the runner's stdin pipe, vimto never starts the command.
+
 The job sets `CI`, so a test whose fixture or kernel feature is missing fails
 instead of skipping (`skipOrFail` in each suite). The tests the VM cannot run
 are excluded by name in `vm-run.sh`:
