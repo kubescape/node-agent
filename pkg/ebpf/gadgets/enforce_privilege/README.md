@@ -380,6 +380,12 @@ each call that every program still has its live link (by link and program ID).
   per-gadget `Makefile` (its `REPO_ROOT` is this repository's depth) and add the
   gadget to the central gadget list, which already sets `IG_SOURCE_PATH`.
 
+## Kernel tests
+
+The `privilege_kernel` tests in `runtime/` load this gadget into a kernel and need
+root. CI runs them in VMs on Linux 6.12 and 6.18; how, what they exclude and
+how to run them locally: [scripts/kernel-tests](../../../../scripts/kernel-tests/vm-run.sh) (`vm-run.sh` and `build.sh`).
+
 ## Maps and events
 
 | Map | Content |

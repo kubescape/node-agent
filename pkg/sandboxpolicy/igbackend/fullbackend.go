@@ -510,7 +510,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				// An Audit-only plan whose route IG withdrew: nothing
 				// enforces and nothing remains to confirm
 				// (ExecBindingTerminal), unless a protocol fault is latched.
-				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault
+				// A latched protocol fault is a cause of its own, beside the
+				// terminal error (ProtectionUnconfirmed, not ExecBindingTerminal).
+				if r.protocolFault {
+					result.ProtectionUnconfirmed = true
+					resultErr = errors.Join(resultErr, errTerminalProtocolFault)
+				}
 				return
 			}
 			checkCtx := ctx
@@ -532,7 +537,20 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				}
 				b.mu.Unlock()
 			}
-			health := r.instance.Check(checkCtx)
+			var health error
+			if tc, ok := r.instance.(fullTerminalChecker); ok && terminal != nil && !r.protocolFault {
+				// The binding's own faults that IG's terminal refusal causes
+				// belong to the terminal error (a restart is the fix); any
+				// other cause stays beside it (ProtectionUnconfirmed).
+				explained, other := tc.TerminalCheck(checkCtx)
+				if explained != nil {
+					terminal.Err = errors.Join(terminal.Err, explained)
+				}
+				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || explained != nil
+				health = other
+			} else {
+				health = r.instance.Check(checkCtx)
+			}
 			result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault || health != nil
 			resultErr = errors.Join(resultErr, health)
 		} else if terminal != nil {
@@ -768,6 +786,17 @@ func fullTerminal(instance FullInstance) (bool, error) {
 		return reporter.TerminalError()
 	}
 	return false, nil
+}
+
+// errTerminalProtocolFault: a terminal Audit binding whose record latched
+// a protocol fault; the health check is skipped, so this names it.
+var errTerminalProtocolFault = errors.New("exec binding protocol fault latched; protection unconfirmed until the container restarts")
+
+// fullTerminalChecker is an instance whose Check splits, for a terminal
+// binding, the faults IG's refusal explains from the other ones
+// (sharedInstance.TerminalCheck).
+type fullTerminalChecker interface {
+	TerminalCheck(context.Context) (explained, other error)
 }
 
 // fullLatchedReporter is an instance that reports the backend generation of

@@ -692,9 +692,25 @@ the agent: it is reported as above, with the reason (it wraps
   plan, the binding's first published plan (IG freezes the route's class at
   the first publication) and the refused plan are all Audit-only (Audit mode,
   no Enforce exec rule) and IG did not refuse a Strict adoption, Ready is
-  False with reason `ExecBindingTerminal` ("exec coverage ended for this
-  container; it returns when the container restarts"). Otherwise (a Strict
-  plan, also after an Audit to Strict edit) the binding stays
+  False with reason `ExecBindingTerminal` ("exec coverage ended for N
+  running container(s) of this policy; it returns when they restart
+  (kubectl rollout restart the workload)"). Otherwise (a Strict plan, also
+  after an Audit to Strict edit) the binding is unconfirmed (the latched
+  route fails closed), and the reason is `ExecBindingTerminal` too, Ready
+  False, with the message "IG no longer accepts the exec policy of N
+  running container(s) of this policy (adoption refused or route
+  withdrawn): exec is not enforced as written, and a Strict route may fail closed
+  (over-block), until they restart (kubectl rollout restart the workload)". N counts the
+  policy's terminal containers on this node. Under Strict, IG's status
+  faults that the refusal itself causes (the refused adoption, the route
+  with nothing committed, a status fault wrapping the refusal) are part of
+  the terminal cause; a node that is not Ready, a protocol fault or another
+  fault is not. `ExecBindingTerminal` replaces
+  `ProtectionUnconfirmed` only when every unconfirmed binding of the policy
+  is unconfirmed by its terminal exec section alone; any other unconfirmed
+  cause (another section, a pod binding, a fence error, a kept Audit or
+  Strict route, a held census, an earlier unconfirmed state of the binding
+  that nothing attested since, a root contract refusal under Strict) keeps
   `ProtectionUnconfirmed`. A refusal by IG's root contract checks
   (`AdoptionRootNotNamespaceRoot`,
   `AdoptionUserNamespaceNotHost`; see
@@ -712,26 +728,34 @@ the agent: it is reported as above, with the reason (it wraps
   strengthened is latched Strict (a live Strict binding is never weakened to
   Audit). That happens when the Strict plan came before any route of this
   agent existed, for example as the first plan after an agent restart. Such
-  a binding then reports `ProtectionUnconfirmed`, even though the current
-  plan is Audit-only. Under a Strict
-  plan the binding stays `ProtectionUnconfirmed` (IG holds the route latched
-  fail-closed while the container runs); the IG reason is in `status.error`.
-  After an agent restart both report `ProtectionUnconfirmed` (the rebind
-  below). Either way the refused container keeps its exec binding slot until
+  a binding then reports `ExecBindingTerminal` with the Strict message,
+  even though the current plan is Audit-only. Under a Strict
+  plan the binding reports `ExecBindingTerminal` with the Strict message
+  (IG holds the route latched fail-closed while the container runs); the
+  IG reason is in `status.error`. After an agent restart both report
+  `ExecBindingTerminal` with the Strict message (the rebind below). Either way the refused container keeps its exec binding slot until
   it is removed (see the slot paragraph above). If such a binding is withdrawn and selected again
   while the container lives, IG refuses the rebind
   (`ErrSharedBindingWithdrawn`) at each refresh, and the binding reports
-  `ProtectionUnconfirmed` (whatever its plan: no route of this agent vouches
-  for it). Removing a running container's exec policy does not withdraw its
+  `ExecBindingTerminal` with the Strict message (whatever its plan: no
+  route of this agent vouches for it). Removing a running container's exec policy does not withdraw its
   route at once: the route is held allow-all for `sandboxPolicyExecHoldGrace`,
   and an exec policy of the same class added back within it is an in-place
   edit (see [Exec binding hold](#exec-binding-hold)). A container whose
   hold ended keeps its exec classified Off and nothing is published for it,
-  so it reports `ExecHoldExpired` or `ExecHoldModeChange` instead. Known limit: a policy that also binds another section (privilege,
-  network, file) commits in part and reports `ProtectionUnconfirmed`, as for
-  `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
-  the container restarts (a new cgroup binds afresh); the binding is removed
-  when the container ends.
+  so it reports `ExecHoldExpired` or `ExecHoldModeChange` instead. A policy that also binds another section
+  (privilege, network, file) commits those in part; it reports
+  `ExecBindingTerminal` when they bound and are confirmed, and
+  `ProtectionUnconfirmed` when one of them is unconfirmed too. Exec cannot
+  attach to a container that is already running, so adding an exec section
+  to a running pod's policy, or re-creating a policy whose binding was
+  withdrawn, ends this way. Action: restart the workload (`kubectl rollout
+  restart` its Deployment, StatefulSet or DaemonSet). Coverage returns when
+  the container restarts (a new cgroup binds afresh); the binding is
+  removed when the container ends, and the reason clears with it. A change
+  of the exec mode between Audit and Strict on a running container already
+  needs a restart where the live switch does not apply (IG
+  `ErrSharedClassChange`, reason `ExecModeSwitchRestartRequired`).
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not
@@ -889,6 +913,30 @@ the agent: it is reported as above, with the reason (it wraps
   is best effort, so an invalid one (relative, unclean, wrong length) is
   dropped and the verdict is still exported. A decision event with an
   invalid path is still refused.
+- An exec whose target path is unknown to the engine (a path over 255 bytes,
+  a deleted file, a file outside the container root) is blocked on a Strict
+  route when IG's evaluator cannot decide it without the path: a rule with a
+  target-path predicate whose other conjuncts are not known false is UNKNOWN
+  for that exec, IG reports the decision as UNKNOWN (event error 2,
+  `uncertain` 1, no target path) and the Strict class fails closed. It
+  exports as an enforced deny with reason `operational_error` and no rule.
+  On an Audit route the exec runs and is only reported (an allow with reason
+  `uncertain_facts`, not a would-deny, when no rule or default denies it).
+  A section that denies by path has one: the path-only loader deny rule
+  that node-agent adds (`node-agent-loader-deny`), or, when an authored
+  allow rule names a loader and none is added, its own path deny rules
+  whose other conjuncts are not known false. A sources policy with no
+  exec section and no resolved exec rule has none: the compiler gives it
+  only the placeholder rule, whose container predicate is known false (see `sourcePlaceholderRule` below; before IG #112 the
+  shared product left it unknown, so such an exec was blocked). A sources
+  policy with an exec section gets no placeholder; a `default: deny`
+  section gets the loader deny above, so on a Strict route such an exec
+  is still blocked. A policy whose rules have
+  no target-path predicate (for example only `actor.uid` rules, or a default
+  with no rules) decides such an exec by those rules or its default. The
+  kernel e2e `TestSourcePlaceholderE2EKernel` pins the sources policy under
+  Strict and Audit (the execs run, reported as allows with reason
+  `section_default`), and a path-deny control under Strict (blocked).
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
@@ -912,7 +960,7 @@ the agent: it is reported as above, with the reason (it wraps
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
-- An active policy without exec rules (for example http only, or no section) never reaches the shared engine: `SectionBackend.split` gives exec only the policies with an exec section or profile sources (`CompiledPolicy.carriesExec`), so such a policy publishes no exec policy, takes no exec route slot, and is not merged into the exec policy of a binding it shares with an exec policy (see [Several exec policies on one container](#several-exec-policies-on-one-container)). It skips the node Degraded overlay, and its Ready requires the node to be Ready only through the bindings it shares with an exec policy. When a Replace removes the binding's exec route and the exec cleanup fails, the section backend keeps the cleanup pending, and the binding is not confirmed until it succeeds. The cleanup is retried by the next Withdraw, or by the stop that the exec backend's Replace runs first on a retiring record (`FullBackend.Replace`); that Replace does not commit while the stop fails. A withdrawal of only the exec section (`SectionBackend.WithdrawExec`) that commits with a cleanup error is kept pending the same way; the controller's fence gate (`execWithdrawPending`, below; it also covers a binding left with no exec policy) and the exec hold's retry of an unconfirmed withdrawal still run too. See [Exec-only withdrawal states](#exec-only-withdrawal-states). With the exec restart fence active, when an invalid policy keeps a last-good plan without exec on a binding whose exec policy is gone, the exec route is withdrawn only through the exec fence's withdrawal steps, which refuse while the fence census is not Off: the route stays until the policy is valid again, and the binding's other sections still move. A failed or refused fence withdrawal keeps the binding unconfirmed, also through a replace that commits nothing, an exec plan that comes back but is held, and a heartbeat attestation. It is retried at the next replace, and clears once an exec plan commits (the fence hands the child over). When the binding is withdrawn instead, its withdrawal tombstone retries the fence's Off step, unless the container is gone from the census, which leaves no fence row to set Off: a tombstone drops its fence step once its container is gone, also one written while the container was live. A running container with a pending fence step (a pending gate step, or a tombstone's step) stays in discovery although no policy selects it any more (`holdKeeper`), until the step completes, so removing its last policy does not drop the step. While the census classifies the live container for an exec plan again (a replacement policy), a retry skips the step: the replacement's own fence handover decides the child once the tombstone clears, and the replacement then publishes. The step stays on the tombstone until it clears, so a replacement removed before it publishes leaves the step to the next retry. Once the tombstone has cleared, the step is kept for the container (`supersededOff`) until the replacement's exec plan commits: when a failed census or backend keeps the replacement from committing and it then goes away, the running container stays in discovery, its child is set Off, and its pod is not deactivated before that. The step is done once any managed fence withdrawal of the container succeeds, also the one before a replace of a binding left with no exec policy (an HTTP-only policy still selects it), and the pod is then deactivated as usual. A container whose policies only fail (an invalid policy, a profile read error) keeps the step. A tombstone whose backend withdrawal committed cleanly (no error, and confirmed) retries only the fence step, never a second backend withdrawal of the key. A tombstone written while the census held exec (`withdrawHoldingExec`) for a binding with a pending fence gate step is not such a tombstone, since the gate's exec withdrawal may have left a cleanup error: it retries the backend withdrawal, also after its container is gone, until the exec cleanup is clean; the retry also repeats the exec withdrawal, so the binding is confirmed only after a clean withdrawal. When the gate's exec withdrawal left a cleanup error, the section backend keeps it pending and refuses that held withdrawal, so the binding stays active and unconfirmed until a withdrawal made while the census no longer holds exec retries the cleanup. Every replace path takes this gate (`replaceExec`), the binding-error path (`withdrawDisabled`) included. Without the fence (the default), `SectionBackend.replace` withdraws the route at once. Behaviour change on upgrade: a policy with profile sources and no exec section now reaches exec, also when it has a privilege, network or file section (before, its imported execs were dropped). While its profiles resolve no exec rule (a profile with no exec entry yet), it publishes one placeholder rule (`sourcePlaceholderRule`: allow `/.kubescape-no-source-exec`, a path nothing runs, named `source-none`, or `source-none-<n>` when an authored rule of another section already has that name, since rule names are unique across the policy): the shared engine refuses a policy with no rule, and such a policy has no default action, so the rule changes no exec decision. The policy keeps its exec route in its own class (Strict for `enforce`, Audit for `audit`) while its rule count changes: a profile regeneration is an in-place edit, never an exec hold or a withdrawal. Next to another exec policy on the same container, the two merge into the one exec policy the binding publishes (see [Several exec policies on one container](#several-exec-policies-on-one-container)); its placeholder rule is left out of the merged policy (`CompiledPolicy.ExecPlaceholder`, true only for the rule Compile generated: a profile rule that allows the same path is a real rule and is kept), and the merge status (`PlanExecMerge`, `execMergeStatus`) does not count it as a rule, so it names no left-out audit rule and no masking allow for it: next to another policy's default deny it would be an enforced allow of a path that policy denies, and an allow without `fromImage` that turns the executable-mapping gate off. A merged policy left with no rule gets the merge's class rule (see [Several exec policies on one container](#several-exec-policies-on-one-container)) so it stays publishable.
+- An active policy without exec rules (for example http only, or no section) never reaches the shared engine: `SectionBackend.split` gives exec only the policies with an exec section or profile sources (`CompiledPolicy.carriesExec`), so such a policy publishes no exec policy, takes no exec route slot, and is not merged into the exec policy of a binding it shares with an exec policy (see [Several exec policies on one container](#several-exec-policies-on-one-container)). It skips the node Degraded overlay, and its Ready requires the node to be Ready only through the bindings it shares with an exec policy. When a Replace removes the binding's exec route and the exec cleanup fails, the section backend keeps the cleanup pending, and the binding is not confirmed until it succeeds. The cleanup is retried by the next Withdraw, or by the stop that the exec backend's Replace runs first on a retiring record (`FullBackend.Replace`); that Replace does not commit while the stop fails. A withdrawal of only the exec section (`SectionBackend.WithdrawExec`) that commits with a cleanup error is kept pending the same way; the controller's fence gate (`execWithdrawPending`, below; it also covers a binding left with no exec policy) and the exec hold's retry of an unconfirmed withdrawal still run too. See [Exec-only withdrawal states](#exec-only-withdrawal-states). With the exec restart fence active, when an invalid policy keeps a last-good plan without exec on a binding whose exec policy is gone, the exec route is withdrawn only through the exec fence's withdrawal steps, which refuse while the fence census is not Off: the route stays until the policy is valid again, and the binding's other sections still move. A failed or refused fence withdrawal keeps the binding unconfirmed, also through a replace that commits nothing, an exec plan that comes back but is held, and a heartbeat attestation. It is retried at the next replace, and clears once an exec plan commits (the fence hands the child over). When the binding is withdrawn instead, its withdrawal tombstone retries the fence's Off step, unless the container is gone from the census, which leaves no fence row to set Off: a tombstone drops its fence step once its container is gone, also one written while the container was live. A running container with a pending fence step (a pending gate step, or a tombstone's step) stays in discovery although no policy selects it any more (`holdKeeper`), until the step completes, so removing its last policy does not drop the step. While the census classifies the live container for an exec plan again (a replacement policy), a retry skips the step: the replacement's own fence handover decides the child once the tombstone clears, and the replacement then publishes. The step stays on the tombstone until it clears, so a replacement removed before it publishes leaves the step to the next retry. Once the tombstone has cleared, the step is kept for the container (`supersededOff`) until the replacement's exec plan commits: when a failed census or backend keeps the replacement from committing and it then goes away, the running container stays in discovery, its child is set Off, and its pod is not deactivated before that. The step is done once any managed fence withdrawal of the container succeeds, also the one before a replace of a binding left with no exec policy (an HTTP-only policy still selects it), and the pod is then deactivated as usual. A container whose policies only fail (an invalid policy, a profile read error) keeps the step. A tombstone whose backend withdrawal committed cleanly (no error, and confirmed) retries only the fence step, never a second backend withdrawal of the key. A tombstone written while the census held exec (`withdrawHoldingExec`) for a binding with a pending fence gate step is not such a tombstone, since the gate's exec withdrawal may have left a cleanup error: it retries the backend withdrawal, also after its container is gone, until the exec cleanup is clean; the retry also repeats the exec withdrawal, so the binding is confirmed only after a clean withdrawal. When the gate's exec withdrawal left a cleanup error, the section backend keeps it pending and refuses that held withdrawal, so the binding stays active and unconfirmed until a withdrawal made while the census no longer holds exec retries the cleanup. Every replace path takes this gate (`replaceExec`), the binding-error path (`withdrawDisabled`) included. Without the fence (the default), `SectionBackend.replace` withdraws the route at once. Behaviour change on upgrade: a policy with profile sources and no exec section now reaches exec, also when it has a privilege, network or file section (before, its imported execs were dropped). While its profiles resolve no exec rule (a profile with no exec entry yet), it publishes one placeholder rule (`sourcePlaceholderRule`, named `source-none`, or `source-none-<n>` when an authored rule of another section already has that name, since rule names are unique across the policy): the shared engine refuses a policy with no rule, and such a policy has no default action, so the rule changes no exec decision. The rule never matches an exec: it allows the path `/.kubescape-no-source-exec/` (a target path never ends in `/`, so no known path matches it, also a file written at `/.kubescape-no-source-exec`) for the container `kubescape.io/no-source-exec` (not a Kubernetes container name). The container conjunct also makes the rule known false when the target path is unknown, in IG's reference evaluator and on the shared product (IG #112 on), so the rule never makes an exec undecided: on a Strict sources-only route an exec whose target path is unknown runs (`TestSourcePlaceholderE2EKernel`). Before IG #112 the product left every container conjunct unknown, and a Strict route blocked such an exec as an operational error. Behaviour change on upgrade: before, the rule allowed `/.kubescape-no-source-exec`, so a file written there matched it (the exec was allowed either way). The compiled revision of every such policy changes; a new revision of a bound policy is republished in place (same route, class and policy ID, no withdrawal; `TestSourcePlaceholderRepublishedInPlace`). The policy keeps its exec route in its own class (Strict for `enforce`, Audit for `audit`) while its rule count changes: a profile regeneration is an in-place edit, never an exec hold or a withdrawal. Next to another exec policy on the same container, the two merge into the one exec policy the binding publishes (see [Several exec policies on one container](#several-exec-policies-on-one-container)); its placeholder rule is left out of the merged policy (`CompiledPolicy.ExecPlaceholder`, true only for the rule Compile generated: a profile rule that allows the same path is a real rule and is kept), and the merge status (`PlanExecMerge`, `execMergeStatus`) does not count it as a rule, so it names no left-out audit rule and no masking allow for it: next to another policy's default deny it would be an enforced allow of a path that policy denies, and an allow without `fromImage` that turns the executable-mapping gate off. A merged policy left with no rule gets the merge's class rule (see [Several exec policies on one container](#several-exec-policies-on-one-container)) so it stays publishable.
 - `AgentStopping`: after the agent arms and attests the exec fence, it
   writes Ready False before withdrawing product routes. The fence is not
   an attestation of the product generation. Without positive fencing
@@ -1372,6 +1420,21 @@ the agent: it is reported as above, with the reason (it wraps
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
+- Container predicates (`actor.container`, alone or with other actor
+  predicates such as `actor.uid`) decide on the product, with no
+  uncertainty: the conjunct is known true or known false, and the rule's
+  action and the policy's default then apply as for any other predicate.
+  For example, with a deny rule and an allow default, a match denies
+  (Strict EPERM, Audit a recorded would-deny) and a miss allows (IG
+  `TestSharedProductContainerAttached`, amd64 Linux 6.12.113 and 6.18.56).
+  Product objects from before IG #112 found no container string, so every exec that such a rule reached was undecided: Strict denied
+  it with error 2 (`operational_error`, uncertain), also when the container
+  matched or did not match, and Audit reported it uncertain instead of a
+  would-deny. This also applies to the never-matching rule that keeps a
+  merged route Strict (`mergeClassContainer` in
+  `pkg/sandboxpolicy/igbackend/fullcompile.go`), whose container conjunct is
+  unknown on objects built before IG #112 and known false on objects built
+  with IG #112 or later.
 - Argv predicates (`target.argv.contains`, `target.argv.prefix`) are
   enforced on an image that advertises them (annotation
   `enforce-exec-shared-argv: "1"` on the digest-pinned product image, read at
@@ -1646,10 +1709,13 @@ published unchanged.
   mode, the merge adds one enforce rule that never matches (origin
   `node-agent/merge`, rule `node-agent-merge-class`), so the route still
   denies when it cannot decide. It decides no exec: it is a deny for the
-  container `kubescape.io/no-merge-class` (not a Kubernetes container name;
-  the binding's container name is compiled into the program, so this
-  conjunct is known false, also when the target path is unknown) and the
-  path `/.kubescape-no-merge-exec/` (a target path never ends in `/`). It has
+  container `kubescape.io/no-merge-class` (not a Kubernetes container name)
+  and the path `/.kubescape-no-merge-exec/` (a target path never ends in
+  `/`, so no known path matches it). The container conjunct also makes it
+  known false when the target path is unknown, in IG's reference evaluator
+  and on the shared product (IG #112 on; before it, such an exec was
+  blocked on the Strict route as an operational error), so the rule never
+  makes an exec undecided. It has
   no `fromImage`: it keeps the executable-mapping gate (which judges allow
   rules) and never makes the merged policy need a sealed image set. The same rule, in
   the route's class, is added when every rule is left out (the engine refuses
@@ -4554,6 +4620,89 @@ implements an observation interface: a denied connect is not a connection.
   `Service.SectionExporterStats()`. Denies the kernel could not report (ring
   buffer full, rate limited) are in each gadget's verdict counters, exposed
   by `Service.SectionVerdictStats()`.
+
+## Kernel tests in CI
+
+The workflow `.github/workflows/enforcement-kernel-tests.yaml` (job
+"enforcement kernel tests (amd64 6.12)" and "(amd64 6.18)") runs the kernel
+test suites of the privilege, network and file gadgets: the build tags
+`privilege_kernel`, `network_kernel` and `file_kernel` of
+`pkg/ebpf/gadgets/enforce_*/runtime`. It runs on pull requests that change
+`pkg/ebpf/gadgets/enforce_*`, `pkg/ebpf/gadgets/common`, `scripts/kernel-tests`
+or the workflow, and by hand (`workflow_dispatch`). It is informational: it
+is not a required check yet.
+
+Each kernel is a `ghcr.io/inspektor-gadget/ci-kernels` image pinned by
+digest, booted with vimto (v0.4.0), one VM per suite. `scripts/kernel-tests/build.sh`
+builds the three gadget images, exports them, compiles the test binaries
+(`go test -c`) and the static file test helpers
+(`file-helper.c` and `memread.c` in
+`pkg/ebpf/gadgets/enforce_file/runtime/testdata/`).
+`scripts/kernel-tests/vm-run.sh` runs one suite in the VM:
+
+- It mounts cgroup v2 and a tmpfs on `/dev/shm`, then moves into a mount
+  namespace whose root is a bind mount of the VM root. vimto runs the command
+  in a chroot, where the kernel refuses `CLONE_NEWUSER`, which the root
+  barrier self-test needs.
+- The VM has no container runtime. `scripts/kernel-tests/bin/docker` stands in
+  for the docker CLI the tests call (`run -d`, `exec`, `cp`, `inspect`,
+  `rm -f`). A container is a cgroup under `/sys/fs/cgroup/kernel-test/` and a
+  process in its own pid and mount namespaces. Its root is an overlay of the
+  VM root with a tmpfs upper layer (`inspect` reports it as `overlay2`), with
+  `/etc/hostname` bind-mounted from that tmpfs and its own `/dev/shm`, as
+  Docker does. It has Docker's default capability bounding set plus the
+  `--cap-add` names of `run`. `exec` enters the namespaces first and then the
+  cgroup, as runc does, and runs the command with Docker's default `PATH`,
+  not the caller's.
+- A container that does not start stops the suite before its tests run,
+  and the cleanup gets only the IDs of started containers. The fake
+  `docker rm` refuses an ID that is not 64 hex digits before it removes
+  anything. `scripts/kernel-tests/test.sh` checks both without a VM; the job
+  runs it before the build.
+- The network suite uses its local cgroup mode (`NETWORK_LOCAL_CGROUPS=1`),
+  with a `sit0` default route for the egress probes.
+- The file suite runs twice: the bound container with `CAP_SYS_ADMIN` and
+  `CAP_SYS_PTRACE` (mounts and the barrier syscalls need them), and the
+  security attributes case alone with Docker's default capabilities (it needs
+  a container without `CAP_SYS_ADMIN`). That run fails unless the case passes, so
+  a renamed or removed case cannot leave it green.
+
+The VM's root file system is the runner's (vimto shares it read-only), so
+the commands the tests run in a container are the runner's. The job pins
+`ubuntu-24.04`: the tests match the GNU coreutils message for EPERM
+("Operation not permitted"), and the uutils coreutils of Ubuntu 26.04 print
+"Permission denied" for EPERM too. The job runs vimto with stdin from
+`/dev/null`: with the runner's stdin pipe, vimto never starts the command.
+
+The job sets `CI`, so a test whose fixture or kernel feature is missing fails
+instead of skipping (`skipOrFail` in each suite). The tests the VM cannot run
+are excluded by name in `vm-run.sh`:
+
+| Suite | Excluded | Reason |
+| --- | --- | --- |
+| file | `TestGadgetWithInspektorGadgetAlone/exec_and_healthcheck_under_write_default_deny` | Needs Docker's healthcheck runner. |
+| network | `TestGadgetWithInspektorGadgetAlone/docker_run_under_default_deny` | Needs a container runtime that starts a container in a bound parent cgroup. |
+| privilege | `TestTaskAllocCoexistence` | Needs a container whose `/bin/sh` is busybox. |
+| privilege | `TestRuntimeHooksJudgedWithoutExemption`, `TestRuntimeHooksAreNotArmed`, `TestExactStrictParentDeniesDescendants`, `TestWrongRuntimeNamespaceStillJudgesWorkload` | Need runc and a busybox root file system (`PRIVILEGE_ROOTFS`). |
+
+The tests of `exec_coexist_kernel`, `sandboxpolicy_kernel`,
+`root_barrier_kernel` and `verdict_kernel` do not run in this job.
+
+To run a suite locally, from the repository root, with root through sudo, Go,
+ig, qemu and vimto:
+
+```sh
+scripts/kernel-tests/build.sh "$PWD/.kernel-tests" local
+sudo vimto -kernel ghcr.io/inspektor-gadget/ci-kernels@sha256:8f479c8e5e5e4cb5c55fc5586a54cc64fb8f0d4f914d4503cd1121f4fa28fb5e \
+  -memory 4096M exec -- "$PWD/scripts/kernel-tests/vm-run.sh" "$PWD/.kernel-tests" local file
+```
+
+The suite is `file`, `file-default-caps`, `network` or `privilege`. Test
+flags after the suite are passed to the test binary (for example
+`-test.run TestName`). `build.sh` tags the images `local` in the local ig
+store. Set `CI=true` and add `--preserve-env=CI` to sudo to run as the job
+does. On amd64 runners each kernel takes about 12 minutes (build about 2 to
+5 minutes, network about 1, file about 2, privilege about 4).
 
 ## Identity section
 

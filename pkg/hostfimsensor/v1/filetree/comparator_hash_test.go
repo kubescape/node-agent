@@ -30,7 +30,13 @@ func sampledFile(t *testing.T) (*FileNode, string) {
 	require.NoError(t, err)
 	node := tree.FindNode("file")
 	require.NotNil(t, node)
-	require.False(t, node.sampledCtime.IsZero(), "the platform must report a status change time")
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	ctime, ok := statusChangeTime(stat)
+	require.True(t, ok, "the platform must report a status change time")
+	require.Equal(t, ctime, node.Ctime)
 	return node, root
 }
 
@@ -56,7 +62,7 @@ func waitForLaterChangeTime(t *testing.T, last time.Time) {
 // emit the hash of the new content with the metadata of the sampled file.
 func TestHashOfAFileRewrittenBeforeHashingIsOmitted(t *testing.T) {
 	node, root := sampledFile(t)
-	waitForLaterChangeTime(t, node.sampledCtime)
+	waitForLaterChangeTime(t, node.Ctime)
 
 	require.NoError(t, os.WriteFile(node.Path, []byte("BBBB"), 0o600))
 	require.NoError(t, os.Chtimes(node.Path, node.Mtime, node.Mtime))
@@ -94,7 +100,7 @@ func TestHashOfAFileWrittenDuringReadIsOmitted(t *testing.T) {
 		rewrite func(*testing.T, *FileNode)
 	}{
 		{"same size, modification time restored", func(t *testing.T, node *FileNode) {
-			waitForLaterChangeTime(t, node.sampledCtime)
+			waitForLaterChangeTime(t, node.Ctime)
 			require.NoError(t, os.WriteFile(node.Path, []byte("BBBB"), 0o600))
 			require.NoError(t, os.Chtimes(node.Path, node.Mtime, node.Mtime))
 		}},

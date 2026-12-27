@@ -100,15 +100,24 @@ func (e *BindingRefusedError) Error() string {
 	return fmt.Sprintf("%s binding refused: %s", e.Section, e.Detail)
 }
 
-// ExecBindingTerminal is the Ready reason of a policy whose Audit exec
-// binding IG will never publish again (ExecBindingTerminalError with Audit):
-// for example a refused root-task adoption at its first publication (the
-// container forked or exec'd while it was adopted, typically after an agent
-// restart), or a route IG withdrew after an unconfirmed first publication.
-// The route is gone for the cgroup's lifetime: the container runs without
-// exec coverage, nothing is retried, and coverage returns when the container
-// restarts (a new cgroup binds afresh).
+// ExecBindingTerminal is the Ready reason (Ready False) of a policy with an
+// exec binding IG will never publish again (ExecBindingTerminalError): for
+// example a refused root-task adoption (the container forked or exec'd
+// before it was adopted: an exec section added to a running container, or
+// an agent restart), or a route IG withdrew. The route is gone for the
+// cgroup's lifetime: nothing is retried, and exec enforcement returns only
+// when the container restarts (a new cgroup binds afresh). Audit and Strict
+// alike, also when the policy binds other sections, but only when every
+// unconfirmed binding of the policy is unconfirmed by that alone; otherwise
+// ProtectionUnconfirmed. The message counts the containers.
 const ExecBindingTerminal = "ExecBindingTerminal"
+
+// Ready messages of ExecBindingTerminal (count of terminal containers):
+// every terminal binding Audit, or not.
+const (
+	execTerminalAuditMessage  = "exec coverage ended for %d running container(s) of this policy; it returns when they restart (kubectl rollout restart the workload)"
+	execTerminalStrictMessage = "IG no longer accepts the exec policy of %d running container(s) of this policy (adoption refused or route withdrawn): exec is not enforced as written, and a Strict route may fail closed (over-block), until they restart (kubectl rollout restart the workload)"
+)
 
 // execCoverageEndedMessage is the Ready message of ExecBindingTerminal.
 const execCoverageEndedMessage = "exec coverage ended for this container; it returns when the container restarts"
@@ -118,9 +127,10 @@ const execCoverageEndedMessage = "exec coverage ended for this container; it ret
 // Strict latched fail-closed until its cgroup is empty) or withdrew its
 // route. Every later publication is refused at once without asking IG.
 // Audit is derived from the binding's current plan on every call (see
-// ExecPlanAuditOnly), never from the class IG latched: only an Audit-only
-// plan reports ExecBindingTerminal, because nothing enforces it. Any other
-// terminal binding stays ProtectionUnconfirmed.
+// ExecPlanAuditOnly), never from the class IG latched: an Audit-only plan
+// reports ExecBindingTerminal (nothing enforces it, nothing to confirm).
+// Any other terminal binding is unconfirmed and reports ExecBindingTerminal
+// only when it is its policy's sole unconfirmed cause (terminalOnly).
 type ExecBindingTerminalError struct {
 	Audit bool
 	Err   error
@@ -179,6 +189,42 @@ func unavailableReason(err error) (string, string, bool) {
 		return ExecBindingTerminal, execCoverageEndedMessage, true
 	}
 	return "", "", false
+}
+
+// terminalOnly: err holds an ExecBindingTerminalError and no other cause
+// than such ones and errProtectionUnconfirmed (wrappers aside).
+func terminalOnly(err error) bool {
+	return onlyCause(err, func(e error) bool { _, ok := e.(*ExecBindingTerminalError); return ok })
+}
+
+// terminalExecs counts the distinct ExecBindingTerminalErrors in err (a
+// policy's failures joined over all its bindings), also inside a
+// protectionError; audit: every one is Audit.
+func terminalExecs(err error) (n int, audit bool) {
+	seen := map[*ExecBindingTerminalError]bool{}
+	audit = true
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecBindingTerminalError:
+			seen[u] = true
+			audit = audit && u.Audit
+			return
+		case *protectionError:
+			walk(u.error)
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return len(seen), audit
 }
 
 // countTerminalDenied counts the distinct denied ExecBindingTerminalErrors

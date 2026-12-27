@@ -30,6 +30,8 @@ type fakeBackend struct {
 	failKeys map[string]bool
 	// failErr, when set, is the error of a failing Replace.
 	failErr error
+	// failErrFor, when set, is the error of a failing Replace per key.
+	failErrFor func(key string) error
 	// unconfirmedErr, when set, is the health error of an unconfirmed
 	// binding.
 	unconfirmedErr error
@@ -84,6 +86,9 @@ func (b *fakeBackend) Replace(_ context.Context, binding Binding, plan Plan) (Re
 		b.replacements++
 	}
 	if b.fail || b.failKeys[key] {
+		if b.failErrFor != nil {
+			return ReplaceResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, b.failErrFor(key)
+		}
 		if b.failErr != nil {
 			return ReplaceResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, b.failErr
 		}

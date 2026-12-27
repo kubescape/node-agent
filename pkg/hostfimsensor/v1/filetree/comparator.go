@@ -283,9 +283,15 @@ func contentIsDifferent(oldNode, newNode *FileNode) bool {
 	return !oldNode.Ctime.Equal(newNode.Ctime) && !attributesAreDifferent(oldNode, newNode)
 }
 
-// attributesAreDifferent checks if the permissions or the owner differ. The fanotify backend
-// reports both as chmod too.
+// attributesAreDifferent checks if the permissions, the owner or the hard links of a file differ. The
+// fanotify backend reports the permissions and the owner as chmod too.
 func attributesAreDifferent(oldNode, newNode *FileNode) bool {
+	// A new or removed hard link also changes the status change time, but is not a write. A file that
+	// replaces another one has its own links. The link count of a directory changes with its
+	// subdirectories, which are compared one by one.
+	if !newNode.IsDir && isSameFile(oldNode, newNode) && oldNode.Nlink != newNode.Nlink {
+		return true
+	}
 	return os.FileMode(oldNode.Mode)&^os.ModeType != os.FileMode(newNode.Mode)&^os.ModeType ||
 		oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
 }
@@ -296,9 +302,11 @@ func isSameFile(oldNode, newNode *FileNode) bool {
 		os.FileMode(oldNode.Mode).Type() == os.FileMode(newNode.Mode).Type()
 }
 
-// IsWrite checks if the change is a write to a file that stays, not a replaced file
+// IsWrite checks if the change is a write to a file that stays, not a replaced file. If only the
+// status change time is new, it can also be another change, which must not hide a later write.
 func (c *FileChange) IsWrite() bool {
-	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode)
+	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode) &&
+		(c.OldNode.Size != c.NewNode.Size || !c.OldNode.Mtime.Equal(c.NewNode.Mtime))
 }
 
 // ConvertToFimEvents converts file changes to FIM events
@@ -430,12 +438,7 @@ func matchesSampledFile(node *FileNode, info os.FileInfo) bool {
 	}
 
 	ctime, hasCtime := statusChangeTime(stat)
-	sampledCtime := node.sampledCtime
-	if sampledCtime.IsZero() && !node.Ctime.IsZero() && hasCtime {
-		// Nodes built without SetMetadata can still carry the sampled status change time.
-		sampledCtime = node.Ctime
-	}
-	if !sampledCtime.IsZero() && (!hasCtime || !ctime.Equal(sampledCtime)) {
+	if hasCtime && !node.Ctime.IsZero() && !ctime.Equal(node.Ctime) {
 		return false
 	}
 

@@ -30,7 +30,16 @@ const (
 	defaultSyslogReconnectCooldown = 5 * time.Second
 )
 
-// SyslogExporter is an exporter that sends alerts to syslog
+// SyslogExporter is an exporter that sends alerts to syslog.
+//
+// All alerts of one SyslogExporter are written on one connection, under
+// connMu, which a send holds for its whole write, including a reconnect and
+// retry after a failed write. While a FIM batch is stalled on a slow receiver
+// or waiting for a dial, a rule or malware alert sent through the same
+// instance waits until that FIM write, or its recovery, finishes and releases
+// the lock. Do not share an instance between runtime alerts and FIM:
+// node-agent builds a separate ExporterBus, and with it a separate
+// SyslogExporter, for each of them (see InitExporters).
 type SyslogExporter struct {
 	writer            *syslog.Writer
 	connMu            sync.Mutex

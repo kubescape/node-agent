@@ -17,6 +17,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
 | `TestExecMultiPolicyE2EKernel` | SUB-10872: one exec policy binds alone, then a second one (Strict) is added: both bind as one merged route, both enforced, verdicts name the deciding policy and rule; with `IG_EXEC_E2E_MODE=audit` for the first policy, adding the Strict one is the live Audit to Strict switch of the merged plan. Removing the Strict one republishes the other in place with no gap (births loops); in audit mode that removal is refused and the last-good merged route stays. A third policy merges under the route's ID. Passed in both modes on 6.12.113 (containerd, product image of IG `99c2cf810d12`) |
 | `TestExecMergeClassRuleE2EKernel` | SUB-10872: a merged route whose only enforce rule is the merge's class rule (an enforce default-allow policy with an audit rule, and an audit default-deny policy) binds on the product, both policies Ready, and the class rule decides nothing: the audited path runs with its would-deny, the allowed one runs. Passed on 6.12.113 (IG `99c2cf810d12`) |
+| `TestSourcePlaceholderE2EKernel` | SUB-10908, SUB-10917: execs whose target path is unknown (a path over 255 bytes, a deleted file). A sources-only policy with no resolved exec rule (the placeholder) decides them without the path: they run, Strict and Audit, and are reported as allows with reason `section_default` and the route's exec class (2 Strict, 1 Audit). The control, a default-allow exec section with a path deny rule, is UNKNOWN without the path: on its Strict route they are blocked (rc 126) and reported as enforced denies with reason `operational_error`. The policy stays Ready. Passed on 6.12.113 (IG `a35c76099fea`); fails on IG `e1681ad3a136`, where the sources-only policy was blocked under Strict and reported `uncertain_facts` under Audit |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -163,6 +164,17 @@ again after the removal, in audit mode no x birth is refused.
 
 The test creates and removes its pod (`slot-class`); `IG_EXEC_E2E_MODE` is not read.
 
+### Unknown target path (`TestSourcePlaceholderE2EKernel`)
+
+```sh
+./igbackend.test -test.run '^TestSourcePlaceholderE2EKernel$' -test.v -test.count=1
+```
+
+Three cases, each with its own pod (`slot-unknown-<case>`) and policy:
+`strict-sources`, `strict-exec` (the default-allow control) and
+`audit-sources`. The pods use the `pods.sh` command `unknown`;
+`IG_EXEC_E2E_MODE` is not read.
+
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 
 ```sh
@@ -182,11 +194,21 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_POD_NAME=slot-r1 IG_EXEC_E2E_POD
 
 The test asserts the table: an IG refusal names IG's reason
 (`AdoptionUserNamespaceNotHost`, `AdoptionRootNotNamespaceRoot`) in
-`status.error`; it creates two fresh `serve` pods and expects both protected
-while a node-agent refusal runs, and both after the refused pod is removed.
-While an IG refusal runs, the refused pod keeps its slot, so the test expects
-as many of the two as the other slots allow: both with the product's 32 slots,
-one with 2 slots.
+`status.error`. The slot column is checked with binds. The test creates one
+fresh `serve` pod more than the free slots: the profile's `Bindings` (32 in
+the product) after a node-agent refusal, `Bindings - 1` while an IG refusal
+holds its slot. It records each container's last exec `Replace` error. While
+the refused pod runs, every fresh pod but one must be protected, and exactly
+one must be refused with `ErrSharedBindingCapacity` (no other error), and
+each refresh must report Ready False. After
+the refused pod is removed, every fresh pod must bind and be protected after
+an IG refusal (its slot was released), and still all but one after a
+node-agent refusal (it held no slot). After an IG refusal, recovery also
+requires a refresh that returns no error. So the test fails if an IG refusal's
+slot is freed while the pod runs, if it is not freed within 120 s of the
+removal, or if a node-agent refusal takes a slot. With 32 slots, a run
+creates 32 fresh pods after an IG refusal (31 free slots and one more) and 33
+after a node-agent refusal (32 and one more).
 
 ### Slot recycle (`TestExecSlotRecycleE2EKernel`)
 
@@ -196,9 +218,28 @@ IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_ROUNDS=3 \
 ```
 
 Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
-reason), removes it, waits for its slot to leave IG's status, then binds two
-fresh pods. With 32 slots, the two fresh binds would also succeed without that
-release; the release is shown by the slot leaving IG's status.
+reason). While the refused pod runs, the test binds fresh `serve` pods into
+every other slot (`Bindings - 1`, 31 in the product). IG releases a refused
+slot once its TASK account drained (IG `fullruntime` README, "Refused
+adoptions"): under Strict once the cgroup is empty, under Audit at once for
+`fork` (no task was marked) and once the marked init exits for `userns`. So
+one more pod must be refused with `ErrSharedBindingCapacity` (the refused
+pod holds its slot), except under Audit for `fork`, where it must bind (the
+slot was released at once). The test then removes the refused pod and waits
+for its slot to leave IG's status. A pod that was left out must then bind
+(retried for 30 s): the slot was released. Then it withdraws and removes
+every fresh pod. A bind that is refused
+for capacity is retried for 30 s, except the one bind that must be refused,
+because a slot withdrawn just before can still be recycling. Each refusal
+creates 32 fresh pods.
+
+With IG `99c2cf81` (32 bindings), both slot checks passed on AL2023 6.12.113
+and 6.18.56 (x86): the controller refusal with an IG refusal (`userns`, race
+at 2) and a node-agent refusal (`userns-pre`) in both modes, and three slot
+recycle rounds in both modes. Both tests failed with IG changed to free a
+refused adoption's slot at the refusal, and with IG changed to never free
+it. arm64 was not run: no arm64 guest with containerd is available (arm64
+CI runs under TCG and only loads the programs).
 
 ### Exec binding hold (`TestExecHoldControllerE2EKernel`)
 
