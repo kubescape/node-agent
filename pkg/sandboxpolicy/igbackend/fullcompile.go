@@ -86,8 +86,10 @@ func fullPoliciesMerged(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) 
 //     label has no '/' or '.'). In IG's reference evaluator the
 //     actor.container conjunct is then known false for every exec, so the
 //     rule is known false also when the target path is UNKNOWN (Kleene AND).
-//     On the shared product (IG at the current pin) container and uid
-//     predicates do not decide yet (an IG bug under investigation): there an
+//     On the shared product (IG at the current pin) container predicates
+//     do not decide yet (an IG bug under investigation; a rule that also
+//     has a uid predicate fails the same way, since the container conjunct
+//     is checked first): there an
 //     exec whose target path is unknown is an UNKNOWN decision, which the
 //     Strict route blocks as an operational error, as on every Strict route.
 const (
