@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -15,9 +16,42 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
+const bindingResyncInterval = 5 * time.Second
+
+// An empty uid means whichever pod has this name now.
 type boundPod struct {
 	namespace, name string
 	uid             types.UID
+}
+
+// queueLostBindings restores finished containers whose binding is active but
+// whose Added never arrived: the rule binding cache drops a notification when
+// this watcher is too slow to take it. It must run on the notification loop.
+// There a Removed is either handled already, and the cache knows it, or still
+// waits and takes the pod out again.
+func (cw *ContainerWatcher) queueLostBindings(queue workqueue.TypedRateLimitingInterface[boundPod]) {
+	cw.admissionMu.Lock()
+	var finished []boundPod
+	if cw.removedAfterEOL != nil {
+		finished = cw.removedAfterEOL.Values()
+	}
+	cw.admissionMu.Unlock()
+	cw.bindingMu.Lock()
+	ifUnbound := cw.removeIfUnbound
+	cw.bindingMu.Unlock()
+	if ifUnbound == nil {
+		return
+	}
+	for _, key := range finished {
+		id := utils.CreateK8sPodID(key.namespace, key.name)
+		if cw.ruleManagedPods.Contains(id) || ifUnbound(id, func() {}) {
+			continue
+		}
+		cw.bindingMu.Lock()
+		cw.ruleManagedPods.Add(id)
+		cw.bindingMu.Unlock()
+		queue.Add(key)
+	}
 }
 
 // A binding can arrive after EOL removed the collection entry. Avoid a
@@ -77,7 +111,7 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key boundPod) e
 	if err != nil {
 		return err
 	}
-	if pod.UID != key.uid || !cw.missingRunningContainer(pod) {
+	if key.uid != "" && pod.UID != key.uid || !cw.missingRunningContainer(pod) {
 		return nil
 	}
 	client, closeClient, err := cw.discoveryRuntime(ctx)

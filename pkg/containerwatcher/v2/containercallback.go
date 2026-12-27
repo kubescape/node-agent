@@ -359,7 +359,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		// Every caller gets here after the end of profiling. A namespace
 		// exclusion can remove the container first: keep the EOL for its return.
 		if current == nil && cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
-			cw.rememberEOL(container.Runtime.ContainerID)
+			cw.rememberEOL(container)
 		}
 		return
 	}
@@ -417,7 +417,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 
 	remove := func() {
 		if cw.cfg.EnableRuntimeDetection {
-			cw.rememberEOL(container.Runtime.ContainerID)
+			cw.rememberEOL(container)
 		}
 		cw.removeContainer(container)
 	}
@@ -439,12 +439,12 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 // rememberEOL is called with admissionMu held. A removed instance may exit
 // without any further callback, so the number of entries is bounded.
 // Eviction conservatively lets a later admission profile to EOL.
-func (cw *ContainerWatcher) rememberEOL(containerID string) {
+func (cw *ContainerWatcher) rememberEOL(container *containercollection.Container) {
 	if cw.removedAfterEOL == nil {
 		const maxRemovedContainers = 4096
-		cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+		cw.removedAfterEOL, _ = lru.New[string, boundPod](maxRemovedContainers)
 	}
-	cw.removedAfterEOL.Add(containerID, struct{}{})
+	cw.removedAfterEOL.Add(container.Runtime.ContainerID, boundPod{namespace: container.K8s.Namespace, name: container.K8s.PodName})
 }
 
 func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {

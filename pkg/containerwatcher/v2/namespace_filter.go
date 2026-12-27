@@ -117,7 +117,7 @@ func (cw *ContainerWatcher) removeExcludedContainer(container *containercollecti
 	_, finished := cw.deferredEOL[podID][container]
 	cw.bindingMu.Unlock()
 	if finished {
-		cw.rememberEOL(container.Runtime.ContainerID)
+		cw.rememberEOL(container)
 	}
 	cw.removeContainer(container)
 }
@@ -137,7 +137,7 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 			continue
 		}
 		if cw.finishedWithoutBinding(container) {
-			// A later binding restores it, see restoreBoundPod.
+			// A later binding restores it, see restoreBoundPod and queueLostBindings.
 			continue
 		}
 		if cw.admitRunningContainer(container) {
@@ -164,8 +164,9 @@ func (cw *ContainerWatcher) finishedWithoutBinding(container *containercollectio
 	cw.bindingMu.Lock()
 	bound, ifUnbound := cw.ruleManagedPods.Contains(podID), cw.removeIfUnbound
 	cw.bindingMu.Unlock()
-	// The cache can know a binding whose Added is still in the queue.
-	return !bound && (ifUnbound == nil || ifUnbound(podID, func() {}))
+	// The cache can know a binding whose Added is still in the queue, or was
+	// lost. Without the cache nothing could restore the container later.
+	return !bound && ifUnbound != nil && ifUnbound(podID, func() {})
 }
 
 // admitRunningContainer reports whether this admission restored a runtime

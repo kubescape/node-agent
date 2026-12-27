@@ -28,6 +28,7 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		bind, unbind            func()
 		startUnbind, endUnbind  func()
 		exclude, include        func()
+		bindUnnoticed           func()
 		current                 func() *containercollection.Container
 		requireGone, requireOut func(string)
 	}
@@ -81,6 +82,28 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			cache.AddHandler(t.Context(), binding)
 			require.Eventually(t, func() bool { return cw.ruleManagedPods.Contains("default/web") }, 5*time.Second, time.Millisecond)
 			settle()
+		}
+		// Block the loop and fill its channel, so that the cache has to drop
+		// the Added. The second listener sees the event after the drop.
+		f.bindUnnoticed = func() {
+			t.Helper()
+			second := make(chan rulebindingmanager.RuleBindingNotify, 1)
+			cache.AddNotifier(&second)
+			filler := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "filler", Name: "filler"}})
+			cw.bindingMu.Lock()
+			notifications <- filler
+			blocked := assert.Eventually(t, func() bool { return len(notifications) == 0 }, 5*time.Second, time.Millisecond)
+			for blocked && len(notifications) < cap(notifications) {
+				notifications <- filler
+			}
+			cache.AddHandler(t.Context(), binding)
+			select {
+			case <-second:
+			case <-time.After(5 * time.Second):
+				blocked = false
+			}
+			cw.bindingMu.Unlock()
+			require.True(t, blocked, "the cache must have dropped the notification")
 		}
 		f.startUnbind = func() { cache.DeleteHandler(t.Context(), binding) }
 		f.endUnbind = func() {
@@ -157,6 +180,25 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.bind()
 		f.include()
 		restored(f)
+		f.unbind()
+		f.requireGone("unbinding must release the finished container")
+	})
+	t.Run("finished_then_binding_lost_after_inclusion", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		other := makeTestContainer("other", "default", "other", "app", 2)
+		f.cw.containerCollection.AddContainer(other)
+		f.cw.unregisterContainer(other)
+		f.exclude()
+		f.include()
+		f.requireOut("re-inclusion must not restart a finished container that no rule needs")
+		f.bindUnnoticed()
+		assert.Eventually(t, func() bool { return f.current() != nil }, 15*time.Second, 10*time.Millisecond)
+		t.Logf("bound, notification dropped: monitored=%t", f.current() != nil)
+		restored(f)
+		require.False(t, f.cw.ruleManagedPods.Contains("default/other"), "no binding selects this pod")
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
 	})
