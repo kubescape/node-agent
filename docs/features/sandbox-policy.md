@@ -896,15 +896,17 @@ the agent: it is reported as above, with the reason (it wraps
   exports as an enforced deny with reason `operational_error` and no rule.
   On an Audit route the exec runs and is only reported (an allow with reason
   `uncertain_facts`, not a would-deny, when no rule or default denies it).
-  Every section that denies by path gets such a rule, the path-only
-  node-agent loader deny rule (`node-agent-loader-deny`), and on the shared
+  A section that denies by path has one: the path-only loader deny rule
+  that node-agent adds (`node-agent-loader-deny`), or, when an authored
+  allow rule names a loader and none is added, its own path deny rules
+  whose other conjuncts are not known false. On the shared
   product a sources policy with no resolved exec rule gets one through its
   placeholder rule, whose container predicate does not decide yet (see
   `sourcePlaceholderRule` below). A policy whose rules have
   no target-path predicate (for example only `actor.uid` rules, or a default
   with no rules) decides such an exec by those rules or its default. The
-  kernel e2e `TestSourcePlaceholderE2EKernel` pins the sources policy and a
-  path-deny control, under Strict and Audit.
+  kernel e2e `TestSourcePlaceholderE2EKernel` pins the sources policy under
+  Strict and Audit, and a path-deny control under Strict.
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
