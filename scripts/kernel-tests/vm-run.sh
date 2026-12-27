@@ -12,9 +12,9 @@
 # /dev, /proc, /sys and the shared directories (the repository and DIR)
 # bound in. (A recursive bind of / would also take the share vimto mounts
 # over it.)
-set -eu
+set -eu -o pipefail
 [ $# -ge 3 ] || { echo "usage: $0 DIR TAG SUITE [test flags...]" >&2; exit 2; }
-dir=$1 tag=$2 suite=$3
+dir=$(cd "$1" && pwd) tag=$2 suite=$3
 shift 3
 repo=$(pwd)
 
@@ -26,13 +26,13 @@ if [ -z "${KERNEL_TEST_ROOT:-}" ]; then
 		set -e
 		mount --make-rprivate /
 		n=/tmp/kernel-test-root
-		mkdir -p $n
-		mount --bind / $n
+		mkdir -p "$n"
+		mount --bind / "$n"
 		for m in /dev /proc /sys "$1" "$2"; do
-			mkdir -p $n$m
-			mount --rbind $m $n$m
+			mkdir -p "$n$m"
+			mount --rbind "$m" "$n$m"
 		done
-		cd $n
+		cd "$n"
 		mkdir -p .old
 		pivot_root . .old
 		umount -l /.old
@@ -64,16 +64,23 @@ file | file-default-caps)
 	if [ "$suite" = file ]; then
 		caps=(--cap-add SYS_ADMIN --cap-add SYS_PTRACE)
 		sel=(-test.skip 'TestGadgetWithInspektorGadgetAlone/^(exec_and_healthcheck_under_write_default_deny|security_attributes_keep_the_capability_check)$')
+		want=
 	else
 		caps=()
 		sel=(-test.run 'TestGadgetWithInspektorGadgetAlone/^security_attributes_keep_the_capability_check$')
+		# A selection that matches no subtest still passes: require the case.
+		# Not with test flags of the caller, which may select other tests.
+		want=
+		[ $# -gt 0 ] || want='--- PASS: TestGadgetWithInspektorGadgetAlone/security_attributes_keep_the_capability_check '
 	fi
 	start "${caps[@]}"
 	start
 	env FILE_KERNEL_TEST=1 FILE_IMAGE_ARCHIVE="$dir/file.tar" FILE_IMAGE="enforce_file:$tag" \
 		FILE_CONTAINER_ID="${ids[0]}" FILE_CGROUP_PATH="/kernel-test/${ids[0]}" \
 		FILE_OTHER_CONTAINER_ID="${ids[1]}" FILE_HELPER_BINARY="$dir/file-helper" FILE_MEMORY_HELPER="$dir/memread" \
-		"$dir/file.test" -test.v -test.count=1 -test.timeout=10m "${sel[@]}" "$@" ;;
+		"$dir/file.test" -test.v -test.count=1 -test.timeout=10m "${sel[@]}" "$@" |
+		awk -v want="$want" '{ print; fflush() } want != "" && index($0, want) { seen = 1 }
+			END { if (want != "" && !seen) { print "vm-run: no \"" want "\" line" >"/dev/stderr"; exit 1 } }' ;;
 privilege)
 	# Excluded: TestTaskAllocCoexistence needs a container whose /bin/sh is
 	# busybox; the runtime hook tests need runc and a busybox root file

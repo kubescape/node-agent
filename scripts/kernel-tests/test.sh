@@ -31,9 +31,14 @@ check "vm-run.sh does not run the suite" '[ ! -e "$t/ran" ]'
 check "vm-run.sh passes no empty ID to docker rm" '! grep -q "^\[\]$" "$t/rm" 2>/dev/null'
 
 # The fake docker refuses an empty or malformed ID before any cleanup.
+# A valid ID of no container is accepted: a refusal is the ID check, not a
+# shim that does not run.
+"$here/bin/docker" rm -f "$(printf '%064d' 0)" >"$t/err" 2>&1
+rc=$?
+check "docker rm -f of a valid absent ID succeeds" '[ $rc = 0 ] && [ ! -s "$t/err" ]'
 for id in "" . .. ../x "$(printf '%063d' 0)" "$(printf '%064d' 0)/x"; do
-	"$here/bin/docker" rm -f "$id" >/dev/null 2>&1
+	"$here/bin/docker" rm -f "$id" >"$t/err" 2>&1
 	rc=$?
-	check "docker rm -f '$id' is refused" '[ $rc != 0 ]'
+	check "docker rm -f '$id' is refused" '[ $rc != 0 ] && grep -q "invalid container ID" "$t/err"'
 done
 exit $fail

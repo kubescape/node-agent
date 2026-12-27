@@ -2460,7 +2460,8 @@ func fillIn(t *testing.T, filler, dir string, c ContainerIdentity) (n, errno int
 //
 // A freed credential leaves the record after an RCU grace period, so the
 // first 12 bindings can end a few entries short of their quotas. The 13th
-// then takes what is left below the pressure level before its share applies:
+// then takes what is left below the pressure level, or its share when that is
+// more (the share applies once the record is past the pressure level):
 // each binding is checked against the record fill it starts from, read once
 // it has settled.
 func TestCredRecordShareUnderPressure(t *testing.T) {
@@ -2534,8 +2535,8 @@ func TestCredRecordShareUnderPressure(t *testing.T) {
 			t.Fatalf("binding %d: the record grew by %d entries for %d credentials", i, int(used1)-used0, n)
 		case i < full && (n > quota || n < quota-5):
 			t.Fatalf("binding %d: %d credentials, want its quota %d (the record is under the pressure level)", i, n, quota)
-		case i >= full && n+c > room+share:
-			t.Fatalf("binding %d: %d credentials (and %d of its own) from a record of %d, want at most the %d left below the pressure level and its share %d", i, n, c, used0, room, share)
+		case i >= full && n+c > max(room, share):
+			t.Fatalf("binding %d: %d credentials (and %d of its own) from a record of %d, want at most the larger of the %d left below the pressure level and its share %d", i, n, c, used0, room, share)
 		case i > full && n > share:
 			t.Fatalf("binding %d: %d credentials past the pressure level, want at most its share %d", i, n, share)
 		}

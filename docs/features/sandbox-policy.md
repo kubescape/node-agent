@@ -4533,7 +4533,8 @@ builds the three gadget images, exports them, compiles the test binaries
 - The file suite runs twice: the bound container with `CAP_SYS_ADMIN` and
   `CAP_SYS_PTRACE` (mounts and the barrier syscalls need them), and the
   security attributes case alone with Docker's default capabilities (it needs
-  a container without `CAP_SYS_ADMIN`).
+  a container without `CAP_SYS_ADMIN`). That run fails unless the case passes, so
+  a renamed or removed case cannot leave it green.
 
 The VM's root file system is the runner's (vimto shares it read-only), so
 the commands the tests run in a container are the runner's. The job pins
