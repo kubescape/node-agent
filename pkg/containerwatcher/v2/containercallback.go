@@ -355,7 +355,12 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) {
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
-	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+	if current := cw.containerCollection.GetContainer(container.Runtime.ContainerID); current != container {
+		// Every caller gets here after the end of profiling. A namespace
+		// exclusion can remove the container first: keep the EOL for its return.
+		if current == nil && cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
+			cw.rememberEOL(container.Runtime.ContainerID)
+		}
 		return
 	}
 	k8sPodID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)

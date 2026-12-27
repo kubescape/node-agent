@@ -26,6 +26,7 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		*testing.T
 		cw                      *ContainerWatcher
 		bind, unbind            func()
+		startUnbind, endUnbind  func()
 		exclude, include        func()
 		current                 func() *containercollection.Container
 		requireGone, requireOut func(string)
@@ -81,12 +82,13 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			require.Eventually(t, func() bool { return cw.ruleManagedPods.Contains("default/web") }, 5*time.Second, time.Millisecond)
 			settle()
 		}
-		f.unbind = func() {
+		f.startUnbind = func() { cache.DeleteHandler(t.Context(), binding) }
+		f.endUnbind = func() {
 			t.Helper()
-			cache.DeleteHandler(t.Context(), binding)
 			require.Eventually(t, func() bool { return !cw.ruleManagedPods.Contains("default/web") }, 5*time.Second, time.Millisecond)
 			settle()
 		}
+		f.unbind = func() { t.Helper(); f.startUnbind(); f.endUnbind() }
 		f.exclude = func() {
 			t.Helper()
 			apply(excluded)
@@ -157,6 +159,60 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		restored(f)
 		f.unbind()
 		f.requireGone("unbinding must release the finished container")
+	})
+	// The exclusion can win against each of the callers of unregisterContainer.
+	// These cases replay that order step by step.
+	reincluded := func(f fixture) {
+		f.Helper()
+		f.include()
+		f.requireOut("the end of profiling must survive the exclusion")
+		f.bind()
+		restored(f)
+		f.unbind()
+		f.requireGone("unbinding must release the finished container")
+	}
+	t.Run("excluded_before_eol_is_handled", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		c := f.current()
+		f.exclude()
+		f.cw.unregisterContainer(c)
+		reincluded(f)
+	})
+	t.Run("excluded_while_restoring", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		f.unbind()
+		f.cw.unregisterContainer(f.current())
+		c := makeTestContainer("current", "default", "web", "app", 1)
+		require.True(t, f.cw.admitRunningContainer(c), "the restored container had finished")
+		f.exclude()
+		f.cw.unregisterContainer(c)
+		reincluded(f)
+	})
+	t.Run("excluded_while_unbinding", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		c := f.current()
+		f.cw.unregisterContainer(c)
+		deferred := func() int {
+			f.cw.bindingMu.Lock()
+			defer f.cw.bindingMu.Unlock()
+			return len(f.cw.deferredEOL)
+		}
+		require.Equal(t, 1, deferred())
+		// Holding admissionMu stops the unbind after it took the deferred EOL,
+		// so the exclusion no longer finds one.
+		f.cw.admissionMu.Lock()
+		f.startUnbind()
+		taken := assert.Eventually(t, func() bool { return deferred() == 0 }, 5*time.Second, time.Millisecond)
+		f.cw.removeContainer(c)
+		f.cw.admissionMu.Unlock()
+		require.True(t, taken)
+		f.endUnbind()
+		f.exclude()
+		reincluded(f)
 	})
 	stillProfiling := func(f fixture) {
 		f.Helper()
