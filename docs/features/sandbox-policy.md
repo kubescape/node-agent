@@ -4635,7 +4635,10 @@ print EPERM as "Permission denied", as GNU coreutils print EACCES). A deny
 is a command that fails while the gadget makes an enforced deny verdict of
 a path the command names, or a pathless deny (a fault, the root barrier, an
 unresolved path) where the test then checks that verdict (`judgeDenied` in `pkg/ebpf/gadgets/enforce_file/runtime/denied_test.go`,
-checked by `TestJudgeDenied` in the unit tests). The job runs vimto with
+checked by `TestJudgeDenied` in the unit tests). The program clears the path
+of a verdict when another task on the CPU overwrote its path scratch, so a
+named command whose only denies have no path is run again, up to 3 times;
+the commands the tests deny are safe to repeat. The job runs vimto with
 stdin from `/dev/null`: with the runner's stdin pipe, vimto never starts
 the command.
 

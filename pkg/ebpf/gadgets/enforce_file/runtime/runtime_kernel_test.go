@@ -44,6 +44,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -273,13 +274,24 @@ func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
 var pathless = []string{""}
 
 // deniedAt is denied with the paths a deny verdict may name; nil: any.
+// When the only denies have no path (errAmbiguous), it runs the command
+// again, up to 3 times, each with a new mark: every command given to
+// denied and deniedAt must be safe to repeat.
 func (f *kernelFixture) deniedAt(t *testing.T, container, cmd string, paths []string) {
 	t.Helper()
-	from := f.mark()
-	code, out := f.sh(t, container, cmd)
-	t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
-	if err := judgeDenied(code, f.verdictsSince(from, code != 0, paths), paths); err != nil {
-		t.Errorf("%s: want a deny: %v (rc %d: %s)", cmd, err, code, out)
+	for try := 1; ; try++ {
+		from := f.mark()
+		code, out := f.sh(t, container, cmd)
+		t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
+		err := judgeDenied(code, f.verdictsSince(from, code != 0, paths), paths)
+		if errors.Is(err, errAmbiguous) && try < 3 {
+			t.Logf("%s: %v; again", cmd, err)
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: want a deny: %v (rc %d: %s, try %d)", cmd, err, code, out, try)
+		}
+		return
 	}
 }
 
@@ -851,8 +863,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.waitVerdict(t, verdict{rule: "new-names/aws", deny: 1, mode: 2, access: accessNewName, path: "/root/.aws"})
 		f.denied(t, f.id, "ln -s /tmp/aws /root/.aws")
 		f.ok(t, f.id, "test ! -e /root/.aws && test ! -L /root/.aws")
-		// An empty /root/.aws replaced by the directory.
-		f.denied(t, f.id, "mkdir /root/.aws && mv -T /tmp/aws /root/.aws")
+		// An empty /root/.aws replaced by the directory (-p: denied may run
+		// the command again, and the first run made /root/.aws).
+		f.denied(t, f.id, "mkdir -p /root/.aws && mv -T /tmp/aws /root/.aws")
 		f.ok(t, f.id, "test ! -e /root/.aws/config && echo c > /root/.aws/credentials && rm -r /root/.aws && mv /tmp/aws /root/aws2 && rm -r /root/aws2")
 		// Review 2 finding 4: write denied on /etc/ld.so.preload, create
 		// allowed. A new name that does not exist yet is a write.
@@ -1001,14 +1014,23 @@ func (w *worker) ok(t *testing.T, cmd string) {
 	}
 }
 
+// denied: as kernelFixture.denied, with the same retry on errAmbiguous.
 func (w *worker) denied(t *testing.T, cmd string) {
 	t.Helper()
-	from := w.f.mark()
-	rc, out := w.run(t, cmd)
-	t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
 	paths := pathsIn(cmd)
-	if err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0, paths), paths); err != nil {
-		t.Errorf("worker %s: want a deny: %v (rc %d: %s)", cmd, err, rc, out)
+	for try := 1; ; try++ {
+		from := w.f.mark()
+		rc, out := w.run(t, cmd)
+		t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
+		err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0, paths), paths)
+		if errors.Is(err, errAmbiguous) && try < 3 {
+			t.Logf("worker %s: %v; again", cmd, err)
+			continue
+		}
+		if err != nil {
+			t.Errorf("worker %s: want a deny: %v (rc %d: %s, try %d)", cmd, err, rc, out, try)
+		}
+		return
 	}
 }
 
