@@ -89,20 +89,27 @@ func TestDeliveredUnbindDuringMarkedEndOfLifeStillUnregisters(t *testing.T) {
 		// The pod is still bound, so the guard declined. Delete the binding
 		// and deliver the unbind before the end-of-life path continues.
 		cache.DeleteHandler(t.Context(), ruleBinding)
+		received := make(chan struct{})
 		go func() {
 			defer close(unbindDone)
 			cache.RefreshRuleBindingsRules()
+			signaled := false
 			for {
 				n := <-notifications
 				if n.Pod.Name == "" {
 					return
 				}
+				if !signaled {
+					close(received)
+					signaled = true
+				}
 				cw.addRunningContainers(&n)
 			}
 		}()
 		select {
-		case <-unbindDone:
+		case <-received:
 		case <-time.After(2 * time.Second):
+			t.Error("unbind notification was not received")
 		}
 		return false
 	}
