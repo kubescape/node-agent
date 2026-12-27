@@ -1372,6 +1372,18 @@ the agent: it is reported as above, with the reason (it wraps
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
+- Container predicates (`actor.container`, alone or with other actor
+  predicates such as `actor.uid`) decide on the product: a match denies
+  (Strict EPERM, Audit a recorded would-deny), a miss allows, with no
+  uncertainty (IG `TestSharedProductContainerAttached`, amd64 Linux 6.12.113
+  and 6.18.56). Product objects from before IG #112 found no container
+  string, so every exec that such a rule reached was undecided: Strict denied
+  it with error 2 (`operational_error`, uncertain), also when the container
+  matched or did not match, and Audit reported it uncertain instead of a
+  would-deny. This also applies to the never-matching rule that keeps a
+  merged route Strict (`mergeClassContainer` in
+  `pkg/sandboxpolicy/igbackend/fullcompile.go`), whose container conjunct is
+  known false only on such an object.
 - Argv predicates (`target.argv.contains`, `target.argv.prefix`) are
   enforced on an image that advertises them (annotation
   `enforce-exec-shared-argv: "1"` on the digest-pinned product image, read at
