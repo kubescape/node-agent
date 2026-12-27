@@ -412,13 +412,7 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 
 	remove := func() {
 		if cw.cfg.EnableRuntimeDetection {
-			// A removed instance may exit without any further callback.
-			// Eviction conservatively lets a later admission profile to EOL.
-			if cw.removedAfterEOL == nil {
-				const maxRemovedContainers = 4096
-				cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
-			}
-			cw.removedAfterEOL.Add(container.Runtime.ContainerID, struct{}{})
+			cw.rememberEOL(container.Runtime.ContainerID)
 		}
 		cw.removeContainer(container)
 	}
@@ -435,6 +429,17 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 		return
 	}
 	remove()
+}
+
+// rememberEOL is called with admissionMu held. A removed instance may exit
+// without any further callback, so the number of entries is bounded.
+// Eviction conservatively lets a later admission profile to EOL.
+func (cw *ContainerWatcher) rememberEOL(containerID string) {
+	if cw.removedAfterEOL == nil {
+		const maxRemovedContainers = 4096
+		cw.removedAfterEOL, _ = lru.New[string, struct{}](maxRemovedContainers)
+	}
+	cw.removedAfterEOL.Add(containerID, struct{}{})
 }
 
 func (cw *ContainerWatcher) deferEOLLocked(k8sPodID string, container *containercollection.Container) {

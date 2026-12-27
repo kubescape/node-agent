@@ -337,6 +337,9 @@ already-running containers in that namespace. Adding it back stops their
 monitoring and initiates normal manager cleanup, without restarting node-agent
 or those workloads. Existing reports are retained, and work already in flight
 may finish. Unrelated namespaces do not restart completed profiling sessions.
+With runtime detection and rule bindings, a container that finished profiling
+before its namespace was excluded is monitored again after re-inclusion only
+while a rule binding selects its pod.
 Host monitoring and pod-label exclusions keep their existing behavior.
 
 The file is polled every five seconds **after Kubernetes propagates the ConfigMap
