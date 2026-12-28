@@ -215,7 +215,8 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 	}
 
 	// The lookup socket answers for a cgroup before its row is written: the kernel redirects a connection as soon
-	// as the row is live, and a lookup that finds no owner then is refused. The final owners replace these below.
+	// as the row is live, and a lookup with no owner gives a record with lookup_error and no pod name (the posture
+	// decides; only a deny pod is blocked). The final owners replace these below.
 	r.mu.Lock()
 	early := maps.Clone(r.owners)
 	if early == nil {

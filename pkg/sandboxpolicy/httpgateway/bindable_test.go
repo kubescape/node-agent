@@ -86,7 +86,7 @@ func TestGateReportsPolicyWithoutHTTP(t *testing.T) {
 }
 
 // The lookup socket knows a newly bound cgroup's owner before its row goes live: the gateway may look a redirected
-// connection up at once, and an unknown cgroup is refused, not answered later.
+// connection up at once, and an unknown cgroup gives a record with lookup_error and no pod name.
 func TestReconcilerPublishesTheOwnerBeforeTheRow(t *testing.T) {
 	m := newFakeMaps()
 	r := NewReconciler(m)

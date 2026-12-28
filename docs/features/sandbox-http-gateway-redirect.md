@@ -248,8 +248,9 @@ A pod is reported bound only once all its binding entries are written. When a wr
 the next reconcile, and it counts as newly bound until every write succeeds,
 so its socket kill runs then. The lookup socket answers for each cgroup the
 kernel already redirects: a newly bound cgroup's owner is published before its
-row is written, so the gateway never looks up a redirected connection whose
-owner is unknown. A pod also counts as newly bound when one of its
+row is written, so the gateway does not look up a newly redirected connection
+whose owner is unknown. A row whose deletion failed is the exception (see the
+known gap below). A pod also counts as newly bound when one of its
 container cgroups gets its first entry and the pod cgroup above it is not
 bound: that container's connections were direct until then.
 
@@ -261,6 +262,9 @@ A pod that is no longer bound keeps its rows until their deletion succeeds.
 Known gap: while a deletion fails and a row stays live, the pod's `bypass`
 entries are not kept: the bypass writer gets only the bound pods. Until the
 retry deletes the row, a destination the pod bypassed goes to the gateway.
+The lookup socket also has no owner for that row (the final owners hold only
+the bound pods), so it answers 404 until the retry, and the pod's records
+there have no pod name.
 
 ## Health gate
 
@@ -514,7 +518,9 @@ rules. The answers come from the reconciler's last `Apply`, so a pod that a
 policy selects but that is not bound answers 404. Until the first `Apply` after a
 start the socket answers 503 instead: the redirect keeps running from the pins an
 earlier process left, so the kernel still binds cgroups the reconciler has not
-named yet, and a 404 then would have the processor reject a bound pod's request.
+named yet. A 404 while a row is live does not refuse the request: the processor
+adds `lookup_error` to the record and the posture decides, so an `allow` pod
+passes with no pod name on its record and only a `deny` pod is blocked.
 The processor treats 503 as a socket that does not answer and serves its cached
 answer.
 
