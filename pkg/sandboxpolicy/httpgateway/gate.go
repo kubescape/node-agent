@@ -975,6 +975,7 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 	live := map[string]bool{}
 	bound := map[uint32]bool{}
 	var rows map[uint64]Binding // read once, on a failed write
+	var readFailed bool
 	for _, pod := range states {
 		live[pod.Pod.UID] = true
 		if !pod.Decision.Bound {
@@ -990,7 +991,13 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 					if err != nil {
 						errs = append(errs, fmt.Errorf("httpgateway: read bindings: %w", err))
 						rows = map[uint64]Binding{}
+						readFailed = true
 					}
+				}
+				if readFailed {
+					// The rows are not known: a written one may fail open.
+					g.affected()
+					continue
 				}
 				for _, b := range rows {
 					if b.ID == pod.BindingID && b.Posture == PostureAllow && b.Gate == GateFailingOpen {

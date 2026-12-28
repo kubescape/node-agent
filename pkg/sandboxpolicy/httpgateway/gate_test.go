@@ -1558,22 +1558,24 @@ func TestGatePrimeCountsALapseWhoseRowsGo(t *testing.T) {
 // A pod whose binding failed to write in part is reported not bound. A row
 // written failing open lets it go direct, so Bound counts the window. With no
 // row written, nothing could go direct, so it does not count: the check reads
-// the rows, not the pod's binding id alone.
+// the rows, not the pod's binding id alone. Rows that cannot be read count.
 func TestGateBoundCountsAPartlyWrittenBinding(t *testing.T) {
 	for name, tc := range map[string]struct {
-		row  bool
-		want bool
-	}{"row written": {true, true}, "no row": {false, false}} {
+		row, want, readErr bool
+	}{"row written": {true, true, false}, "no row": {false, false, false}, "rows not readable": {false, true, true}} {
 		f := newGateFixture(t)
 		f.maps.bindings, f.pods = map[uint64]Binding{}, nil
 		f.step(0, Health{})
+		if tc.readErr {
+			f.maps.failBindings = 1
+		}
 		if tc.row {
 			f.maps.bindings[300] = Binding{ID: 3, Posture: PostureAllow, Gate: f.gate.InitialGate(PostureAllow)}
 		}
 		pod := statePod("a", false, PostureAllow, false, "p")
 		pod.BindingID = 3
-		if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
-			t.Fatal(err)
+		if err := f.gate.Bound(context.Background(), []PodState{pod}); (err != nil) != tc.readErr {
+			t.Fatalf("%s: error %v", name, err)
 		}
 		if got := f.gate.Status().Windows; len(got) != 1 || got[0].Affected != tc.want {
 			t.Errorf("%s: windows %v, want one with affected %v", name, got, tc.want)
