@@ -72,7 +72,7 @@ func TestPolicyStatus(t *testing.T) {
 func TestPolicyStatusFailOpenWindows(t *testing.T) {
 	opened := time.Date(2026, 12, 24, 14, 40, 0, 0, time.UTC)
 	gate := GateStatus{State: GateFailingOpen, Unhealthy: true, Windows: []GateWindow{
-		{OpenedAt: opened, ClosedAt: opened.Add(54 * time.Second)}, {OpenedAt: opened.Add(time.Hour)}}}
+		{OpenedAt: opened, ClosedAt: opened.Add(54 * time.Second), Affected: true}, {OpenedAt: opened.Add(time.Hour), Affected: true}}}
 	states := []PodState{statePod("allow", true, PostureAllow, false, "p"), statePod("deny", true, PostureDeny, false, "d")}
 	closed := metav1.NewTime(opened.Add(54 * time.Second))
 	want := []api.HTTPFailOpenWindow{{OpenedAt: metav1.NewTime(opened), ClosedAt: &closed}, {OpenedAt: metav1.NewTime(opened.Add(time.Hour))}}
@@ -83,6 +83,11 @@ func TestPolicyStatusFailOpenWindows(t *testing.T) {
 		if got, _ := PolicyStatus(policy, states, gate); got.FailOpenWindows != nil {
 			t.Errorf("policy %s windows %+v, want none", policy, got.FailOpenWindows)
 		}
+	}
+	// The open window is not listed while no allow binding has failed open in it.
+	gate.Windows[1].Affected = false
+	if got, _ := PolicyStatus("p", states, gate); !reflect.DeepEqual(got.FailOpenWindows, want[:1]) {
+		t.Errorf("windows %+v, want only the affected one", got.FailOpenWindows)
 	}
 }
 

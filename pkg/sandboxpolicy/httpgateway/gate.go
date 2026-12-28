@@ -329,7 +329,8 @@ type GateStatus struct {
 	PreAttachBypass map[string]int64
 	// Windows are the latest fail-open windows, oldest first, at most
 	// MaxGateWindows. The last one has no ClosedAt while State is not
-	// GateRedirecting.
+	// GateRedirecting. A closed window kept here is Affected; the open one
+	// may not be yet.
 	Windows []GateWindow
 }
 
@@ -338,6 +339,11 @@ type GateStatus struct {
 // recovery's kills. A kill that could not run is counted in PreAttachBypass.
 type GateWindow struct {
 	OpenedAt, ClosedAt time.Time
+	// Affected: an allow binding failed open in the window, or the lease ran
+	// out with an allow binding, so a pod's traffic could go direct. A window
+	// with no such binding (a gateway slow to start on a new node, a node
+	// with only deny pods) let nothing through and is not reported.
+	Affected bool
 }
 
 // MaxGateWindows bounds the windows the gate keeps: as many as the status holds.
@@ -453,6 +459,14 @@ func NewHealthGate(cfg GateConfig, maps GateMaps, kill Killer, pods func() []Pod
 // Call it before the gate runs.
 func (g *HealthGate) SetRowLock(rows *sync.Mutex) { g.rows = rows }
 
+// affected marks the open window as one in which an allow pod's traffic
+// could go direct.
+func (g *HealthGate) affected() {
+	if n := len(g.windows); n > 0 && g.windows[n-1].ClosedAt.IsZero() {
+		g.windows[n-1].Affected = true
+	}
+}
+
 // setState publishes state and records the window it opens or closes, so a
 // window shorter than a status sync is still reported.
 func (g *HealthGate) setState(state Gate) {
@@ -463,7 +477,12 @@ func (g *HealthGate) setState(state Gate) {
 			g.windows = slices.Delete(g.windows, 0, len(g.windows)-MaxGateWindows)
 		}
 	case state == GateRedirecting && open:
-		g.windows[len(g.windows)-1].ClosedAt = g.now()
+		if g.windows[len(g.windows)-1].Affected {
+			g.windows[len(g.windows)-1].ClosedAt = g.now()
+		} else {
+			// Nothing went direct: drop it, so it never pushes out a window that counts.
+			g.windows = g.windows[:len(g.windows)-1]
+		}
 	}
 	g.state = state
 	g.published.Store(uint32(state))
@@ -482,7 +501,9 @@ func (g *HealthGate) start() error {
 	}
 	for _, b := range bindings {
 		if b.Gate != GateRedirecting {
+			// Only an allow binding is ever set off redirecting.
 			g.setState(GateFailingOpen)
+			g.affected()
 			g.opened[b.ID] = true
 		}
 	}
@@ -745,6 +766,10 @@ func (g *HealthGate) renewLease() error {
 	g.setState(GateFailingOpen)
 	for _, b := range bindings {
 		g.opened[b.ID] = true
+		// While the lease ran out, the kernel let every allow binding go direct.
+		if b.Posture == PostureAllow {
+			g.affected()
+		}
 	}
 	g.lapsed = false
 	return nil
@@ -833,6 +858,7 @@ func (g *HealthGate) setGate(gate Gate, match func(Binding) bool, publish bool) 
 		}
 		if b.Gate == GateFailingOpen {
 			g.opened[b.ID] = true
+			g.affected()
 		}
 		if !match(b) {
 			continue
@@ -845,6 +871,7 @@ func (g *HealthGate) setGate(gate Gate, match func(Binding) bool, publish bool) 
 		written[b.ID] = true
 		if gate == GateFailingOpen {
 			g.opened[b.ID] = true
+			g.affected()
 		}
 	}
 	return written, errors.Join(errs...)
