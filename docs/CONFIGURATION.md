@@ -7,6 +7,7 @@ This document provides a comprehensive reference for all NodeAgent configuration
 - [Overview](#overview)
 - [Configuration Methods](#configuration-methods)
 - [Environment Variables](#environment-variables)
+- [Upgrading NodeAgent: Environment Variables](#upgrading-nodeagent-environment-variables)
 - [Configuration File Options](#configuration-file-options)
   - [Core Settings](#core-settings)
   - [Feature Toggles](#feature-toggles)
@@ -127,6 +128,120 @@ the same API credentials. Correlation is automatic via shared `k8s.node.name`, `
 Until the operator PR ships, node-agent ACs 1–9 are independent and all pass without K8s event
 correlation. The ARMO back office dashboard renders correctly using node-agent signals only; K8s event
 correlation is an upgrade, not a dependency.
+
+---
+
+## Upgrading NodeAgent: Environment Variables
+
+Earlier releases had options with no default value. When such a key was omitted from `config.json`,
+Viper did not know it and ignored an environment variable with that name. NodeAgent now binds these
+options to their environment variables, so a variable that was already present in a deployment and
+ignored until now takes effect after the upgrade.
+
+The affected keys (the options without a default) are:
+`applicationProfileServiceEnabled`, `runtimeDetectionEnabled`, `malwareDetectionEnabled`,
+`networkServiceEnabled`, `nodeProfileServiceEnabled`, `sbomGenerationEnabled`,
+`seccompServiceEnabled`, `httpDetectionEnabled`, `prometheusExporterEnabled`, `excludeJsonPaths`,
+`excludeNamespaces`, `includeNamespaces`, `storageRPCBudget`, and the tracer switches `dBpf`,
+`dCapSys`, `dDns`, `dExec`, `dExit`, `dFork`, `dHardlink`, `dHttp`, `dIouring`, `dKmod`, `dNetwork`,
+`dOpen`, `dPtrace`, `dRandomx`, `dSeccomp`, `dSsh`, `dSymlink`, `dTop`, `dUnshare`.
+
+A variable is the option name in upper case: `DEXEC` sets `dExec`, `EXCLUDEJSONPATHS` sets
+`excludeJsonPaths`, `EXCLUDENAMESPACES` sets `excludeNamespaces`, and so on. Environment variables
+take precedence over the config file, so setting the key in `config.json` does not neutralize a
+variable; remove or correct the variable. An invalid value for a now-bound variable (for example
+`RUNTIMEDETECTIONENABLED=yes`) fails startup with `load config error` instead of being ignored.
+
+Two settings need extra care during an upgrade:
+
+- `DEXEC=true` sets `dExec` and disables the exec tracer (`trace_exec`). The agent keeps running,
+  but profiles and rules that rely on exec events no longer receive them.
+- `EXCLUDEJSONPATHS` sets `excludeJsonPaths`. The entries are dropped from the pod spec before its
+  hash is computed for CronJob-owned pod instance IDs. Changing the list changes the workload
+  profile identity: the `ContainerProfile` name changes and profile-dependent rules no longer see
+  the previous baseline until learning finishes for the new identity.
+
+The namespace variables (`EXCLUDENAMESPACES`, `INCLUDENAMESPACES`) also strip spaces around entries,
+warn when `includeNamespaces` has only blank entries or a name is not a valid namespace, and treat
+an empty entry such as `kube-system,` as matching containers without a Kubernetes namespace. An
+`includeNamespaces` list takes precedence over `excludeNamespaces`, and a configured
+`namespaceFilterFile` (`NAMESPACEFILTERFILE`) overrides both startup lists with the mounted JSON
+file.
+
+### Before the upgrade
+
+1. Inspect the rendered environment of the node-agent DaemonSet, including `envFrom` sources and
+   the Helm/operator values that render `nodeAgent.env`:
+
+   ```bash
+   kubectl get daemonset -n kubescape node-agent -o json \
+     | jq '.spec.template.spec.containers[] | {name, env, envFrom}'
+   ```
+
+   Note any variable whose name matches one of the affected keys above, especially `DEXEC`,
+   `EXCLUDEJSONPATHS`, `EXCLUDENAMESPACES` and `INCLUDENAMESPACES`.
+
+2. Read the live `config.json` and compare it with those variables (environment wins over the file):
+
+   ```bash
+   kubectl get configmap -n kubescape node-agent \
+     -o jsonpath='{.data.config\.json}' | jq .
+   ```
+
+3. Assess profile identity before rolling out. List the profiles and their instance IDs for the
+   workloads that use excluded JSON paths:
+
+   ```bash
+   kubectl get containerprofiles -A -o json \
+     | jq -r '.items[] | [.metadata.namespace, .metadata.name, .metadata.annotations["kubescape.io/instance-id"]] | @tsv'
+   ```
+
+   If `EXCLUDEJSONPATHS` changes or is newly applied, expect new profile names and a fresh
+   learning period for affected workloads.
+
+### After the upgrade
+
+1. Confirm the rollout and check startup logs for configuration errors and warnings:
+
+   ```bash
+   kubectl rollout status daemonset/node-agent -n kubescape
+   kubectl logs -n kubescape daemonset/node-agent -c node-agent \
+     | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|Started tracer'
+   ```
+
+2. Check tracer activation. Each enabled tracer logs `Started tracer` with its `tracer` field; the
+   exec tracer is `trace_exec`. If it is missing while exec-dependent profiles or rules are expected,
+   look for `DEXEC` in the environment or `dExec` in the effective configuration.
+
+3. Check namespace scope. Confirm the rendered namespace variables or live filter file match the
+   namespaces you expect to monitor. Profiles and alerts for a workload in an included namespace
+   should appear and those in an excluded namespace should stop. At `KS_LOGGER_LEVEL=debug`,
+   rule-binding handling also logs `ContainerWatcher - skipping pod` for pods ignored by the
+   startup namespace lists.
+
+4. Check profile identity. Existing `ContainerProfile` names should stay the same unless the
+   instance ID changed (for example through `EXCLUDEJSONPATHS`). If new names appear for the same
+   workload, check whether a previously ignored variable changed the hash before concluding the
+   baseline was lost.
+
+### Rollback
+
+To stop a variable from taking effect without downgrading, remove it from the DaemonSet/Helm values
+(or correct it) and restart the node-agent pods. Editing `config.json` alone is not enough while the
+variable remains set. For namespace scope with a live `namespaceFilterFile`, update the mounted
+file; the agent reloads it and logs `Namespace filter updated`.
+
+To return to the previous behavior, roll back the node-agent DaemonSet/Helm release:
+
+```bash
+helm rollback <release> <previous-revision> -n kubescape
+# or, if the deployment is not managed by Helm:
+kubectl rollout undo daemonset/node-agent -n kubescape
+```
+
+A rollback makes the agent ignore the affected variables again. Profiles already written under a
+temporary identity stay in the cluster; remove them only after confirming no workload still uses
+them. Restoring the old identity makes the older profiles active again if they still exist.
 
 ---
 
