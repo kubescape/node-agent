@@ -244,12 +244,16 @@ with no live binding, at least 13 of 32 held by IG with no live node-agent bindi
 Only bindings in the refused container's namespace are named (pod/container,
 at most 8, then `+N more`), because the status is stored in the policy's
 namespace. Bindings in other namespaces are only counted. The last count is
-`Profile.Bindings` minus every slot node-agent can attribute: its own bound
-sessions, those removed with cleanup pending, and the refused adoptions that
+`Profile.Bindings` minus every slot node-agent can attribute: its own
+sessions whose route slot IG reports reserved (bound, or removed with cleanup
+pending), and the refused adoptions that
 IG reports with no live binding (`AdoptionReport`), one per slot. A
 `MigratedAfterRelease` report is not counted: IG keeps it until node teardown,
 but its slot is already recycled. A report on a slot that a live binding holds
-now is not counted either. IG does not list the other
+now is not counted either. A session whose refused adoption IG already
+released holds no route slot: it is not counted or named, only logged
+(`released, holds no route slot`). While the node is not live, IG reports no
+slot for any session, so each one counts as "may hold a slot". IG does not list the other
 slots it holds, so these slots are counted but never named or guessed. A
 binding still being bound may not hold a slot yet. Each one is subtracted, and
 then the count reads `at least`. It is exact when no binding is being bound.

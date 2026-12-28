@@ -27,6 +27,12 @@ func holdSlot(f *sharedFixture, cgroup uint64, ns, pod, state string) {
 	slot := uint32(cgroup - 99) // 101 holds route slot 2, 102 slot 3, ...
 	s.status = func(st *fullruntime.SharedBindingStatus) {
 		st.RouteReserved, st.RouteSlot, st.Removed = true, slot, state == "removed"
+		switch state {
+		case "released": // IG released its refused adoption: the slot is free
+			st.RouteReserved, st.Fault = false, errors.New("binding has no route slot")
+		case "not live":
+			st.RouteReserved, st.Fault = false, fullruntime.ErrSharedNativeUnavailable
+		}
 	}
 	i.session = s
 	f.engine.instances[i] = struct{}{}
@@ -43,6 +49,7 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		pending  bool
+		notLive  bool
 		adoptErr error
 		want     []string
 		absent   []string
@@ -50,10 +57,13 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 		{name: "exact", want: []string{
 			"exec slots at the refusal: 2 bound in this namespace, 1 bound in other namespaces, 1 removed with cleanup pending, 1 refused adoption(s) with no live binding, 27 of 32 held by IG with no live node-agent binding",
 			"held in this namespace: pod-a/c, pod-b/c, pod-r/c (removed, cleanup pending)",
-		}, absent: []string{"pod-x", "at least", "may hold"}},
+		}, absent: []string{"pod-x", "pod-gone", "at least", "may hold"}},
 		{name: "pending", pending: true, want: []string{
 			", 1 being bound (may hold a slot), 1 refused adoption(s) with no live binding, at least 26 of 32 held by IG",
 		}, absent: []string{"pod-p"}},
+		{name: "node not live", notLive: true, want: []string{
+			", 1 being bound (may hold a slot), 1 refused adoption(s) with no live binding, at least 26 of 32 held by IG",
+		}, absent: []string{"pod-nl"}},
 		{name: "adoption report unreadable", adoptErr: errors.New("no live publisher"), want: []string{
 			"refused adoptions unknown (IG adoption report unreadable), 28 of 32 held by IG with no live node-agent binding (removed route retained or recycling, or refused adoption)",
 		}, absent: []string{"refused adoption(s) with no live binding"}},
@@ -69,8 +79,14 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 			holdSlot(f, 102, "ns", "pod-b", "bound")
 			holdSlot(f, 103, "other", "pod-x", "bound")
 			holdSlot(f, 104, "ns", "pod-r", "removed")
+			// A live session whose refused adoption IG released holds no
+			// slot: not counted, not named; the rest grows by one.
+			holdSlot(f, 106, "ns", "pod-gone", "released")
 			if tc.pending {
 				holdSlot(f, 105, "ns", "pod-p", "pending")
+			}
+			if tc.notLive {
+				holdSlot(f, 107, "ns", "pod-nl", "not live")
 			}
 			// 101's adoption is its live binding's; 900's container is gone.
 			// 901 is history: its slot 7 was recycled (MigratedAfterRelease);
@@ -101,7 +117,7 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 					logged = e.Error()
 				}
 			}
-			if !strings.Contains(logged, "other/pod-x/c bound") || !strings.Contains(logged, "ns/pod-r/c removed, cleanup pending") {
+			if !strings.Contains(logged, "other/pod-x/c bound") || !strings.Contains(logged, "ns/pod-r/c removed, cleanup pending") || !strings.Contains(logged, "ns/pod-gone/c released, holds no route slot") {
 				t.Errorf("log %q", logged)
 			}
 			if tc.adoptErr == nil && (strings.Count(logged, "refused adoption, no live binding") != 1 || !strings.Contains(logged, "slot 7 refused adoption, no live binding")) {

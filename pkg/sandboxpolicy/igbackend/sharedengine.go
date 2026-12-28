@@ -677,10 +677,22 @@ func (e *SharedEngine) capacityHolders(node sharedNode, namespace string) string
 	heldSlots := make(map[uint32]bool, len(held))
 	for _, i := range held {
 		heldCgroups[i.binding.CgroupID] = true
+		// A session holds a slot only while IG reports its route slot
+		// reserved: IG reserves it while it prepares the binding, and frees it
+		// when it releases a refused adoption or removes the binding. A node
+		// that is not live reports no slot (ErrSharedNativeUnavailable), so
+		// the session may hold one.
 		status := i.session.Inspect()
-		if status.RouteReserved {
-			heldSlots[status.RouteSlot] = true
+		switch {
+		case !status.RouteReserved && errors.Is(status.Fault, fullruntime.ErrSharedNativeUnavailable):
+			h.pending++
+			all = append(all, bindingDisplayName(i.binding)+" slot unknown (node not live, may hold a slot)")
+			continue
+		case !status.RouteReserved:
+			all = append(all, bindingDisplayName(i.binding)+" released, holds no route slot")
+			continue
 		}
+		heldSlots[status.RouteSlot] = true
 		state := "bound"
 		if status.Removed {
 			state = "removed, cleanup pending"
@@ -725,7 +737,7 @@ func (e *SharedEngine) capacityHolders(node sharedNode, namespace string) string
 		h.adoptions++
 		all = append(all, fmt.Sprintf("slot %d refused adoption, no live binding", a.Slot))
 	}
-	h.pending = len(pending)
+	h.pending += len(pending)
 	for _, b := range pending {
 		all = append(all, bindingDisplayName(b)+" being bound (may hold a slot)")
 	}
