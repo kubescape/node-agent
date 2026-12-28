@@ -24,8 +24,9 @@ func holdSlot(f *sharedFixture, cgroup uint64, ns, pod, state string) {
 		return
 	}
 	s := &fakeSharedSession{node: f.node, cgroup: cgroup}
-	if state == "removed" {
-		s.status = func(st *fullruntime.SharedBindingStatus) { st.Removed = true }
+	slot := uint32(cgroup - 99) // 101 holds route slot 2, 102 slot 3, ...
+	s.status = func(st *fullruntime.SharedBindingStatus) {
+		st.RouteReserved, st.RouteSlot, st.Removed = true, slot, state == "removed"
 	}
 	i.session = s
 	f.engine.instances[i] = struct{}{}
@@ -72,7 +73,9 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 				holdSlot(f, 105, "ns", "pod-p", "pending")
 			}
 			// 101's adoption is its live binding's; 900's container is gone.
-			f.node.adoptions = []fullruntime.SharedAdoptionStatus{{Cgroup: 101, Slot: 1}, {Cgroup: 900, Slot: 7}}
+			// 901 is history: its slot 7 was recycled (MigratedAfterRelease);
+			// 902's slot 3 is reused by 102's live binding; 903 repeats slot 7.
+			f.node.adoptions = []fullruntime.SharedAdoptionStatus{{Cgroup: 101, Slot: 1}, {Cgroup: 900, Slot: 7}, {Cgroup: 901, Slot: 7, Reason: fullruntime.MigratedAfterRelease}, {Cgroup: 902, Slot: 3}, {Cgroup: 903, Slot: 7}}
 			f.node.adoptErr = tc.adoptErr
 			f.node.bindErr, f.node.preAcquire = fmt.Errorf("bind: %w", fullruntime.ErrSharedBindingCapacity), true
 			f.binding.Namespace, f.binding.PodName = "ns", "pod-new"
@@ -101,8 +104,8 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 			if !strings.Contains(logged, "other/pod-x/c bound") || !strings.Contains(logged, "ns/pod-r/c removed, cleanup pending") {
 				t.Errorf("log %q", logged)
 			}
-			if tc.adoptErr == nil && !strings.Contains(logged, "slot 7 refused adoption, no live binding") {
-				t.Errorf("log %q", logged)
+			if tc.adoptErr == nil && (strings.Count(logged, "refused adoption, no live binding") != 1 || !strings.Contains(logged, "slot 7 refused adoption, no live binding")) {
+				t.Errorf("log %q: want exactly slot 7's report", logged)
 			}
 		})
 	}

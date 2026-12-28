@@ -674,10 +674,15 @@ func (e *SharedEngine) capacityHolders(node sharedNode, namespace string) string
 	sort.Slice(held, func(a, b int) bool { return bindingDisplayName(held[a].binding) < bindingDisplayName(held[b].binding) })
 	var all []string
 	heldCgroups := make(map[uint64]bool, len(held))
+	heldSlots := make(map[uint32]bool, len(held))
 	for _, i := range held {
 		heldCgroups[i.binding.CgroupID] = true
+		status := i.session.Inspect()
+		if status.RouteReserved {
+			heldSlots[status.RouteSlot] = true
+		}
 		state := "bound"
-		if i.session.Inspect().Removed {
+		if status.Removed {
 			state = "removed, cleanup pending"
 		}
 		all = append(all, bindingDisplayName(i.binding)+" "+state)
@@ -708,9 +713,14 @@ func (e *SharedEngine) capacityHolders(node sharedNode, namespace string) string
 		all = append(all, "refused adoptions unknown: "+err.Error())
 	}
 	for _, a := range adoptions {
-		if err != nil || heldCgroups[a.Cgroup] {
-			continue // counted with its live binding
+		// A MigratedAfterRelease report is history: IG keeps it until node
+		// teardown, but its slot is recycled and may be reused. A report on a
+		// slot a live binding holds now (reused after the release, before IG
+		// cleared the report) or already counted is that slot's once.
+		if err != nil || heldCgroups[a.Cgroup] || a.Reason == fullruntime.MigratedAfterRelease || heldSlots[a.Slot] {
+			continue
 		}
+		heldSlots[a.Slot] = true
 		delete(pending, a.Cgroup) // IG holds its scope: certain
 		h.adoptions++
 		all = append(all, fmt.Sprintf("slot %d refused adoption, no live binding", a.Slot))
