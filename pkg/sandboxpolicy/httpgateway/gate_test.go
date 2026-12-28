@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // gateFixture is a gate over in-memory maps with a clock the test moves.
@@ -1321,5 +1323,101 @@ func TestGateUnreadFlagKeepsRecoveryPending(t *testing.T) {
 	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
 	if f.maps.pending || !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
 		t.Errorf("flag %v, kills %v: want both pods killed and the flag cleared", f.maps.pending, f.kills)
+	}
+}
+
+// Each window is kept with its start and end, so two windows that open and
+// close between two status syncs both reach the status.
+func TestGateRecordsEachWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	if w := f.gate.Status().Windows; len(w) != 0 {
+		t.Fatalf("windows %v before any failure", w)
+	}
+	var want []GateWindow
+	for i := 0; i < 2; i++ {
+		f.step(time.Minute, Health{})
+		opened := f.clock
+		f.want(fmt.Sprintf("window %d open", i), GateFailingOpen, [3]Gate{1, 1, 0})
+		got := f.gate.Status().Windows
+		if len(got) != i+1 || !got[i].OpenedAt.Equal(opened) || !got[i].ClosedAt.IsZero() {
+			t.Fatalf("window %d open: windows %v", i, got)
+		}
+		f.step(tick, f.healthy())
+		f.step(10*time.Second, f.healthy())
+		f.want(fmt.Sprintf("window %d closed", i), GateRedirecting, [3]Gate{0, 0, 0})
+		want = append(want, GateWindow{OpenedAt: opened, ClosedAt: f.clock})
+	}
+	if got := f.gate.Status().Windows; !reflect.DeepEqual(got, want) {
+		t.Fatalf("windows %v, want %v", got, want)
+	}
+	// Status returns a copy.
+	f.gate.Status().Windows[0].OpenedAt = time.Time{}
+	if got := f.gate.Status().Windows; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Status shares its windows: %v", got)
+	}
+	// The policy status of an allow pod carries both, with their times.
+	status, _ := PolicyStatus("p", []PodState{statePod("a", true, PostureAllow, false, "p")}, f.gate.Status())
+	if len(status.FailOpenWindows) != 2 || status.Gate != api.HTTPGateRedirecting {
+		t.Fatalf("policy status %+v", status)
+	}
+	for i, w := range status.FailOpenWindows {
+		if !w.OpenedAt.Time.Equal(want[i].OpenedAt) || w.ClosedAt == nil || !w.ClosedAt.Time.Equal(want[i].ClosedAt) {
+			t.Errorf("status window %d = %+v, want %+v", i, w, want[i])
+		}
+	}
+}
+
+// A flap shorter than the healthy time is one window; recovering is still open.
+func TestGateWindowSpansFlapsAndRecovery(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.step(tick, Health{})
+	opened := f.clock
+	f.step(tick, f.healthy())
+	f.step(5*time.Second, Health{})
+	f.killErr = errors.New("kill failed")
+	f.step(tick, f.healthy())
+	f.clock = f.clock.Add(10 * time.Second)
+	if err := f.gate.Observe(context.Background(), f.healthy()); err == nil {
+		t.Fatal("the failed kill is not reported")
+	}
+	if st := f.gate.Status(); st.State != GateRecovering || len(st.Windows) != 1 || !st.Windows[0].ClosedAt.IsZero() {
+		t.Fatalf("recovering: state %d windows %v, want one open window", st.State, st.Windows)
+	}
+	f.killErr = nil
+	f.step(tick, f.healthy())
+	want := []GateWindow{{OpenedAt: opened, ClosedAt: f.clock}}
+	if got := f.gate.Status().Windows; !reflect.DeepEqual(got, want) {
+		t.Fatalf("windows %v, want %v", got, want)
+	}
+}
+
+// The gate keeps the latest MaxGateWindows windows; an adopted window is one.
+func TestGateKeepsTheLatestWindows(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[101] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.step(0, f.healthy())
+	first := f.clock
+	f.step(10*time.Second, f.healthy())
+	f.want("adopted window closed", GateRedirecting, [3]Gate{0, 0, 0})
+	if got := f.gate.Status().Windows; len(got) != 1 || !got[0].OpenedAt.Equal(first) || got[0].ClosedAt.IsZero() {
+		t.Fatalf("adopted window: %v", got)
+	}
+	var opened []time.Time
+	for i := 0; i < MaxGateWindows+2; i++ {
+		f.step(time.Minute, Health{})
+		opened = append(opened, f.clock)
+		f.step(tick, f.healthy())
+		f.step(10*time.Second, f.healthy())
+	}
+	got := f.gate.Status().Windows
+	if len(got) != MaxGateWindows {
+		t.Fatalf("%d windows, want %d", len(got), MaxGateWindows)
+	}
+	for i, w := range got {
+		if !w.OpenedAt.Equal(opened[len(opened)-MaxGateWindows+i]) {
+			t.Errorf("window %d opened %v, want %v", i, w.OpenedAt, opened[len(opened)-MaxGateWindows+i])
+		}
 	}
 }
