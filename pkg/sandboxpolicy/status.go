@@ -323,9 +323,16 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// unconfirmed binding of the policy is unconfirmed by it alone (its
 		// other sections bound and confirmed). Ready stays False. The
 		// overrides below (witness, refused section, kernel runtime) win.
-		if n, audit := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
-			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly)) {
+		// A refusal a restart repeats (ExecForkedBeforeBind) is named so,
+		// also when only its kept pod record (forkRefusals) remains, while
+		// the refused container is between restarts: reason NotReady.
+		if n, audit, forked := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
+			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly) ||
+			reason == "NotReady" && forked && terminalOnly(failure)) {
 			reason, message = ExecBindingTerminal, fmt.Sprintf(map[bool]string{true: execTerminalAuditMessage, false: execTerminalStrictMessage}[audit], n)
+			if forked {
+				reason, message = ExecForkedBeforeBind, fmt.Sprintf(map[bool]string{true: execForkedAuditMessage, false: execForkedStrictMessage}[audit], n)
+			}
 		}
 		if witnessUnknown && refused == nil && kernelRuntime == nil {
 			ready, reason = metav1.ConditionUnknown, "WitnessUnknown"

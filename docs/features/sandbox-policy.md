@@ -756,6 +756,59 @@ the agent: it is reported as above, with the reason (it wraps
   of the exec mode between Audit and Strict on a running container already
   needs a restart where the live switch does not apply (IG
   `ErrSharedClassChange`, reason `ExecModeSwitchRestartRequired`).
+- **`ExecForkedBeforeBind`: a refusal that a restart repeats.** IG's first
+  adoption pass refuses a cgroup that holds tasks besides the published
+  init's thread group (IG `AdoptionIdentity`: "pass 1 found tasks that are
+  not the init's"). Without the [NRI start gate](#nri-start-gate-exec-bound-before-the-container-starts)
+  (the default) node-agent binds a container after it started, so a workload
+  that forks at start (for example `command: ["/bin/sh", "-c"]` with
+  `args: ["sleep 20; ..."]`) is refused, and so is one with more threads than
+  IG's TASK quota, or one that was running when node-agent restarted. The
+  binding is terminal as above (`ExecBindingTerminalError`, marked
+  `ForkedBeforeBind`), but a restart repeats the refusal, so its policy
+  reports Ready False with reason `ExecForkedBeforeBind` in place of
+  `ExecBindingTerminal`, with the same precedence, in either mode:
+  - Audit: "exec coverage ended for N container(s) of this policy: IG refused
+    to adopt them because they had processes besides their init when
+    node-agent bound them after start (...); a restart repeats this: enable
+    the NRI start gate (sandboxPolicyStartGateEnabled, containerd 2.0 or
+    later) so exec is bound before the container starts". Nothing is blocked.
+  - Strict: "IG refused to adopt N container(s) of this policy because ...:
+    exec is not enforced as written, their execs and forks fail closed (the
+    container may crash-loop), and a restart repeats this: enable the NRI
+    start gate ...". IG holds the route latched until the cgroup is empty, so
+    the container's next fork or exec fails (`/bin/sh: Cannot fork`), and with
+    the exec restart fence every restart fails at its entrypoint
+    (`exec /bin/sh: operation not permitted`): the pod crash-loops.
+  A policy whose terminal bindings are not all `ForkedBeforeBind` (one route
+  withdrawn, another refused) reports `ExecBindingTerminal` with its restart
+  advice. The reason is kept while the refused container's pod exists, also
+  between the restarts of a crash-looping container, when the container has
+  no binding and its policy would otherwise report Ready True ("No selected
+  running containers"): node-agent records the refusal per pod UID,
+  container name and policy (`Controller.forkRefusals`), and reports each
+  record its refresh did not see as that policy's failure. A record is
+  dropped when that container binds with no error, its policy is removed (or invalid,
+  set to `off`, or loses its exec section), its policy no longer selects the
+  container (its `containers` list or its selectors, matched against the
+  pod's and the namespace's current labels), or its pod
+  is gone (deleted; a new pod of the same name has another UID). A record
+  made in a pass is never dropped in that pass. The pod and its namespace
+  are read from the API (`PodPresent`), never from a cache, whose labels can
+  lag the API either way: only a not-found pod or another UID drops the
+  record as gone, and a selector mismatch drops it only on the labels that
+  read returned; an error on either read keeps the record (the refusal's
+  own labels may be older than the edit). All the API reads of one pass
+  share one 2 s deadline (`forkRefusalPassTimeout`): once it expires, the
+  rest fail at once and their records are kept. A record
+  made under Audit reports the Strict message once its policy is Strict for
+  exec, without waiting for the container's next bind. Known limit: the records are in memory, so
+  after a node-agent restart a container that is between restarts reports
+  what its live bindings say until it is refused again. A pod that ended but
+  is not deleted (a failed Job pod) keeps its policy at this reason until it
+  is deleted. Action: enable the start gate on nodes with containerd 2.0 or
+  later. A Strict policy with only an exec section is refused at the gate (D1),
+  so give it another section, or use Audit.
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not
@@ -3696,7 +3749,7 @@ that is not `Off`:
 - while `Unavailable`: condition `StartGateUnavailable` `True`, naming the
   runtime, the last error (cut at 120 characters, with its time) and the
   gaps of a node
-  without the gate: an early fork or in-place restart is refused adoption (Strict then
+  without the gate: an early fork or in-place restart is refused adoption (`ExecForkedBeforeBind`; Strict then
   denies the container's execs, Audit misses them), pods created while
   node-agent is down run unenforced until bound, and the runtime's
   `required_plugins` cannot require the gate. Slot loss on a refused adoption
