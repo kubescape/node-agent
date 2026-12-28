@@ -111,27 +111,6 @@ type ServiceOptions struct {
 	ExecHoldGrace time.Duration
 }
 
-// nodeInformers builds the pod and namespace informers for the slot
-// sections, or else (an exec-only node) the node's pod informer that
-// podPresent alone reads.
-func (s *Service) nodeInformers() {
-	switch {
-	case s.options.slotSections():
-		s.pods = nodePodInformers(s.options.Kubernetes, s.options.NodeName)
-		s.namespaces = informers.NewSharedInformerFactory(s.options.Kubernetes, 0)
-		s.watchPods()
-	case s.options.Kubernetes != nil:
-		s.presence = nodePodInformers(s.options.Kubernetes, s.options.NodeName)
-	}
-}
-
-// nodePodInformers is an informer factory of the pods scheduled to nodeName.
-func nodePodInformers(client kubernetes.Interface, nodeName string) informers.SharedInformerFactory {
-	return informers.NewSharedInformerFactoryWithOptions(client, 0, informers.WithTweakListOptions(func(o *metav1.ListOptions) {
-		o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
-	}))
-}
-
 // slotSections reports whether a section with node-wide slots is enabled.
 func (o ServiceOptions) slotSections() bool {
 	return o.PrivilegeImageName != "" || o.NetworkImageName != "" || o.FileImageName != ""
@@ -238,10 +217,6 @@ type Service struct {
 	// pods and namespaces are the informers of the node's pods and of all
 	// namespaces (nil without a privilege or network image).
 	pods, namespaces informers.SharedInformerFactory
-	// presence is the informer of the node's pods for podPresent alone when
-	// pods is nil (an exec-only node): it adds no event handler, so the
-	// refresh and the prepare paths keep their exec-only behaviour.
-	presence informers.SharedInformerFactory
 	// sectionExporter queues the privilege, network and file verdicts apart
 	// from exec's, so section denies never fill exec's queue.
 	sectionExporter *sandboxpolicy.SectionExporter
@@ -388,7 +363,13 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
 	s.podCgroupTasks = func(path string, id uint64) ([]cgroupProcs, error) { return cgroupTasks(cgroupRoot, path, id) }
 	s.podCgroupCensus = func(path string, id uint64) ([]cgroupProcs, error) { return podCgroupCensus(cgroupRoot, path, id) }
-	s.nodeInformers()
+	if options.slotSections() {
+		s.pods = informers.NewSharedInformerFactoryWithOptions(options.Kubernetes, 0, informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", options.NodeName).String()
+		}))
+		s.namespaces = informers.NewSharedInformerFactory(options.Kubernetes, 0)
+		s.watchPods()
+	}
 	s.exporter, err = sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 1024, Receivers: options.Receivers, Enricher: options.Enricher, ResolveBinding: s.resolveBinding})
 	if err != nil {
 		_ = r.Close()
@@ -1020,10 +1001,6 @@ func (s *Service) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-	}
-	if s.presence != nil {
-		// Not waited for: podPresent reports unknown until it synced.
-		s.presence.Start(runCtx.Done())
 	}
 	if s.pods != nil {
 		s.pods.Start(runCtx.Done())
@@ -2473,34 +2450,19 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 	return source.KernelEventStats(ctx)
 }
 
-// podPresent is sandboxpolicy.Options.PodPresent: the node's pod informer
-// (pods, or presence on an exec-only node) answers a pod it holds with the
-// same UID; anything else (not synced, not listed, another UID) is proven
-// against the API, which the binding snapshot also lists from, so a cache
-// that lags never drops a refusal (#1456 review). fromAPI skips the cache
-// (its labels can be older than the API's) and reads the namespace's labels
-// too, within the same timeout. Nil only without a
-// Kubernetes client: no refusal is kept past its container.
-func (s *Service) podPresent() func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
-	factory := s.pods
-	if factory == nil {
-		factory = s.presence
-	}
-	if factory == nil {
+// podPresent is sandboxpolicy.Options.PodPresent: it reads the pod and its
+// namespace from the API, which the binding snapshot also lists from, never a
+// cache, whose labels can lag it either way (#1456 review): a lagging cache
+// could drop a refusal its policy still selects, or keep one it no longer
+// does. It runs only for a refused container's kept record, under the
+// controller's lock and the pass deadline. Nil only without a Kubernetes
+// client: no refusal is kept past its container.
+func (s *Service) podPresent() func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+	client := s.options.Kubernetes
+	if client == nil {
 		return nil
 	}
-	// Informer before the factory's Start, which starts only those asked for.
-	informer := factory.Core().V1().Pods().Informer()
-	lister := factory.Core().V1().Pods().Lister()
-	client := s.options.Kubernetes
-	return func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (map[string]string, map[string]string, bool, error) {
-		if !fromAPI && informer.HasSynced() {
-			if p, err := lister.Pods(namespace).Get(name); err == nil && p.UID == uid {
-				return p.Labels, nil, true, nil
-			}
-		}
-		// Bounded: it runs under the controller's lock, and only for a
-		// record the cache cannot confirm (a pod gone once, or lag).
+	return func(ctx context.Context, namespace, name string, uid types.UID) (map[string]string, map[string]string, bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, podPresentTimeout)
 		defer cancel()
 		p, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -2511,8 +2473,6 @@ func (s *Service) podPresent() func(context.Context, string, string, types.UID, 
 			return nil, nil, false, err
 		case p.UID != uid:
 			return nil, nil, false, nil
-		case !fromAPI:
-			return p.Labels, nil, true, nil
 		}
 		ns, err := client.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
 		if err != nil {
@@ -2522,5 +2482,5 @@ func (s *Service) podPresent() func(context.Context, string, string, types.UID, 
 	}
 }
 
-// podPresentTimeout bounds podPresent's API read.
+// podPresentTimeout bounds podPresent's API reads.
 const podPresentTimeout = 2 * time.Second

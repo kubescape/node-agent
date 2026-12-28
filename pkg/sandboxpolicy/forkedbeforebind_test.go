@@ -58,7 +58,7 @@ func TestForkRefusalKeptWhilePodExists(t *testing.T) {
 			ctx := context.Background()
 			c, b, w, client := setup(t, policy("policy", "ns"))
 			pods := map[types.UID]bool{"pod": true}
-			c.options.PodPresent = func(_ context.Context, _, _ string, uid types.UID, _ bool) (map[string]string, map[string]string, bool, error) {
+			c.options.PodPresent = func(_ context.Context, _, _ string, uid types.UID) (map[string]string, map[string]string, bool, error) {
 				return map[string]string{"app": "test"}, teamRed, pods[uid], nil
 			}
 			refused := binding()
@@ -142,7 +142,7 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	p := policy("policy", "ns")
 	p.Spec.Mode = api.ModeAudit
 	c, b, w, client := setup(t, p)
-	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, teamRed, true, nil
 	}
 	refused := binding()
@@ -181,7 +181,7 @@ func TestForkRefusalSurvivesLaggingPodPresent(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, _ := setup(t, policy("policy", "ns"))
 	found := false
-	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, teamRed, found, nil
 	}
 	refused := binding()
@@ -208,7 +208,7 @@ func TestForkRefusalSurvivesLaggingPodPresent(t *testing.T) {
 func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, client := setup(t, policy("policy", "ns"))
-	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, teamRed, true, nil
 	}
 	refused := binding()
@@ -251,7 +251,7 @@ func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
 		t.Fatalf("refused again: %+v", r)
 	}
-	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
 		return map[string]string{"app": "relabelled"}, teamRed, true, nil
 	}
 	if r := ready(); r.Reason == ExecForkedBeforeBind || len(c.forkRefusals) != 0 {
@@ -265,7 +265,7 @@ func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 func TestForkRefusalPassSharesOneDeadline(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, _ := setup(t, policy("policy", "ns"))
-	c.options.PodPresent = func(ctx context.Context, _, _ string, _ types.UID, _ bool) (map[string]string, map[string]string, bool, error) {
+	c.options.PodPresent = func(ctx context.Context, _, _ string, _ types.UID) (map[string]string, map[string]string, bool, error) {
 		<-ctx.Done()
 		return nil, nil, false, ctx.Err()
 	}
@@ -293,109 +293,44 @@ func TestForkRefusalPassSharesOneDeadline(t *testing.T) {
 	}
 }
 
-// CodeRabbit #1456: a refusal is dropped on a selector mismatch only with
-// labels read from the API in this pass. On a read error the refusal's own
-// labels, and on a cache hit the cache's, may be older than the policy edit
-// (pod and selector both moved, app=old to app=new): the record is kept.
-func TestForkRefusalKeptOnUnconfirmedLabels(t *testing.T) {
+// #1456 reviews: the selection recheck of a kept refusal uses the pod's and
+// the namespace's labels read from the API in that pass, never the
+// refusal's own or a cache's, which can be older than an edit either way. A
+// Strict cluster policy (app=old, team=red) refused a container next to a
+// healthy sibling; during its backoff the policy's selectors, the pod or the
+// namespace move. A match on the current labels keeps the record (pod and
+// selector, or namespace and selector, moved together), a mismatch drops it
+// (no later bind of the container would), and a read error keeps it.
+func TestForkRefusalSelectionOnAPILabels(t *testing.T) {
+	appOld, appNew := map[string]string{"app": "old"}, map[string]string{"app": "new"}
+	teamBlue, teamGreen := map[string]string{"team": "blue"}, map[string]string{"team": "green"}
 	for _, tc := range []struct {
-		name    string
-		present func(fromAPI bool) (map[string]string, map[string]string, bool, error)
-		kept    bool
+		name                       string
+		podSelector, nsSelector    map[string]string
+		podLabels, namespaceLabels map[string]string
+		err                        error
+		kept                       bool
 	}{
-		{"read error", func(bool) (map[string]string, map[string]string, bool, error) {
-			return nil, nil, false, errors.New("api down")
-		}, true},
-		{"stale cache, API has the new labels", func(fromAPI bool) (map[string]string, map[string]string, bool, error) {
-			if fromAPI {
-				return map[string]string{"app": "new"}, teamRed, true, nil
-			}
-			return map[string]string{"app": "old"}, teamRed, true, nil
-		}, true},
-		{"stale cache, API read fails", func(fromAPI bool) (map[string]string, map[string]string, bool, error) {
-			if fromAPI {
-				return nil, nil, false, errors.New("api down")
-			}
-			return map[string]string{"app": "old"}, teamRed, true, nil
-		}, true},
-		{"API confirms the old labels", func(bool) (map[string]string, map[string]string, bool, error) {
-			return map[string]string{"app": "old"}, teamRed, true, nil
-		}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			p := policy("policy", "ns")
-			p.Spec.Selector.PodSelector = metav1.LabelSelector{MatchLabels: map[string]string{"app": "old"}}
-			c, b, w, client := setup(t, p)
-			c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
-				return map[string]string{"app": "old"}, teamRed, true, nil
-			}
-			refused := binding()
-			refused.PodLabels = map[string]string{"app": "old"}
-			b.failKeys = map[string]bool{bindingKey(refused): true}
-			b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
-			b.protectionUnconfirmed = true
-			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{refused}, nil })
-			if len(c.forkRefusals) != 1 {
-				t.Fatalf("records %v", c.forkRefusals)
-			}
-			obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			obj.SetGeneration(2)
-			if err := unstructured.SetNestedStringMap(obj.Object, map[string]string{"app": "new"}, "spec", "selector", "podSelector", "matchLabels"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			c.options.PodPresent = func(_ context.Context, _, _ string, _ types.UID, fromAPI bool) (map[string]string, map[string]string, bool, error) {
-				return tc.present(fromAPI)
-			}
-			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil })
-			r := w.reports["policy"].Status.Conditions[0]
-			if kept := len(c.forkRefusals) == 1 && r.Reason == ExecForkedBeforeBind; kept != tc.kept {
-				t.Fatalf("kept %v, want %v: %+v, records %v", kept, tc.kept, r, c.forkRefusals)
-			}
-		})
-	}
-}
-
-// #1456 review (High): the recheck used the refusal's namespace labels. A
-// Strict cluster policy refused a container in a team=red namespace; during
-// its backoff the namespace and the policy's namespace selector both move to
-// team=blue, next to a healthy sibling pod. Only namespace labels read from
-// the API in that pass drop the record: here they keep it, a namespace read
-// error keeps it, and an API-confirmed mismatch drops it.
-func TestForkRefusalNamespaceLabelsFromAPI(t *testing.T) {
-	teamBlue := map[string]string{"team": "blue"}
-	for _, tc := range []struct {
-		name      string
-		namespace map[string]string
-		err       error
-		kept      bool
-	}{
-		{"namespace and selector moved", teamBlue, nil, true},
-		{"namespace read error", nil, errors.New("namespace: api down"), true},
-		{"only the selector moved", teamRed, nil, false},
+		{name: "pod and selector moved", podSelector: appNew, podLabels: appNew, namespaceLabels: teamRed, kept: true},
+		{name: "namespace and selector moved", nsSelector: teamBlue, podLabels: appOld, namespaceLabels: teamBlue, kept: true},
+		{name: "read error after a selector edit", podSelector: appNew, err: errors.New("api down"), kept: true},
+		{name: "namespace read error", nsSelector: teamBlue, err: errors.New("namespace ns: api down"), kept: true},
+		{name: "only the pod selector moved", podSelector: appNew, podLabels: appOld, namespaceLabels: teamRed},
+		{name: "only the namespace selector moved", nsSelector: teamBlue, podLabels: appOld, namespaceLabels: teamRed},
+		{name: "only the namespace relabelled", podLabels: appOld, namespaceLabels: teamGreen},
+		{name: "only the pod relabelled", podLabels: appNew, namespaceLabels: teamRed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			cluster := clusterPolicy("cluster")
+			cluster.Spec.Selector.PodSelector = metav1.LabelSelector{MatchLabels: appOld}
 			cluster.Spec.Selector.NamespaceSelector = &metav1.LabelSelector{MatchLabels: teamRed}
 			c, b, w, client := setup(t, cluster)
-			c.options.PodPresent = func(_ context.Context, _, _ string, _ types.UID, fromAPI bool) (map[string]string, map[string]string, bool, error) {
-				if !fromAPI {
-					return map[string]string{"app": "test"}, nil, true, nil
-				}
-				if tc.err != nil {
-					return nil, nil, false, tc.err
-				}
-				return map[string]string{"app": "test"}, tc.namespace, true, nil
+			c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+				return appOld, teamRed, true, nil
 			}
-			refused := binding()
-			sibling := binding()
+			refused, sibling := binding(), binding()
+			refused.PodLabels, sibling.PodLabels = appOld, appOld
 			sibling.ContainerID, sibling.CgroupID, sibling.PodUID, sibling.PodName = "sibling", 30, "pod-2", "pod-2"
 			b.failKeys = map[string]bool{bindingKey(refused): true}
 			b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
@@ -405,20 +340,35 @@ func TestForkRefusalNamespaceLabelsFromAPI(t *testing.T) {
 				t.Fatalf("records %v", c.forkRefusals)
 			}
 			b.protectionUnconfirmed = false
-			obj, err := client.Resource(ClusterPolicyGVR).Get(ctx, "cluster", metav1.GetOptions{})
-			if err != nil {
-				t.Fatal(err)
+			if tc.podSelector != nil || tc.nsSelector != nil {
+				obj, err := client.Resource(ClusterPolicyGVR).Get(ctx, "cluster", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				obj.SetGeneration(2)
+				for field, labels := range map[string]map[string]string{"podSelector": tc.podSelector, "namespaceSelector": tc.nsSelector} {
+					if labels == nil {
+						continue
+					}
+					if err := unstructured.SetNestedStringMap(obj.Object, labels, "spec", "selector", field, "matchLabels"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := client.Resource(ClusterPolicyGVR).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
 			}
-			obj.SetGeneration(2)
-			if err := unstructured.SetNestedStringMap(obj.Object, teamBlue, "spec", "selector", "namespaceSelector", "matchLabels"); err != nil {
-				t.Fatal(err)
+			c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+				if tc.err != nil {
+					return nil, nil, false, tc.err
+				}
+				return tc.podLabels, tc.namespaceLabels, true, nil
 			}
-			if _, err := client.Resource(ClusterPolicyGVR).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
+			healthy := sibling
+			if tc.namespaceLabels != nil {
+				healthy.NamespaceLabels = tc.namespaceLabels
 			}
-			moved := sibling
-			moved.NamespaceLabels = teamBlue
-			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{moved}, nil })
+			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{healthy}, nil })
 			r := w.reports["cluster"].Status.Conditions[0]
 			if kept := len(c.forkRefusals) == 1 && r.Reason == ExecForkedBeforeBind; kept != tc.kept {
 				t.Fatalf("kept %v, want %v: %+v, records %v", kept, tc.kept, r, c.forkRefusals)
