@@ -852,3 +852,42 @@ func TestExecPendingClearedByStartWithoutExec(t *testing.T) {
 		})
 	}
 }
+
+// TestExecPendingStartKeepsItsOwnStatus (CodeRabbit #1457): a pending exec
+// container whose policy became HTTP-only (no exec, no section a pod mark
+// holds, not gate-Strict) before its start is admitted as NotStartGated,
+// the status that classification gets directly. Ending the pending wait
+// keeps it; only a status the wait alone kept goes.
+func TestExecPendingStartKeepsItsOwnStatus(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	pod := testPod("sb7")
+	if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.CreateContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	g.classes, g.classified = []sandboxpolicy.PodClassification{noSections(sel(false))}, 0
+	g.mu.Unlock()
+	if err := p.StartContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated || st.Reason != reasonNoMarkSection {
+		t.Fatalf("HTTP-only start: status %+v listed %v, want NotStartGated %q", st, ok, reasonNoMarkSection)
+	}
+	if len(p.execPending) != 0 {
+		t.Fatalf("pending %v, want the start to end the wait", p.execPending)
+	}
+	// Direct HTTP-only admission, for comparison: listed the same.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(sel(false))}}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated {
+		t.Fatalf("direct HTTP-only start: status %+v listed %v", st, ok)
+	}
+}

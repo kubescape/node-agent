@@ -1896,12 +1896,18 @@ func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 // timeout records nothing, and clears no UngatedStart.
 func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
 	start := time.Now()
+	uid := types.UID(pod.GetUid())
+	p.statusMu.Lock()
+	before := p.status[uid].seq
+	p.statusMu.Unlock()
 	err := p.admitContainer(ctx, pod, ctr, mark, epoch)
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
-	if uid := types.UID(pod.GetUid()); err == nil && !mark && removeInstanceLocked(p.execPending, uid, ctr.GetId()) {
+	if err == nil && !mark && removeInstanceLocked(p.execPending, uid, ctr.GetId()) && p.status[uid].seq == before {
 		// Started on a path that bound no exec (its policy no longer has
-		// exec for it): its pending bind is over all the same.
+		// exec for it): its pending bind is over all the same. A status
+		// this admission wrote is the current classification's own (an
+		// HTTP-only policy's NotStartGated, say), not the wait's: it stays.
 		p.settleLocked(uid)
 	}
 	if err == nil && p.lost.Load() < epoch && time.Since(start) < time.Duration(p.requestTimeout.Load())-ReturnMargin {
