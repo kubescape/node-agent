@@ -190,8 +190,7 @@ func TestExecForkAtStartE2EKernel(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Logf("FAS at start: tasks %d result %q", tasks(b), out)
-	require.NotContains(t, out, "deny rc=0", "the denied path ran")
-	require.Contains(t, out, "deny rc=")
+	require.Contains(t, strings.Split(out, "\n"), "deny rc=126", "the denied exec did not fail with EACCES")
 	require.Contains(t, out, "allow rc=0")
 	var denied *sandboxpolicy.Verdict
 	for range 60 {

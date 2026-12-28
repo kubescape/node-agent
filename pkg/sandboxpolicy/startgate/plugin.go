@@ -344,6 +344,13 @@ type Plugin struct {
 	// removal (RemoveContainer), the pod's last sandbox going, or the pod
 	// becoming Unselected. Guarded by statusMu.
 	execFailed map[types.UID]map[string]string
+	// execPending holds, per pod, the Strict containers that a sectionless
+	// CreateContainer admitted and whose exec bind at StartContainer has not
+	// confirmed yet: forget keeps the pod listed while any is pending, so a
+	// sibling's confirmed bind does not hide it. An entry goes on that
+	// container's confirmed bind, its removal (RemoveContainer), or the
+	// pod's drop. Guarded by statusMu.
+	execPending map[types.UID]map[string]struct{}
 	// started is when this plugin instance was made: a container the
 	// runtime created before it is not judged by ungated (FU-UG).
 	started time.Time
@@ -633,7 +640,7 @@ func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
 }
 
 func newPlugin(gate Gate, opts Options) *Plugin {
-	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{},
+	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{}, execPending: map[types.UID]map[string]struct{}{},
 		started: time.Now(), seen: map[string]seenContainer{}, ungated: map[types.UID]ungatedPod{}}
 	p.conn.init(nil)
 	return p
@@ -1904,6 +1911,7 @@ func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, 
 func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	p.gate.RemoveContainer(ctr)
 	p.setExecFailure(types.UID(pod.GetUid()), ctr.GetName(), "")
+	p.setExecPending(types.UID(pod.GetUid()), ctr.GetName(), false)
 	uid := types.UID(pod.GetUid())
 	p.statusMu.Lock()
 	delete(p.seen, ctr.GetId())
@@ -1993,6 +2001,24 @@ func (p *Plugin) setExecFailure(uid types.UID, container, why string) {
 		p.execFailed[uid] = map[string]string{}
 	}
 	p.execFailed[uid][container] = why
+}
+
+// setExecPending records (pending) or clears the container's exec bind
+// still to confirm at its start.
+func (p *Plugin) setExecPending(uid types.UID, container string, pending bool) {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	if !pending {
+		delete(p.execPending[uid], container)
+		if len(p.execPending[uid]) == 0 {
+			delete(p.execPending, uid)
+		}
+		return
+	}
+	if p.execPending[uid] == nil {
+		p.execPending[uid] = map[string]struct{}{}
+	}
+	p.execPending[uid][container] = struct{}{}
 }
 
 // execFailureNote names the pod's unresolved exec bind failures (sorted by
@@ -2105,6 +2131,7 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		}
 	}
 	p.setExecFailure(sb.UID, ctr.GetName(), "")
+	p.setExecPending(sb.UID, ctr.GetName(), false)
 	switch {
 	case keep:
 	case state == "":
@@ -2319,6 +2346,11 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
+			if mark && c.Strict && c.Exec {
+				// Its exec binds at its start: until then the pod stays
+				// listed, whatever a sibling's bind confirms (forget).
+				p.setExecPending(sb.UID, ctr.GetName(), true)
+			}
 			if bindExec {
 				if unbound {
 					return p.execUnbound(ctx, pod, ctr, sb, c, "", nil, deadline)
@@ -2511,10 +2543,11 @@ func (p *Plugin) Evicted() uint64 {
 }
 
 // forget drops the pod's status entry, unless a container's exec bind
-// failure is unresolved: the entry (which setStatus made name it) stays.
+// failure is unresolved (the entry, which setStatus made name it, stays) or
+// a Strict container's exec bind at its start is still pending.
 func (p *Plugin) forget(uid types.UID) {
 	p.statusMu.Lock()
-	if len(p.execFailed[uid]) == 0 {
+	if len(p.execFailed[uid]) == 0 && len(p.execPending[uid]) == 0 {
 		delete(p.status, uid)
 	}
 	p.statusMu.Unlock()
@@ -2529,6 +2562,7 @@ func (p *Plugin) drop(uid types.UID, epoch uint64) {
 	p.statusMu.Lock()
 	delete(p.status, uid)
 	delete(p.execFailed, uid)
+	delete(p.execPending, uid)
 	if u, ok := p.ungated[uid]; ok && u.epoch <= epoch {
 		delete(p.ungated, uid)
 	}

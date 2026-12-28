@@ -3381,7 +3381,8 @@ active and adopted (owner OD-2(a)); otherwise every handler refuses it with
 is Strict for exec) is admitted while the fence is active and adopted, and
 refused without it (D2). It gets no pod mark: each container's exec route is
 bound at `StartContainer` (only a confirmed bind starts it; the pod is listed
-`NotStartGated` until then) and the fence covers it across a node-agent
+`NotStartGated` until every such container created so far has bound or been
+removed) and the fence covers it across a node-agent
 restart; before `StartContainer` the container runs nothing. Owner decision,
 2026-12-27: this reverses the earlier ruling that refused such a pod (D1)
 with or without the fence. A Strict pod with no section a pod mark holds whose

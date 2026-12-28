@@ -247,6 +247,48 @@ func TestS8bStrictExecOnlyUnderFence(t *testing.T) {
 		t.Fatalf("fence active: a confirmed bind left the pod listed: %+v", st)
 	}
 
+	// Two Strict exec containers (#1457 review): the pod stays listed until
+	// both binds confirm, not only the first one's.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	if err := p.RunPodSandbox(t.Context(), testPod("sb7")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer(name)); err != nil {
+			t.Fatalf("two containers: create %s: %v", name, err)
+		}
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); !listed || st.State != StateNotStartGated {
+		t.Fatalf("two containers: after a's bind, status %+v listed %v, want NotStartGated while b is pending", st, listed)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("two containers: after both binds the pod is still listed: %+v", st)
+	}
+	// A pending container that is removed before its start clears too.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	for _, name := range []string{"a", "b"} {
+		if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("two containers, b removed: the pod is still listed: %+v", st)
+	}
+
 	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bindErr: errors.New("capacity")}
 	p = configured(t, g, &alerts)
 	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err == nil || !strings.Contains(err.Error(), "refused") {
