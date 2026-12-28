@@ -2066,6 +2066,23 @@ func (p *Plugin) execFailureNoteLocked(uid types.UID) string {
 	return strings.Join(parts, "; ")
 }
 
+// withExecFailuresLocked is the shown status of the pod's stored decision
+// s: a container's unresolved exec bind failure keeps the pod listed
+// NotStartGated, whatever another container decided (a refusal stays
+// Faulted), with the failures named. Composed at each read, from the
+// failures recorded now, so a cleared failure leaves the text at once.
+// Runs under statusMu.
+func (p *Plugin) withExecFailuresLocked(s PodStatus) PodStatus {
+	if note := p.execFailureNoteLocked(s.UID); note != "" && s.State != StateFaulted {
+		s.State = StateNotStartGated
+		if s.Reason != "" {
+			s.Reason += "; "
+		}
+		s.Reason += note
+	}
+	return s
+}
+
 // execFenceActive asks the gate only for a Strict pod with exec rules (the
 // one strictRefusal reads it for).
 func (p *Plugin) execFenceActive(c sandboxpolicy.PodClassification) bool {
@@ -2119,7 +2136,7 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w%s", ctr.GetName(), podName(pod), why, err, census))
 		// Not start-gated for exec (OD-4(b)), whatever the sections' state,
 		// which the reason keeps; the failure stays recorded for this
-		// container (setStatus lists it) until its own outcome changes.
+		// container (Status lists it) until its own outcome changes.
 		p.setExecFailure(sb.UID, ctr, why+": "+err.Error()+census)
 		reason := ""
 		if state != "" && state != StateNotStartGated {
@@ -2539,16 +2556,8 @@ func (p *Plugin) setStatus(pod *api.PodSandbox, c sandboxpolicy.PodClassificatio
 	}
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
-	// A container's unresolved exec bind failure keeps the pod listed
-	// NotStartGated, whatever another container decides (a refusal stays
-	// Faulted), with the failures named.
-	if note := p.execFailureNoteLocked(uid); note != "" && state != StateFaulted {
-		state = StateNotStartGated
-		if reason != "" {
-			reason += "; "
-		}
-		reason += note
-	}
+	// The decision's own state and reason are stored; Status adds the
+	// unresolved exec bind failures when it reads them (withExecFailures).
 	if _, ok := p.status[uid]; !ok && len(p.status) >= statusLimit {
 		// Full: the oldest entry goes, and is counted (S5 review v1 F7);
 		// a new pod is never dropped silently.
@@ -2574,7 +2583,7 @@ func (p *Plugin) Evicted() uint64 {
 }
 
 // forget drops the pod's status entry, unless a container's exec bind
-// failure is unresolved (the entry, which setStatus made name it, stays) or
+// failure is unresolved (the entry stays, and Status names it) or
 // a Strict container's exec bind at its start is still pending.
 func (p *Plugin) forget(uid types.UID) {
 	p.statusMu.Lock()
@@ -2633,6 +2642,7 @@ func (p *Plugin) Status() []PodStatus {
 			continue
 		}
 		s.Policies = slices.Clone(s.Policies)
+		s = p.withExecFailuresLocked(s)
 		if u, ok := p.ungated[uid]; ok {
 			// FU-UG: an ungated start outranks every state, Faulted
 			// included: the container runs whatever a decision (a late

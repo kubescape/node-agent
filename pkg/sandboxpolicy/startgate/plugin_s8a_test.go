@@ -769,3 +769,46 @@ func TestExecPendingPerInstance(t *testing.T) {
 		}
 	})
 }
+
+// TestExecFailureNoteLeavesWithTheFailure (#1457 review): the shown reason
+// names only the exec bind failures recorded now. A's Audit bind failed; its
+// policy moved to Strict exec under the fence; the replacement A binds while
+// sibling B is pending: the pod stays listed NotStartGated with its own
+// reason and no longer names A's old failure, and goes once B is removed.
+func TestExecFailureNoteLeavesWithTheFailure(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(false)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, bindErrs: []error{errors.New("capacity")}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	pod := testPod("sb7")
+	old, replacement := testContainer("a"), testContainer("a")
+	replacement.Id = "c-a-2"
+	if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), pod, old); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := statusOf(p, "pod-uid"); !strings.Contains(st.Reason, "container a: ") {
+		t.Fatalf("Audit a failed: status %+v, want its failure named", st)
+	}
+	g.mu.Lock()
+	g.classes, g.classified = []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, 0
+	g.mu.Unlock()
+	for _, c := range []*api.Container{replacement, testContainer("b")} {
+		if _, _, err := p.CreateContainer(t.Context(), pod, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.StartContainer(t.Context(), pod, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated || st.Reason != reasonNoMarkSection {
+		t.Fatalf("replacement a bound, b pending: status %+v listed %v, want NotStartGated %q", st, ok, reasonNoMarkSection)
+	}
+	if err := p.RemoveContainer(t.Context(), pod, testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); ok {
+		t.Fatalf("b removed: the pod is still listed: %+v", st)
+	}
+}
