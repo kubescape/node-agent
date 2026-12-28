@@ -1607,28 +1607,3 @@ func TestGateBoundDoesNotCountWhileRecovering(t *testing.T) {
 		t.Fatalf("windows %v, want one not affected", got)
 	}
 }
-
-// awaitPrimed retries until a renewal succeeds, and gives up after the limit.
-func TestAwaitPrimed(t *testing.T) {
-	calls := 0
-	ok := awaitPrimed(context.Background(), func() error {
-		calls++
-		if calls < 3 {
-			return errors.New("renewal failed")
-		}
-		return nil
-	}, func() bool { return false }, time.Millisecond, time.Second, nil)
-	if !ok || calls != 3 {
-		t.Fatalf("ok %v after %d calls, want true after 3", ok, calls)
-	}
-	var reported int
-	ok = awaitPrimed(context.Background(), func() error { return errors.New("down") }, func() bool { return false },
-		time.Millisecond, 20*time.Millisecond, func(error) { reported++ })
-	if ok || reported == 0 {
-		t.Fatalf("ok %v, %d reports: want false after the limit, each failure reported", ok, reported)
-	}
-	// A round of the gate that renewed meanwhile ends the wait.
-	if !awaitPrimed(context.Background(), func() error { return errors.New("down") }, func() bool { return true }, time.Millisecond, time.Second, nil) {
-		t.Fatal("a renewal by another path did not end the wait")
-	}
-}

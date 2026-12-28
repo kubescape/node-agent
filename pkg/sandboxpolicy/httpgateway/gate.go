@@ -338,7 +338,10 @@ type GateStatus struct {
 // recovery's kills. A kill that could not run is counted in PreAttachBypass.
 type GateWindow struct {
 	// OpenedAt is when the window first counted (Affected), not when the gate
-	// left GateRedirecting: before that no traffic could go direct.
+	// left GateRedirecting: before that no allow binding failed open in it.
+	// After a lapse, or for a window adopted at a restart, it is when
+	// node-agent found the window: allow pods may have gone direct before,
+	// from the moment the lease ran out.
 	OpenedAt, ClosedAt time.Time
 	// Affected: an allow binding failed open in the window, or the lease ran
 	// out with any binding (its posture during the lapse is not known), so a
@@ -485,41 +488,6 @@ func (g *HealthGate) Prime() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.renewLease()
-}
-
-// Primed reports whether the lease was renewed once (Prime or a round).
-func (g *HealthGate) Primed() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.renewed
-}
-
-// awaitPrimed retries prime every interval until it succeeds or primed
-// reports a renewal by another path, for at most limit. It reports success.
-// The reconciler waits for it: a reconcile can delete the rows of pods that
-// ended while node-agent was down, and a lapse then has no rows to count.
-func awaitPrimed(ctx context.Context, prime func() error, primed func() bool, interval, limit time.Duration, report func(error)) bool {
-	if interval <= 0 {
-		interval = 500 * time.Millisecond
-	}
-	deadline := time.Now().Add(limit)
-	for {
-		err := prime()
-		if err == nil || primed() {
-			return true
-		}
-		if report != nil {
-			report(err)
-		}
-		if !time.Now().Add(interval).Before(deadline) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(interval):
-		}
-	}
 }
 
 // setState publishes state and records the window it opens or closes, so a
