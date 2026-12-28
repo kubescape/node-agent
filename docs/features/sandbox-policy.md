@@ -800,9 +800,10 @@ the agent: it is reported as above, with the reason (it wraps
   read returned; an error on either read keeps the record (the refusal's
   own labels may be older than the edit). All the API reads of one pass
   share one 2 s deadline (`forkRefusalPassTimeout`): once it expires, the
-  rest fail at once and their records are kept. A record
-  made under Audit reports the Strict message once its policy is Strict for
-  exec, without waiting for the container's next bind. Known limit: the records are in memory, so
+  rest fail at once and their records are kept. A kept record reports the
+  message of its policy's current mode (the Strict message once the policy is
+  Strict for exec, the Audit one once it is Audit), without waiting for the
+  container's next bind. Known limit: the records are in memory, so
   after a node-agent restart a container that is between restarts reports
   what its live bindings say until it is refused again. A pod that ended but
   is not deleted (a failed Job pod) keeps its policy at this reason until it

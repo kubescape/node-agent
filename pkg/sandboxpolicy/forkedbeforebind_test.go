@@ -172,6 +172,43 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	}
 }
 
+// CodeRabbit #1456: the reverse move. A Strict refusal whose policy moves
+// to Audit during the backoff reports the Audit message, not "fail closed".
+func TestForkRefusalFollowsPolicyMoveToAudit(t *testing.T) {
+	ctx := context.Background()
+	c, b, w, client := setup(t, policy("policy", "ns"))
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, teamRed, true, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind || !strings.Contains(r.Message, "fail closed") {
+		t.Fatalf("Strict refusal: %+v", r)
+	}
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetGeneration(2)
+	if err := unstructured.SetNestedField(obj.Object, "audit", "spec", "mode"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.protectionUnconfirmed = false
+	if r := ready(); r.Reason != ExecForkedBeforeBind || strings.Contains(r.Message, "fail closed") || !strings.Contains(r.Message, "exec coverage ended") {
+		t.Fatalf("moved to Audit, between restarts: %+v", r)
+	}
+}
+
 // #1456 review (High): the binding snapshot lists pods from the API, a
 // cache can lag it. A refusal recorded in this pass is never dropped in the
 // same pass, so a PodPresent that missed the pod during the refused bind
