@@ -154,10 +154,19 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 
 // finishedWithoutBinding reports whether the watcher removed this runtime
 // instance at the end of profiling and no rule needs it now.
+//
+// It asks the cache without holding admissionMu. The cache can hold its mutex
+// during an API call, and the notification loop takes admissionMu for every
+// Added: waiting for the cache here would stop that loop, and the cache drops
+// notifications that the loop is too slow to take. Nothing is removed here,
+// so no admission or removal needs to be serialized with the answer. A
+// binding that commits after it reaches the loop as an Added, and
+// missingRunningContainer then restores the container that this skipped.
 func (cw *ContainerWatcher) finishedWithoutBinding(container *containercollection.Container) bool {
 	cw.admissionMu.Lock()
-	defer cw.admissionMu.Unlock()
-	if cw.removedAfterEOL == nil || !cw.removedAfterEOL.Contains(container.Runtime.ContainerID) {
+	finished := cw.removedAfterEOL != nil && cw.removedAfterEOL.Contains(container.Runtime.ContainerID)
+	cw.admissionMu.Unlock()
+	if !finished {
 		return false
 	}
 	podID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
