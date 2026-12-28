@@ -1465,19 +1465,19 @@ func TestGateWindowCountsOnceAnAllowBindingFailsOpen(t *testing.T) {
 	}
 }
 
-// A lapsed lease lets every allow binding go direct: the window counts when an
-// allow binding exists, and not on a node with only deny bindings.
-func TestGateLapseCountsWithAnAllowBinding(t *testing.T) {
+// A lapsed lease lets every allow binding go direct, and a binding may have
+// turned deny since: the window counts with any binding, and not with none.
+func TestGateLapseCountsWithABinding(t *testing.T) {
 	for name, tc := range map[string]struct {
-		denyOnly bool
+		bindings map[uint64]Binding
 		want     int
-	}{"allow binding": {false, 1}, "deny bindings only": {true, 0}} {
+	}{
+		"allow binding":     {map[uint64]Binding{100: {ID: 1}}, 1},
+		"turned deny":       {map[uint64]Binding{200: {ID: 2, Posture: PostureDeny}}, 1},
+		"no binding at all": {map[uint64]Binding{}, 0},
+	} {
 		f := newGateFixture(t)
-		if tc.denyOnly {
-			delete(f.maps.bindings, 100)
-			delete(f.maps.bindings, 101)
-			f.pods = f.pods[1:]
-		}
+		f.maps.bindings, f.pods = tc.bindings, nil
 		f.step(0, f.healthy())
 		f.maps.lapsed = true
 		f.step(tick, f.healthy())
@@ -1485,5 +1485,45 @@ func TestGateLapseCountsWithAnAllowBinding(t *testing.T) {
 		if got := f.gate.Status().Windows; len(got) != tc.want || (tc.want == 1 && !got[0].Affected) {
 			t.Errorf("%s: windows %v, want %d affected", name, got, tc.want)
 		}
+	}
+}
+
+// With MaxGateWindows affected windows kept, a window that never counts does
+// not push the oldest one out.
+func TestGateUnaffectedWindowKeepsTheCap(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	for i := 0; i < MaxGateWindows; i++ {
+		f.step(time.Minute, Health{})
+		f.step(tick, f.healthy())
+		f.step(10*time.Second, f.healthy())
+	}
+	first := f.gate.Status().Windows[0]
+	f.maps.bindings, f.pods = map[uint64]Binding{}, nil
+	f.step(time.Minute, Health{})
+	if got := f.gate.Status().Windows; len(got) != MaxGateWindows+1 || got[0] != first {
+		t.Fatalf("open unaffected window: %d windows, first %v, want %d and %v", len(got), got[0], MaxGateWindows+1, first)
+	}
+	f.step(tick, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	if got := f.gate.Status().Windows; len(got) != MaxGateWindows || got[0] != first {
+		t.Fatalf("after the close: %d windows, first %v, want %d and %v", len(got), got[0], MaxGateWindows, first)
+	}
+}
+
+// A pod bound during the window fails open at once (InitialGate): Bound marks
+// the window before the status that follows the bind.
+func TestGateBoundMarksTheWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings, f.pods = map[uint64]Binding{}, nil
+	f.step(0, Health{})
+	f.maps.bindings[300] = Binding{ID: 3, Gate: f.gate.InitialGate(PostureAllow)}
+	pod := statePod("a", true, PostureAllow, false, "p")
+	pod.BindingID, pod.New = 3, true
+	if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gate.Status().Windows; len(got) != 1 || !got[0].Affected {
+		t.Fatalf("windows %v, want the open window affected", got)
 	}
 }
