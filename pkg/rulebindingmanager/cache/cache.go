@@ -49,6 +49,7 @@ type podState struct {
 	eventPending    bool // only a listing has shown this state so far, its event is still to come
 	incomplete      bool // at least one selector could not be evaluated
 	pendingRemoval  bool // listeners last saw a binding, but the current empty result is incomplete
+	evaluating      int  // in-flight binding evaluations that may release mutex for Kubernetes I/O
 }
 
 type RBCache struct {
@@ -164,14 +165,34 @@ func (c *RBCache) retainPodLocked(id string) bool {
 		return true
 	}
 	state := c.podToState.Get(id)
-	if state.incomplete && !state.pendingRemoval {
-		// A newer evaluation started after this removal was
-		// queued. If it stays unbound, the retry must notify
-		// the listener again for the skipped removal.
+	if (state.incomplete || state.evaluating > 0) && !state.pendingRemoval {
+		// A newer evaluation is in flight or incomplete after this removal
+		// was queued. Keep the pod retained until evaluation commits; if it
+		// stays unbound, the handler must notify the listener again.
 		state.pendingRemoval = true
 		c.podToState.Set(id, state)
 	}
 	return state.pendingRemoval
+}
+
+func (c *RBCache) beginPodEvaluation(podName string) {
+	state, ok := c.podToState.Load(podName)
+	if !ok {
+		return
+	}
+	state.evaluating++
+	c.podToState.Set(podName, state)
+}
+
+func (c *RBCache) endPodEvaluation(podName string) {
+	state, ok := c.podToState.Load(podName)
+	if !ok {
+		return
+	}
+	if state.evaluating > 0 {
+		state.evaluating--
+	}
+	c.podToState.Set(podName, state)
 }
 
 // ----------------- watcher.WatchResources methods -----------------
@@ -573,8 +594,27 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 }
 
 func (c *RBCache) modifiedRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
-	rbsD := c.deleteRuleBinding(uniqueName(ruleBinding))
+	rbName := uniqueName(ruleBinding)
+	var transitioning []string
+	if pods, ok := c.rbNameToPods.Load(rbName); ok {
+		transitioning = pods.ToSlice()
+		for _, podName := range transitioning {
+			c.beginPodEvaluation(podName)
+		}
+	}
+	rbsD := c.deleteRuleBinding(rbName)
 	rbsA := c.addRuleBinding(ruleBinding)
+	for _, podName := range transitioning {
+		c.endPodEvaluation(podName)
+		if state, ok := c.podToState.Load(podName); ok {
+			if c.podToRBNames.Has(podName) {
+				state.pendingRemoval = false
+			} else {
+				state.pendingRemoval = state.incomplete
+			}
+			c.podToState.Set(podName, state)
+		}
+	}
 
 	return diff(rbsD, rbsA)
 }
@@ -596,7 +636,7 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 	}
 	events := c.evaluatePod(ctx, pod)
 	state := c.podToState.Get(podName)
-	lostBindings := wasBound && !c.podToRBNames.Has(podName)
+	lostBindings := (wasBound || state.pendingRemoval) && !c.podToRBNames.Has(podName)
 	// Keep the listener's last known membership while a selector is unresolved.
 	// Never retain the old pod's rules, which belong to its previous UID.
 	state.pendingRemoval = lostBindings && state.incomplete
@@ -616,6 +656,8 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 	podName := uniqueName(pod)
 
 	complete := true
+	c.beginPodEvaluation(podName)
+	defer c.endPodEvaluation(podName)
 
 	// Decide namespace matches before changing memberships, and do not hold
 	// mutex during the namespace list. End-of-life checks can then read a
@@ -765,6 +807,7 @@ func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 		eventPending:    listed,
 		incomplete:      known.incomplete && known.uid == pod.GetUID(),
 		pendingRemoval:  known.pendingRemoval,
+		evaluating:      known.evaluating,
 	})
 }
 
