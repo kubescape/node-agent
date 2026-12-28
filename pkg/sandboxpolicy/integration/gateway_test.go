@@ -108,11 +108,13 @@ func TestGatewayPods(t *testing.T) {
 			Bypass: "kubernetes-api, *.mongodb.net:27017", DNSServers: addrs("10.0.0.53", "10.96.0.10")},
 		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{},
 			DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSPrivileged},
-		{UID: "uid-kernel", Namespace: "ns", Name: "kernel", ControllerKind: "ReplicaSet", ControllerName: "app-5d4f8c",
-			Policies: []httpgateway.Policy{{Ref: ref("p-kernel", 4), NoHTTP: true}}, Containers: map[string]uint64{}},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
 			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
 			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSRaw},
+		// A policy without an http section: listed, with posture allow (its onUnavailable is ignored).
+		{UID: "uid-kernel", Namespace: "ns", Name: "kernel", ControllerKind: "ReplicaSet", ControllerName: "app-5d4f8c",
+			Policies: []httpgateway.Policy{{Ref: ref("p-kernel", 4), NoHTTP: true}}, Containers: map[string]uint64{},
+			DNSServers: addrs("10.96.0.10"), ForgeDNS: forgeDNSRaw},
 	}
 	if !reflect.DeepEqual(got, want) {
 		for i := range got {
