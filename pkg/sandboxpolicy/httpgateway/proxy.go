@@ -36,6 +36,9 @@ type ProxySpec struct {
 	Pods map[string]string
 	// Terminating are the cgroups of gateway pods being deleted: limited while they exist, skipped once gone.
 	Terminating []string
+	// Starting are those of Cgroups whose pod has no container started yet. The kubelet may not have made such a
+	// cgroup yet; while it does not exist it holds no process, so it is skipped and limited once it appears.
+	Starting []string
 	// Deny holds the fixed ranges and the configured ranges. Pod, service and
 	// node addresses are not in it: the gateway forwards redirected in-cluster traffic.
 	Deny  []netip.Prefix
