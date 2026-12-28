@@ -1446,7 +1446,7 @@ func TestGateWindowWithoutAnAllowBindingIsNotKept(t *testing.T) {
 }
 
 // A gateway slow to start on a new node opens a window with no binding. It is
-// not listed until an allow binding fails open in it, and is listed from then.
+// not listed until an allow binding fails open in it, and then it starts there.
 func TestGateWindowCountsOnceAnAllowBindingFailsOpen(t *testing.T) {
 	f := newGateFixture(t)
 	f.maps.bindings = map[uint64]Binding{}
@@ -1459,9 +1459,10 @@ func TestGateWindowCountsOnceAnAllowBindingFailsOpen(t *testing.T) {
 	// The reconciler binds an allow pod during the window (InitialGate: failing open).
 	f.maps.bindings[300] = Binding{ID: 3, Gate: f.gate.InitialGate(PostureAllow)}
 	f.step(tick, Health{})
+	// It opens when it first counted: before that nothing could go direct.
 	status, _ := PolicyStatus("p", allow, f.gate.Status())
-	if len(status.FailOpenWindows) != 1 || status.FailOpenWindows[0].ClosedAt != nil || !status.FailOpenWindows[0].OpenedAt.Time.Equal(now) {
-		t.Fatalf("listed %v, want the open window from its start", status.FailOpenWindows)
+	if len(status.FailOpenWindows) != 1 || status.FailOpenWindows[0].ClosedAt != nil || !status.FailOpenWindows[0].OpenedAt.Time.Equal(f.clock) {
+		t.Fatalf("listed %v, want the open window from %v, when it first counted", status.FailOpenWindows, f.clock)
 	}
 }
 
@@ -1520,6 +1521,48 @@ func TestGateBoundMarksTheWindow(t *testing.T) {
 	f.maps.bindings[300] = Binding{ID: 3, Gate: f.gate.InitialGate(PostureAllow)}
 	pod := statePod("a", true, PostureAllow, false, "p")
 	pod.BindingID, pod.New = 3, true
+	if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gate.Status().Windows; len(got) != 1 || !got[0].Affected {
+		t.Fatalf("windows %v, want the open window affected", got)
+	}
+}
+
+// A lapse found by the first renewal before the reconciler runs counts with
+// the rows it left, even when the first reconcile deletes them (pods that
+// ended while node-agent was down). Without Prime the rows are gone first.
+func TestGatePrimeCountsALapseWhoseRowsGo(t *testing.T) {
+	for name, prime := range map[string]bool{"primed": true, "not primed": false} {
+		f := newGateFixture(t)
+		f.maps.lapsed = true
+		if prime {
+			if err := f.gate.Prime(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The first reconcile removes every row.
+		f.maps.bindings, f.pods = map[uint64]Binding{}, nil
+		f.step(0, f.healthy())
+		f.step(10*time.Second, f.healthy())
+		got := f.gate.Status().Windows
+		if prime && (len(got) != 1 || !got[0].Affected || got[0].ClosedAt.IsZero()) {
+			t.Errorf("%s: windows %v, want the lapse kept, closed", name, got)
+		}
+		if !prime && len(got) != 0 {
+			t.Errorf("%s: windows %v, want none (the rows were gone)", name, got)
+		}
+	}
+}
+
+// A pod whose binding failed to write in part is reported not bound, but a row
+// written failing open lets it go direct: Bound counts the window.
+func TestGateBoundCountsAPartlyWrittenBinding(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings, f.pods = map[uint64]Binding{}, nil
+	f.step(0, Health{})
+	pod := statePod("a", false, PostureAllow, false, "p")
+	pod.BindingID = 3
 	if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
 		t.Fatal(err)
 	}

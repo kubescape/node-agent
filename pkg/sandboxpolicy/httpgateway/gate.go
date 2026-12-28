@@ -337,12 +337,14 @@ type GateStatus struct {
 // to when it published GateRedirecting again (zero while open), after the
 // recovery's kills. A kill that could not run is counted in PreAttachBypass.
 type GateWindow struct {
+	// OpenedAt is when the window first counted (Affected), not when the gate
+	// left GateRedirecting: before that no traffic could go direct.
 	OpenedAt, ClosedAt time.Time
 	// Affected: an allow binding failed open in the window, or the lease ran
 	// out with any binding (its posture during the lapse is not known), so a
-	// pod's traffic could go direct. A window
-	// with no such binding (a gateway slow to start on a new node, a node
-	// with only deny pods) let nothing through and is not reported.
+	// pod's traffic could go direct. A window without a lapse and with no
+	// allow binding failing open (a gateway slow to start on a new node, a
+	// node with only deny pods) let nothing through and is not reported.
 	Affected bool
 }
 
@@ -469,9 +471,20 @@ func (g *HealthGate) affected() {
 		return
 	}
 	g.windows[n-1].Affected = true
+	g.windows[n-1].OpenedAt = g.now()
 	if n > MaxGateWindows {
 		g.windows = slices.Delete(g.windows, 0, n-MaxGateWindows)
 	}
+}
+
+// Prime renews the lease once before the gate and the reconciler start. A
+// lapse is then adopted while the rows are still the ones from the lapse: the
+// first reconcile can delete the rows of pods that ended meanwhile, and they
+// went direct. The first Observe retries a failed renewal.
+func (g *HealthGate) Prime() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renewLease()
 }
 
 // setState publishes state and records the window it opens or closes, so a
@@ -929,6 +942,11 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 	for _, pod := range states {
 		live[pod.Pod.UID] = true
 		if !pod.Decision.Bound {
+			// A failed write can leave rows of this binding failing open
+			// (InitialGate): they let the pod go direct.
+			if g.state != GateRedirecting && pod.BindingID != 0 && pod.Decision.Posture == PostureAllow {
+				g.affected()
+			}
 			continue
 		}
 		bound[pod.BindingID] = true

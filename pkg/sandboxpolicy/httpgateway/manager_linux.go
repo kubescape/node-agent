@@ -249,6 +249,10 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			}
 		}()
 	}
+	// Before the reconciler: a lapse is adopted with the rows it left.
+	if err := m.gate.Prime(); err != nil {
+		m.report(err)
+	}
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
