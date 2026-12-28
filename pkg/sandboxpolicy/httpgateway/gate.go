@@ -487,6 +487,41 @@ func (g *HealthGate) Prime() error {
 	return g.renewLease()
 }
 
+// Primed reports whether the lease was renewed once (Prime or a round).
+func (g *HealthGate) Primed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renewed
+}
+
+// awaitPrimed retries prime every interval until it succeeds or primed
+// reports a renewal by another path, for at most limit. It reports success.
+// The reconciler waits for it: a reconcile can delete the rows of pods that
+// ended while node-agent was down, and a lapse then has no rows to count.
+func awaitPrimed(ctx context.Context, prime func() error, primed func() bool, interval, limit time.Duration, report func(error)) bool {
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		err := prime()
+		if err == nil || primed() {
+			return true
+		}
+		if report != nil {
+			report(err)
+		}
+		if !time.Now().Add(interval).Before(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(interval):
+		}
+	}
+}
+
 // setState publishes state and records the window it opens or closes, so a
 // window shorter than a status sync is still reported.
 func (g *HealthGate) setState(state Gate) {
@@ -939,13 +974,30 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 	}
 	live := map[string]bool{}
 	bound := map[uint32]bool{}
+	var rows map[uint64]Binding // read once, on a failed write
 	for _, pod := range states {
 		live[pod.Pod.UID] = true
 		if !pod.Decision.Bound {
 			// A failed write can leave rows of this binding failing open
-			// (InitialGate): they let the pod go direct.
-			if g.state != GateRedirecting && pod.BindingID != 0 && pod.Decision.Posture == PostureAllow {
-				g.affected()
+			// (InitialGate): they let the pod go direct. Only rows that are
+			// there count. Recovering rows redirect, so only GateFailingOpen.
+			if g.state == GateFailingOpen && pod.BindingID != 0 && pod.Decision.Posture == PostureAllow {
+				if rows == nil {
+					g.rows.Lock()
+					var err error
+					rows, err = g.maps.Bindings()
+					g.rows.Unlock()
+					if err != nil {
+						errs = append(errs, fmt.Errorf("httpgateway: read bindings: %w", err))
+						rows = map[uint64]Binding{}
+					}
+				}
+				for _, b := range rows {
+					if b.ID == pod.BindingID && b.Posture == PostureAllow && b.Gate == GateFailingOpen {
+						g.affected()
+						break
+					}
+				}
 			}
 			continue
 		}
@@ -955,8 +1007,11 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 		}
 		if g.state != GateRedirecting && pod.Decision.Posture == PostureAllow {
 			// Bound failing open (InitialGate), so the window counts before
-			// the status that follows the bind. The recovery kills it.
-			g.affected()
+			// the status that follows the bind. A row bound while recovering
+			// redirects. The recovery kills it.
+			if g.state == GateFailingOpen {
+				g.affected()
+			}
 			g.opened[pod.BindingID] = true
 			delete(g.pendingKill, pod.BindingID)
 			continue

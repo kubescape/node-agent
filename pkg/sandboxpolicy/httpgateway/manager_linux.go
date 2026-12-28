@@ -22,6 +22,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// primeWait bounds how long the first reconcile waits for a lease renewal:
+// a reconcile that never runs binds no new pod.
+const primeWait = 10 * time.Second
+
 // ManagerOptions configure the node-agent side of the gateway.
 type ManagerOptions struct {
 	// PinDir, CgroupRoot and AttachCgroup are the loader's (Options).
@@ -249,10 +253,9 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			}
 		}()
 	}
-	// Before the reconciler: a lapse is adopted with the rows it left.
-	if err := m.gate.Prime(); err != nil {
-		m.report(err)
-	}
+	// Before the reconciler: a lapse is adopted with the rows it left. A
+	// failed renewal is tried again before the first reconcile (below).
+	primeErr := m.gate.Prime()
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
@@ -267,6 +270,12 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	}()
 	go func() {
 		defer m.wg.Done()
+		if primeErr != nil {
+			m.report(primeErr)
+			if !awaitPrimed(runCtx, m.gate.Prime, m.gate.Primed, opts.Gate.Interval, primeWait, nil) && runCtx.Err() == nil {
+				m.report(fmt.Errorf("httpgateway: lease not renewed in %s: reconciling anyway", primeWait))
+			}
+		}
 		ticker := time.NewTicker(opts.RefreshInterval)
 		defer ticker.Stop()
 		for {

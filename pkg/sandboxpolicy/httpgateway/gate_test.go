@@ -1555,18 +1555,78 @@ func TestGatePrimeCountsALapseWhoseRowsGo(t *testing.T) {
 	}
 }
 
-// A pod whose binding failed to write in part is reported not bound, but a row
-// written failing open lets it go direct: Bound counts the window.
+// A pod whose binding failed to write in part is reported not bound. A row
+// written failing open lets it go direct, so Bound counts the window. With no
+// row written, nothing could go direct, so it does not count: the check reads
+// the rows, not the pod's binding id alone.
 func TestGateBoundCountsAPartlyWrittenBinding(t *testing.T) {
+	for name, tc := range map[string]struct {
+		row  bool
+		want bool
+	}{"row written": {true, true}, "no row": {false, false}} {
+		f := newGateFixture(t)
+		f.maps.bindings, f.pods = map[uint64]Binding{}, nil
+		f.step(0, Health{})
+		if tc.row {
+			f.maps.bindings[300] = Binding{ID: 3, Posture: PostureAllow, Gate: f.gate.InitialGate(PostureAllow)}
+		}
+		pod := statePod("a", false, PostureAllow, false, "p")
+		pod.BindingID = 3
+		if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.gate.Status().Windows; len(got) != 1 || got[0].Affected != tc.want {
+			t.Errorf("%s: windows %v, want one with affected %v", name, got, tc.want)
+		}
+	}
+}
+
+// While recovering, a row bound now redirects (InitialGate gives
+// GateRecovering): binding a pod, or writing it in part, does not count.
+func TestGateBoundDoesNotCountWhileRecovering(t *testing.T) {
 	f := newGateFixture(t)
 	f.maps.bindings, f.pods = map[uint64]Binding{}, nil
-	f.step(0, Health{})
-	pod := statePod("a", false, PostureAllow, false, "p")
-	pod.BindingID = 3
-	if err := f.gate.Bound(context.Background(), []PodState{pod}); err != nil {
-		t.Fatal(err)
+	f.maps.renewErr = errors.New("no renewal yet") // keeps the window recovering
+	_ = f.gate.Observe(context.Background(), Health{})
+	_ = f.gate.Observe(context.Background(), f.healthy())
+	f.clock = f.clock.Add(10 * time.Second)
+	_ = f.gate.Observe(context.Background(), f.healthy())
+	if got := f.gate.Status().State; got != GateRecovering {
+		t.Fatalf("state %d, want recovering", got)
 	}
-	if got := f.gate.Status().Windows; len(got) != 1 || !got[0].Affected {
-		t.Fatalf("windows %v, want the open window affected", got)
+	f.maps.bindings[300] = Binding{ID: 3, Posture: PostureAllow, Gate: f.gate.InitialGate(PostureAllow)}
+	f.maps.bindings[400] = Binding{ID: 4, Posture: PostureAllow, Gate: GateFailingOpen}
+	bound := statePod("a", true, PostureAllow, false, "p")
+	bound.BindingID, bound.New = 3, true
+	partly := statePod("b", false, PostureAllow, false, "p")
+	partly.BindingID = 4
+	_ = f.gate.Bound(context.Background(), []PodState{bound, partly})
+	if got := f.gate.Status().Windows; len(got) != 1 || got[0].Affected {
+		t.Fatalf("windows %v, want one not affected", got)
+	}
+}
+
+// awaitPrimed retries until a renewal succeeds, and gives up after the limit.
+func TestAwaitPrimed(t *testing.T) {
+	calls := 0
+	ok := awaitPrimed(context.Background(), func() error {
+		calls++
+		if calls < 3 {
+			return errors.New("renewal failed")
+		}
+		return nil
+	}, func() bool { return false }, time.Millisecond, time.Second, nil)
+	if !ok || calls != 3 {
+		t.Fatalf("ok %v after %d calls, want true after 3", ok, calls)
+	}
+	var reported int
+	ok = awaitPrimed(context.Background(), func() error { return errors.New("down") }, func() bool { return false },
+		time.Millisecond, 20*time.Millisecond, func(error) { reported++ })
+	if ok || reported == 0 {
+		t.Fatalf("ok %v, %d reports: want false after the limit, each failure reported", ok, reported)
+	}
+	// A round of the gate that renewed meanwhile ends the wait.
+	if !awaitPrimed(context.Background(), func() error { return errors.New("down") }, func() bool { return true }, time.Millisecond, time.Second, nil) {
+		t.Fatal("a renewal by another path did not end the wait")
 	}
 }
