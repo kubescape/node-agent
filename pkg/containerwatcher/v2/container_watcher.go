@@ -47,6 +47,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
+const workerPoolShutdownTimeout = 5 * time.Second
+
 // ContainerWatcher represents the new container watcher implementation
 type ContainerWatcher struct {
 	running bool
@@ -63,7 +65,14 @@ type ContainerWatcher struct {
 
 	// processingDone is closed when eventProcessingLoop returns. droppedBuf is
 	// owned by that loop, so Stop waits on this before the final drop drain.
-	processingDone chan struct{}
+	processingDone                   chan struct{}
+	workerPoolDone                   chan struct{}
+	containerEolCancel               context.CancelFunc
+	collectionCtx                    context.Context
+	collectionCancel                 context.CancelFunc
+	containerCollectionInitAttempted bool
+	containerCollectionInitialized   bool
+	fallbackCollectionActive         bool
 
 	// Clients
 	containerProfileManager containerprofilemanager.ContainerProfileManagerClient
@@ -149,6 +158,8 @@ type ContainerWatcher struct {
 	gadgetRuntime                   runtime.Runtime
 	mutex                           sync.RWMutex
 	containerEolNotificationChannel chan *containercollection.Container
+	containerEolHandlerDone         chan struct{}
+	unregisterContainerFn           func(*containercollection.Container)
 
 	// Container callbacks
 	callbacks      []containercollection.FuncNotify
@@ -238,11 +249,7 @@ func CreateContainerWatcher(
 	eventEnricher := NewEventEnricher(processTreeManager)
 
 	// Create worker pool for processing individual events
-	workerPool, err := ants.NewPoolWithFunc(cfg.WorkerPoolSize, func(i any) {
-		enrichedEvent := i.(*events.EnrichedEvent)
-		eventHandlerFactory.ProcessEvent(enrichedEvent)
-		enrichedEvent.Event.Release() // at this time we should not need the event anymore
-	})
+	workerPool, err := newEventWorkerPool(cfg.WorkerPoolSize, eventHandlerFactory)
 	if err != nil {
 		return nil, fmt.Errorf("creating worker pool: %w", err)
 	}
@@ -364,14 +371,74 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// A hook not launched by the time Start returns never runs.
 	defer cw.dropCollectionReady()
 
-	if cw.running {
-		return fmt.Errorf("container watcher is already running")
+	if cw.running || cw.fallbackCollectionActive || (cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized) {
+		return fmt.Errorf("container watcher cannot start in its current lifecycle state")
 	}
+
+	cw.processingDone = nil
+	cw.workerPoolDone = nil
+	cw.bindingWatchDone = nil
+	cw.containerEolHandlerDone = nil
+	cw.namespaceFilterDone = nil
 
 	// Derive a cancelable context so Stop() can actually terminate the producer
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
+	cw.collectionCtx, cw.collectionCancel = context.WithCancel(ctx)
+	eolCtx, cancelEol := context.WithCancel(ctx)
+	cw.containerEolCancel = cancelEol
+	startSucceeded := false
+	defer func() {
+		if !startSucceeded {
+			cw.cancel()
+			if cw.tracerManagerV2 != nil {
+				cw.tracerManagerV2.StopAllTracers()
+				cw.tracerManagerV2 = nil
+			}
+			// Release wakes workerPoolLoop if it is blocked in Invoke because all
+			// workers are busy. Join the loop only after unblocking submission.
+			cw.releaseWorkerPool()
+			if cw.workerPoolDone != nil {
+				<-cw.workerPoolDone
+			}
+			cw.workerPool = nil
+			if cw.processingDone != nil {
+				<-cw.processingDone
+			}
+			cw.finishQueueAccounting()
+			if cw.gadgetRuntime != nil {
+				cw.gadgetRuntime.Close()
+				cw.gadgetRuntime = nil
+			}
+			if cw.socketEnricher != nil {
+				cw.socketEnricher.Close()
+				cw.socketEnricher = nil
+			}
+			if cw.containerCollectionInitialized && cw.cfg.EnableFIM && ctx.Err() == nil {
+				// Keep discovery and its EOL consumer available to the supported
+				// FIM-only fallback. Stop closes them when the agent shuts down.
+				cw.fallbackCollectionActive = true
+				return
+			}
+			if cw.collectionCancel != nil {
+				cw.collectionCancel()
+			}
+			if cw.bindingWatchDone != nil {
+				<-cw.bindingWatchDone
+			}
+			if cw.containerEolCancel != nil {
+				cw.containerEolCancel()
+			}
+			if cw.containerEolHandlerDone != nil {
+				<-cw.containerEolHandlerDone
+			}
+			if cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized {
+				cw.rollbackFailedContainerCollectionInitialization()
+			}
+			cw.StopContainerCollection()
+		}
+	}()
 
 	// The tracker attaches syscall tracepoints, which need tracefs. On a node
 	// where it is not mounted yet the host preparation mounts it, so that runs
@@ -392,24 +459,30 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// Stop does nothing for a watcher that never ran, so a Start that fails
 	// gives the reference back itself.
 	cw.startNestedTracker(ctx)
-	started := false
 	defer func() {
-		if !started {
+		if !startSucceeded {
 			cw.stopNestedTracker()
 		}
 	}()
 
+	cw.containerEolHandlerDone = make(chan struct{})
+	eolDone := cw.containerEolHandlerDone
+	unregisterContainer := cw.unregisterContainer
+	if cw.unregisterContainerFn != nil {
+		unregisterContainer = cw.unregisterContainerFn
+	}
 	go func() {
+		defer close(eolDone)
 		// Read from the container EOL notification channel and call unregisterContainer
 		for {
 			select {
 			case container := <-cw.containerEolNotificationChannel:
 				if container != nil {
 					logger.L().Debug("Container EOL notification received", helpers.String("containerID", container.Runtime.ContainerID))
-					cw.unregisterContainer(container)
+					unregisterContainer(container)
 				}
-			case <-ctx.Done():
-				logger.L().Ctx(ctx).Info("Stopping container EOL notification handler")
+			case <-eolCtx.Done():
+				logger.L().Ctx(eolCtx).Info("Stopping container EOL notification handler")
 				return
 			}
 		}
@@ -427,7 +500,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 	var containerCollectionErr error
 	logger.L().TimedWrapper("StartContainerCollection", 5*time.Second, func() {
-		if err := startCollection(cw.ctx); err != nil {
+		if err := startCollection(cw.collectionCtx); err != nil {
 			containerCollectionErr = err
 			logger.L().Error("error starting container collection", helpers.Error(err))
 		}
@@ -453,7 +526,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 
 	cw.running = true
-	started = true
+	startSucceeded = true
 	if cw.cfg.NamespaceFilterFile != "" {
 		cw.namespaceFilterDone = make(chan struct{})
 		go func() {
@@ -498,17 +571,38 @@ func (cw *ContainerWatcher) stopNestedTracker() {
 	cw.nestedStarted = false
 }
 
+func newEventWorkerPool(size int, eventHandlerFactory *EventHandlerFactory) (*ants.PoolWithFunc, error) {
+	return ants.NewPoolWithFunc(size, func(i any) {
+		enrichedEvent := i.(*events.EnrichedEvent)
+		eventHandlerFactory.ProcessEvent(enrichedEvent)
+		enrichedEvent.Event.Release() // at this time we should not need the event anymore
+	})
+}
+
 // startTracingPipeline starts the event processing and the tracers; the eBPF
 // tracers wait for collectionReady until deadline (see OnCollectionReady).
 func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collectionReady <-chan struct{}, deadline time.Time) error {
 	// Start ordered event queue BEFORE tracers
+
+	if cw.workerPool == nil && cw.eventHandlerFactory != nil && cw.cfg.WorkerPoolSize > 0 {
+		workerPool, err := newEventWorkerPool(cw.cfg.WorkerPoolSize, cw.eventHandlerFactory)
+		if err != nil {
+			return fmt.Errorf("creating worker pool: %w", err)
+		}
+		cw.workerPool = workerPool
+	}
 
 	// Start event processing loop
 	cw.processingDone = make(chan struct{})
 	go cw.eventProcessingLoop(cw.processingDone)
 
 	// Start worker pool goroutine
-	go cw.workerPoolLoop()
+	workerPoolDone := make(chan struct{})
+	cw.workerPoolDone = workerPoolDone
+	go func() {
+		defer close(workerPoolDone)
+		cw.workerPoolLoop()
+	}()
 
 	cw.gadgetRuntime = local.New()
 	if err := cw.gadgetRuntime.Init(nil); err != nil {
@@ -548,44 +642,60 @@ func (cw *ContainerWatcher) Stop() {
 	cw.mutex.Lock()
 	defer cw.mutex.Unlock()
 
-	if !cw.running {
+	if !cw.running && !cw.fallbackCollectionActive {
 		return
 	}
 
 	logger.L().Info("Stopping ContainerWatcher...")
 
-	// Cancel cw.ctx first so the producer (eventProcessingLoop) and consumer
-	// (workerPoolLoop) goroutines return before we tear down the resources they
-	// use (worker pool, channels). Without this, Stop() is only safe because its
-	// sole caller runs immediately before process exit; called mid-process it
-	// would leak both goroutines and silently drop events on the released pool.
+	// Cancel the loops first. A consumer already blocked in Pool.Invoke needs
+	// ReleaseTimeout below to wake it before we join workerPoolLoop.
 	if cw.cancel != nil {
 		cw.cancel()
 	}
+	if cw.collectionCancel != nil {
+		cw.collectionCancel()
+	}
+	if cw.tracerManagerV2 != nil {
+		cw.tracerManagerV2.StopAllTracers()
+		cw.tracerManagerV2 = nil
+	}
+	if cw.workerPool != nil {
+		cw.releaseWorkerPool()
+	}
+	if cw.containerEolHandlerDone != nil {
+		if cw.containerEolCancel != nil {
+			cw.containerEolCancel()
+		}
+		<-cw.containerEolHandlerDone
+	}
+	if cw.bindingWatchDone != nil {
+		<-cw.bindingWatchDone
+	}
+	if cw.workerPoolDone != nil {
+		<-cw.workerPoolDone
+	}
+	cw.workerPool = nil
 
 	// Finish reload/reconciliation before closing the container collection.
 	if cw.namespaceFilterDone != nil {
 		<-cw.namespaceFilterDone
 	}
-
-	if cw.bindingWatchDone != nil {
-		<-cw.bindingWatchDone
+	if cw.processingDone != nil {
+		<-cw.processingDone
 	}
 
-	// Stop container manager
+	// Stop the collection only after tracers and their dispatch loops have stopped.
 	cw.StopContainerCollection()
-
-	// Stop tracer manager
-	if cw.tracerManagerV2 != nil {
-		cw.tracerManagerV2.StopAllTracers()
-	}
 
 	// The processing loop has been cancelled and the tracers were asked to stop: apply
 	// whatever drops are pending. Tracer.Stop only cancels the gadget context and does not
 	// wait for in-flight callbacks, so a drop recorded after this drain is not accounted.
 	cw.finishQueueAccounting()
 
-	cw.gadgetRuntime.Close()
+	if cw.gadgetRuntime != nil {
+		cw.gadgetRuntime.Close()
+	}
 
 	cw.stopNestedTracker()
 
@@ -594,11 +704,6 @@ func (cw *ContainerWatcher) Stop() {
 	// cw.ctx.Done() (cancelled above), so closing is unnecessary — and unsafe,
 	// since a send racing the close panics with "send on closed channel". The
 	// channel is garbage collected with the ContainerWatcher.
-
-	// Stop worker pool
-	if cw.workerPool != nil {
-		cw.workerPool.Release()
-	}
 
 	// Close socket enricher
 	if cw.socketEnricher != nil {
@@ -613,7 +718,18 @@ func (cw *ContainerWatcher) Stop() {
 	}
 
 	cw.running = false
+	cw.fallbackCollectionActive = false
 	logger.L().Info("ContainerWatcher stopped successfully")
+}
+
+func (cw *ContainerWatcher) releaseWorkerPool() {
+	if cw.workerPool == nil {
+		return
+	}
+	if err := cw.workerPool.ReleaseTimeout(workerPoolShutdownTimeout); err != nil && err != ants.ErrPoolClosed {
+		logger.L().Warning("worker pool did not shut down cleanly",
+			helpers.String("timeout", workerPoolShutdownTimeout.String()), helpers.Error(err))
+	}
 }
 
 // Ready returns true if the container watcher is ready to process events
@@ -803,6 +919,9 @@ func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
 // producer-side overflow path: it updates the dropped-events metric and marks
 // each affected container's profile as partial.
 func (cw *ContainerWatcher) accountQueueDrops() {
+	if cw.orderedEventQueue == nil {
+		return
+	}
 	cw.droppedBuf = cw.orderedEventQueue.DrainDropped(cw.droppedBuf)
 	if len(cw.droppedBuf) == 0 {
 		return

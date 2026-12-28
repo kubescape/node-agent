@@ -323,9 +323,16 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// unconfirmed binding of the policy is unconfirmed by it alone (its
 		// other sections bound and confirmed). Ready stays False. The
 		// overrides below (witness, refused section, kernel runtime) win.
-		if n, audit := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
-			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly)) {
+		// A refusal a restart repeats (ExecForkedBeforeBind) is named so,
+		// also when only its kept pod record (forkRefusals) remains, while
+		// the refused container is between restarts: reason NotReady.
+		if n, audit, forked := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
+			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly) ||
+			reason == "NotReady" && forked && terminalOnly(failure)) {
 			reason, message = ExecBindingTerminal, fmt.Sprintf(map[bool]string{true: execTerminalAuditMessage, false: execTerminalStrictMessage}[audit], n)
+			if forked {
+				reason, message = ExecForkedBeforeBind, fmt.Sprintf(map[bool]string{true: execForkedAuditMessage, false: execForkedStrictMessage}[audit], n)
+			}
 		}
 		if witnessUnknown && refused == nil && kernelRuntime == nil {
 			ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
@@ -930,12 +937,36 @@ func appendJoinedErrorTexts(out *[]string, err error) {
 // messageDigits matches the numbers a count-only message change differs in.
 var messageDigits = regexp.MustCompile(`[0-9]+`)
 
+// failOpenWindowsChanged reports fail-open windows that differ from the stored
+// ones, to the second the API keeps. A store with no list says nothing: an API
+// server with an older CRD prunes the list, and that must not make every
+// refresh write. The first window comes with a gate change, which writes.
+func failOpenWindowsChanged(stored, next *api.NodeStatus) bool {
+	if stored.HTTP == nil || len(stored.HTTP.FailOpenWindows) == 0 {
+		return false
+	}
+	var windows []api.HTTPFailOpenWindow
+	if next.HTTP != nil {
+		windows = next.HTTP.FailOpenWindows
+	}
+	return !slices.EqualFunc(stored.HTTP.FailOpenWindows, windows, func(a, b api.HTTPFailOpenWindow) bool {
+		second := func(t *metav1.Time) int64 {
+			if t == nil {
+				return -1
+			}
+			return t.Unix()
+		}
+		return second(&a.OpenedAt) == second(&b.OpenedAt) && second(a.ClosedAt) == second(b.ClosedAt)
+	})
+}
+
 // identityMessageConditions carry installed generations and revisions, not
 // counts: their messages are compared exactly.
 var identityMessageConditions = map[string]bool{"ActiveRevision": true, "AdoptedLastGood": true}
 
 // statusWriteDue reports whether next must replace the stored status: on any
-// change other than lastReported, condition-message numbers and the http bypass list, when the
+// change other than lastReported, condition-message numbers and the http bypass list (fail-open windows: see
+// failOpenWindowsChanged), when the
 // stored report is a heartbeat old, when only message numbers changed and the
 // stored report is StatusCountCoalesce old, or when the stored lastReported is
 // missing or ahead of next (a clock step).
@@ -947,12 +978,16 @@ func statusWriteDue(stored, next *api.NodeStatus) bool {
 	if elapsed < 0 || elapsed >= StatusHeartbeat {
 		return true
 	}
+	if failOpenWindowsChanged(stored, next) {
+		return true
+	}
 	a, b := stored.DeepCopy(), next.DeepCopy()
 	a.LastReported, b.LastReported = metav1.Time{}, metav1.Time{}
-	// Bypass counts ride on the next write: alone they never cause one.
+	// Bypass counts ride on the next write: alone they never cause one. Fail-open
+	// windows are compared above, only once the store holds a list.
 	for _, s := range []*api.NodeStatus{a, b} {
 		if s.HTTP != nil {
-			s.HTTP.Bypass, s.HTTP.BypassDropped = nil, 0
+			s.HTTP.Bypass, s.HTTP.BypassDropped, s.HTTP.FailOpenWindows = nil, 0, nil
 		}
 	}
 	if equality.Semantic.DeepEqual(a, b) {

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // PolicyStatus builds the http block of one policy's node status from the
@@ -25,6 +26,8 @@ import (
 //     window is open (until its direct connections are closed) and a bound pod
 //     has posture allow; failing_closed while the gateway cannot serve and the
 //     bound pods have posture deny; redirecting in every other case.
+//   - failOpenWindows: the gate's latest windows, when a bound pod has posture
+//     allow (the pods a window sends direct).
 func PolicyStatus(policyUID string, states []PodState, gate GateStatus) (status api.HTTPNodeStatus, truncated bool) {
 	status.Gate = api.HTTPGateNotBound
 	status.NodeControllerDegraded = gate.NodeControllerDegraded
@@ -52,6 +55,9 @@ func PolicyStatus(policyUID string, states []PodState, gate GateStatus) (status 
 	slices.Sort(status.NeedRestart)
 	if len(status.NeedRestart) > api.MaxStatusPodNames {
 		status.NeedRestart, truncated = status.NeedRestart[:api.MaxStatusPodNames], true
+	}
+	if allow {
+		status.FailOpenWindows = failOpenWindows(gate.Windows)
 	}
 	switch {
 	case status.BoundPods == 0:
@@ -97,4 +103,21 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n])
+}
+
+// failOpenWindows converts the gate's windows for the status.
+func failOpenWindows(windows []GateWindow) []api.HTTPFailOpenWindow {
+	if len(windows) == 0 {
+		return nil
+	}
+	out := make([]api.HTTPFailOpenWindow, 0, len(windows))
+	for _, w := range windows {
+		item := api.HTTPFailOpenWindow{OpenedAt: metav1.NewTime(w.OpenedAt)}
+		if !w.ClosedAt.IsZero() {
+			closed := metav1.NewTime(w.ClosedAt)
+			item.ClosedAt = &closed
+		}
+		out = append(out, item)
+	}
+	return out
 }

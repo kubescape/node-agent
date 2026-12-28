@@ -44,6 +44,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -87,15 +88,6 @@ func skipOrFail(t *testing.T, format string, args ...any) {
 		t.Fatalf(format+" (CI is set)", args...)
 	}
 	t.Skipf(format, args...)
-}
-
-type verdict struct {
-	rule              string
-	deny, mode, isDef uint32
-	access            uint32 // enum file_access; anyAccess: not compared
-	path              string
-	fromImage         uint32
-	target            uint32 // target_tgid (ptrace hook); 0: not compared
 }
 
 // Values of enum file_access in the verdict event.
@@ -269,13 +261,63 @@ func (f *kernelFixture) ok(t *testing.T, container, cmd string) string {
 	return out
 }
 
-// denied expects the command to fail with EPERM.
+// denied expects the command to fail and the gadget to deny one of the paths
+// it names (judgeDenied): by the exit status and the verdicts, not the
+// message.
 func (f *kernelFixture) denied(t *testing.T, container, cmd string) {
+	t.Helper()
+	f.deniedAt(t, container, cmd, pathsIn(cmd))
+}
+
+// pathless, as the paths of deniedAt: only a deny verdict with no path (a
+// fault, the root barrier, an unresolved path).
+var pathless = []string{""}
+
+// deniedAt is denied with the paths a deny verdict may name; nil: any.
+// When the only denies have no path (errAmbiguous), it runs the command
+// again, up to 3 times, each with a new mark: every command given to
+// denied and deniedAt must be safe to repeat.
+func (f *kernelFixture) deniedAt(t *testing.T, container, cmd string, paths []string) {
+	t.Helper()
+	for try := 1; ; try++ {
+		from := f.mark()
+		code, out := f.sh(t, container, cmd)
+		t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
+		err := judgeDenied(code, f.verdictsSince(from, code != 0, paths), paths)
+		if errors.Is(err, errAmbiguous) && try < 3 {
+			t.Logf("%s: %v; again", cmd, err)
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: want a deny: %v (rc %d: %s, try %d)", cmd, err, code, out, try)
+		}
+		return
+	}
+}
+
+// helperErrno expects the file helper command to fail with errno want (as
+// the helper reports it, judgeErrno), whoever denied it.
+func (f *kernelFixture) helperErrno(t *testing.T, container, cmd string, want syscall.Errno) {
 	t.Helper()
 	code, out := f.sh(t, container, cmd)
 	t.Logf("%.12s: %s -> rc %d %s", container, cmd, code, out)
-	if code == 0 || !strings.Contains(out, "Operation not permitted") {
-		t.Errorf("%s: want EPERM, got rc %d: %s", cmd, code, out)
+	if err := judgeErrno(code, out, want); err != nil {
+		t.Errorf("%s: %v", cmd, err)
+	}
+}
+
+// verdictsSince returns the verdicts after from. With wait, it first waits
+// up to 3 seconds for an enforced deny of one of paths among them: the event
+// can arrive after the command exits.
+func (f *kernelFixture) verdictsSince(from int, wait bool, paths []string) []verdict {
+	for i := 0; ; i++ {
+		f.mu.Lock()
+		vs := append([]verdict(nil), f.verdicts[from:]...)
+		f.mu.Unlock()
+		if !wait || i == 30 || judgeDenied(1, vs, paths) == nil {
+			return vs
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -625,10 +667,10 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.mu.Lock()
 		before := len(f.verdicts)
 		f.mu.Unlock()
-		f.denied(t, f.id, helper+" setsec /work/a")
-		f.denied(t, f.id, helper+" setsec /usr/lib/os-release")
+		f.helperErrno(t, f.id, helper+" setsec /work/a", syscall.EPERM)
+		f.helperErrno(t, f.id, helper+" setsec /usr/lib/os-release", syscall.EPERM)
 		if code, _ := f.sh(t, f.other, "test -x "+helper); code == 0 {
-			f.denied(t, f.other, helper+" setsec /etc/hostname")
+			f.helperErrno(t, f.other, helper+" setsec /etc/hostname", syscall.EPERM)
 		} else {
 			t.Errorf("the helper is not in the unbound container")
 		}
@@ -677,8 +719,10 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		// The barrier denies the chroot itself, so a task of an enforcing
 		// slot cannot change the paths it opens. Even a chroot to / is
 		// denied: the barrier judges the call, not the target.
-		f.denied(t, f.id, "chroot /etc /bin/true")
-		f.denied(t, f.id, "chroot / true")
+		// The barrier's verdict has no path (pathless); the hooks check below
+		// ties it to the barrier.
+		f.deniedAt(t, f.id, "chroot /etc /bin/true", pathless)
+		f.deniedAt(t, f.id, "chroot / true", pathless)
 		// Each barrier denial is exported as a file verdict.
 		found := false
 		for i := 0; i < 20 && !found; i++ {
@@ -716,8 +760,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		// 16 levels of 250-byte names fit in 4096 bytes, the 17th does not.
 		code, out := f.sh(t, f.id, `n=$(printf 'd%.0s' $(seq 250)); cd /work; i=0; while [ $i -lt 17 ]; do mkdir $n 2>&1 || break; cd $n; i=$((i+1)); done; echo levels=$i`)
 		t.Logf("long path: rc %d %s", code, out)
-		if !strings.Contains(out, "levels=16") || !strings.Contains(out, "Operation not permitted") {
-			t.Errorf("want 16 levels then EPERM, got %s", out)
+		// The 17th mkdir fails; the unresolved-path deny below is its verdict.
+		if !strings.Contains(out, "levels=16") {
+			t.Errorf("want 16 levels, got %s", out)
 		}
 		f.waitVerdict(t, verdict{rule: "unresolved-path", deny: 1, mode: 2, access: accessCreate})
 	})
@@ -781,7 +826,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.ok(t, f.id, helper+" setcap /usr/bin/tail && "+helper+" setacl /usr/lib/os-release && test \"$(stat -c %a /usr/lib/os-release)\" = 646")
 		f.ok(t, f.id, "tail -n1 /etc/sedtest2")
 		// A volume (the /dev/shm tmpfs) is another file system: unresolved.
-		f.denied(t, f.id, helper+" setcap /dev/shm/volume-file")
+		// An unresolved path has no path in its verdict (pathless); the
+		// waitVerdict below checks its rule.
+		f.deniedAt(t, f.id, helper+" setcap /dev/shm/volume-file", pathless)
 		f.waitVerdict(t, verdict{rule: "unresolved-path", deny: 1, mode: 2, access: accessChmod})
 	})
 	t.Run("pathless delete deny keeps rename and link", func(t *testing.T) {
@@ -816,8 +863,9 @@ func TestGadgetWithInspektorGadgetAlone(t *testing.T) {
 		f.waitVerdict(t, verdict{rule: "new-names/aws", deny: 1, mode: 2, access: accessNewName, path: "/root/.aws"})
 		f.denied(t, f.id, "ln -s /tmp/aws /root/.aws")
 		f.ok(t, f.id, "test ! -e /root/.aws && test ! -L /root/.aws")
-		// An empty /root/.aws replaced by the directory.
-		f.denied(t, f.id, "mkdir /root/.aws && mv -T /tmp/aws /root/.aws")
+		// An empty /root/.aws replaced by the directory (-p: denied may run
+		// the command again, and the first run made /root/.aws).
+		f.denied(t, f.id, "mkdir -p /root/.aws && mv -T /tmp/aws /root/.aws")
 		f.ok(t, f.id, "test ! -e /root/.aws/config && echo c > /root/.aws/credentials && rm -r /root/.aws && mv /tmp/aws /root/aws2 && rm -r /root/aws2")
 		// Review 2 finding 4: write denied on /etc/ld.so.preload, create
 		// allowed. A new name that does not exist yet is a write.
@@ -966,12 +1014,23 @@ func (w *worker) ok(t *testing.T, cmd string) {
 	}
 }
 
+// denied: as kernelFixture.denied, with the same retry on errAmbiguous.
 func (w *worker) denied(t *testing.T, cmd string) {
 	t.Helper()
-	rc, out := w.run(t, cmd)
-	t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
-	if rc == 0 || !strings.Contains(out, "Operation not permitted") {
-		t.Errorf("worker %s: want EPERM, got rc %d: %s", cmd, rc, out)
+	paths := pathsIn(cmd)
+	for try := 1; ; try++ {
+		from := w.f.mark()
+		rc, out := w.run(t, cmd)
+		t.Logf("worker: %s -> rc %d %s", cmd, rc, out)
+		err := judgeDenied(rc, w.f.verdictsSince(from, rc != 0, paths), paths)
+		if errors.Is(err, errAmbiguous) && try < 3 {
+			t.Logf("worker %s: %v; again", cmd, err)
+			continue
+		}
+		if err != nil {
+			t.Errorf("worker %s: want a deny: %v (rc %d: %s, try %d)", cmd, err, rc, out, try)
+		}
+		return
 	}
 }
 
@@ -1299,7 +1358,13 @@ func TestGadgetOtherProcess(t *testing.T) {
 	f.denied(t, f.id, "cat /work/proc2/1/environ")
 	f.ok(t, f.id, "echo e > /work/environ && cat /work/environ >/dev/null && : < /work/proc2/$$/environ")
 	// The barrier: no new mount namespace for a task of an enforcing slot.
-	f.denied(t, f.id, "unshare -m true")
+	// Its verdict has no path, so the command names none: the deny must be
+	// pathless and come from the barrier hook.
+	from := f.mark()
+	f.deniedAt(t, f.id, "unshare -m true", pathless)
+	if !f.hookSince(from, "FILE_HOOK_ROOT_BARRIER") {
+		t.Error("unshare -m true: no root barrier verdict")
+	}
 	f.waitVerdict(t, verdict{rule: "identity/env", deny: 1, mode: 2, access: accessRead, path: "/proc/1/environ"})
 	// A path that cannot be resolved (a chroot to a directory) is judged by
 	// the otherProcess rule only for a file of another process. The audit

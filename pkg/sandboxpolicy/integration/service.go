@@ -34,6 +34,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -546,7 +547,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// the start gate off (SetCgroupGone needs it).
 	sections.SetExecCleanupGone(execCleanupGone(filepath.Join(host.HostRoot, "sys/fs/cgroup"), fdStat, walkCgroupIDs))
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, PodPresent: s.podPresent(), ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -2448,3 +2449,38 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 	}
 	return source.KernelEventStats(ctx)
 }
+
+// podPresent is sandboxpolicy.Options.PodPresent: it reads the pod and its
+// namespace from the API, which the binding snapshot also lists from, never a
+// cache, whose labels can lag it either way (#1456 review): a lagging cache
+// could drop a refusal its policy still selects, or keep one it no longer
+// does. It runs only for a refused container's kept record, under the
+// controller's lock and the pass deadline. Nil only without a Kubernetes
+// client: no refusal is kept past its container.
+func (s *Service) podPresent() func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+	client := s.options.Kubernetes
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, namespace, name string, uid types.UID) (map[string]string, map[string]string, bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, podPresentTimeout)
+		defer cancel()
+		p, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil, nil, false, nil
+		case err != nil:
+			return nil, nil, false, err
+		case p.UID != uid:
+			return nil, nil, false, nil
+		}
+		ns, err := client.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("namespace %s: %w", namespace, err)
+		}
+		return p.Labels, ns.Labels, true, nil
+	}
+}
+
+// podPresentTimeout bounds podPresent's API reads.
+const podPresentTimeout = 2 * time.Second

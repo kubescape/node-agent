@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func statePod(name string, bound bool, posture Posture, needRestart bool, policies ...string) PodState {
@@ -61,6 +63,25 @@ func TestPolicyStatus(t *testing.T) {
 		got, truncated := PolicyStatus(tc.policy, states, tc.gate)
 		if !reflect.DeepEqual(got, tc.want) || truncated {
 			t.Errorf("%s:\n got %+v (truncated %v)\nwant %+v", tc.name, got, truncated, tc.want)
+		}
+	}
+}
+
+// Windows go on the reports of policies with an allow pod bound: the pods a
+// window sends direct. A deny-only or unbound policy carries none.
+func TestPolicyStatusFailOpenWindows(t *testing.T) {
+	opened := time.Date(2026, 12, 24, 14, 40, 0, 0, time.UTC)
+	gate := GateStatus{State: GateFailingOpen, Unhealthy: true, Windows: []GateWindow{
+		{OpenedAt: opened, ClosedAt: opened.Add(54 * time.Second)}, {OpenedAt: opened.Add(time.Hour)}}}
+	states := []PodState{statePod("allow", true, PostureAllow, false, "p"), statePod("deny", true, PostureDeny, false, "d")}
+	closed := metav1.NewTime(opened.Add(54 * time.Second))
+	want := []api.HTTPFailOpenWindow{{OpenedAt: metav1.NewTime(opened), ClosedAt: &closed}, {OpenedAt: metav1.NewTime(opened.Add(time.Hour))}}
+	if got, _ := PolicyStatus("p", states, gate); !reflect.DeepEqual(got.FailOpenWindows, want) {
+		t.Errorf("allow policy windows %+v, want %+v", got.FailOpenWindows, want)
+	}
+	for _, policy := range []string{"d", "nobody"} {
+		if got, _ := PolicyStatus(policy, states, gate); got.FailOpenWindows != nil {
+			t.Errorf("policy %s windows %+v, want none", policy, got.FailOpenWindows)
 		}
 	}
 }

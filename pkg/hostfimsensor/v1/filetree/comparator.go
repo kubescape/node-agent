@@ -394,27 +394,55 @@ func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
 		return ""
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-	// or a symlink, or another file. A new file can have the inode of the deleted one.
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Ino != node.Inode || uint64(stat.Dev) != node.Device) {
-		return ""
-	}
-	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+	return hashFileIfUnchanged(node, file, file.Stat)
+}
+
+// hashFileIfUnchanged returns the SHA256 hash of the content read from file only if the open file
+// has the sampled identity and version before and after the read. The status change time catches a
+// same-size write with a restored modification time. The stat after the read catches a write during
+// the read, so that the hash never describes different content from the sampled metadata.
+func hashFileIfUnchanged(node *FileNode, file io.Reader, stat func() (os.FileInfo, error)) string {
+	info, err := stat()
+	if err != nil || !matchesSampledFile(node, info) {
 		return ""
 	}
 
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		logger.L().Debug("Could not read file for hashing",
-			helpers.String("path", filePath),
+			helpers.String("path", node.Path),
 			helpers.Error(err))
 		return ""
 	}
 
+	info, err = stat()
+	if err != nil || !matchesSampledFile(node, info) {
+		return ""
+	}
+
 	return fmt.Sprintf("%x", hash.Sum(nil))
+}
+
+// matchesSampledFile checks that info has the identity and version of the sampled node.
+func matchesSampledFile(node *FileNode, info os.FileInfo) bool {
+	if info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	// a symlink, another file or a new file in the inode of the deleted one
+	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Ino != node.Inode || uint64(stat.Dev) != node.Device {
+		return false
+	}
+
+	ctime, hasCtime := statusChangeTime(stat)
+	if hasCtime && !node.Ctime.IsZero() && !ctime.Equal(node.Ctime) {
+		return false
+	}
+
+	return true
 }
 
 // stripHostPath removes the hostPath prefix from a file path

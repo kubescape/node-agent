@@ -12,9 +12,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // Paths of the gateway's health listener. Each is answered by a different
@@ -44,6 +47,8 @@ type Health struct {
 	StartedAt time.Time
 	// PodUID is the gateway pod's UID ("": an image without the blue/green handoff).
 	PodUID string
+	// PolicyWithoutHTTP: the gateway accepts a pod that only policies without an http section select.
+	PolicyWithoutHTTP bool
 	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
 	ProxyUnlimited bool
 	// TimedOut: Envoy or the processor failed, and each that failed got no
@@ -119,13 +124,14 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 			RootFingerprint   string    `json:"rootFingerprint"`
 			StartedAt         time.Time `json:"startedAt"`
 			PodUID            string    `json:"podUID"`
+			PolicyWithoutHTTP bool      `json:"policyWithoutHTTP"`
 		}
 		if json.Unmarshal(body, &certs) != nil {
 			return
 		}
 		h.CertsAnswered, h.CanDecrypt = true, certs.CanDecrypt
 		h.DecryptValidUntil, h.RootFingerprint = certs.DecryptValidUntil, normalizeFingerprint(certs.RootFingerprint)
-		h.StartedAt, h.PodUID = certs.StartedAt, certs.PodUID
+		h.StartedAt, h.PodUID, h.PolicyWithoutHTTP = certs.StartedAt, certs.PodUID, certs.PolicyWithoutHTTP
 	}()
 	wg.Wait()
 	h.TimedOut = (!h.Envoy || !h.Processor) && (h.Envoy || envoyLate) && (h.Processor || processorLate)
@@ -321,10 +327,26 @@ type GateStatus struct {
 	RootFingerprint string
 	// DecryptValidUntil is the last known value (zero until then).
 	DecryptValidUntil time.Time
+	// PolicyWithoutHTTP is the last value the gateway reported (false until then).
+	PolicyWithoutHTTP bool
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
 	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
+	// Windows are the latest fail-open windows, oldest first, at most
+	// MaxGateWindows. The last one has no ClosedAt while State is not
+	// GateRedirecting.
+	Windows []GateWindow
 }
+
+// GateWindow is one time the gate left GateRedirecting: from when it opened
+// to when it published GateRedirecting again (zero while open), after the
+// recovery's kills. A kill that could not run is counted in PreAttachBypass.
+type GateWindow struct {
+	OpenedAt, ClosedAt time.Time
+}
+
+// MaxGateWindows bounds the windows the gate keeps: as many as the status holds.
+const MaxGateWindows = api.MaxStatusFailOpenWindows
 
 // HealthGate turns the gateway's health into the gate value of each binding.
 //
@@ -387,6 +409,7 @@ type HealthGate struct {
 	canDecrypt   bool
 	validUntil   time.Time
 	root         string
+	anyPolicy    bool
 	healthySince time.Time
 	// opened holds the binding ids that failed open in the current window:
 	// their direct connections are closed before the window ends.
@@ -415,6 +438,8 @@ type HealthGate struct {
 	lapsed bool
 	// renewed: this process has renewed the lease once (and so adopted a pending recovery).
 	renewed bool
+	// windows are the latest fail-open windows, oldest first (setState).
+	windows []GateWindow
 }
 
 // NewHealthGate returns a gate. pods returns the bound pods of the last
@@ -434,7 +459,18 @@ func NewHealthGate(cfg GateConfig, maps GateMaps, kill Killer, pods func() []Pod
 // Call it before the gate runs.
 func (g *HealthGate) SetRowLock(rows *sync.Mutex) { g.rows = rows }
 
+// setState publishes state and records the window it opens or closes, so a
+// window shorter than a status sync is still reported.
 func (g *HealthGate) setState(state Gate) {
+	switch open := len(g.windows) > 0 && g.windows[len(g.windows)-1].ClosedAt.IsZero(); {
+	case state != GateRedirecting && !open:
+		g.windows = append(g.windows, GateWindow{OpenedAt: g.now()})
+		if len(g.windows) > MaxGateWindows {
+			g.windows = slices.Delete(g.windows, 0, len(g.windows)-MaxGateWindows)
+		}
+	case state == GateRedirecting && open:
+		g.windows[len(g.windows)-1].ClosedAt = g.now()
+	}
 	g.state = state
 	g.published.Store(uint32(state))
 }
@@ -483,7 +519,8 @@ func (g *HealthGate) status() GateStatus {
 	for uid, n := range g.bypass {
 		bypass[uid] = n
 	}
-	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PreAttachBypass: bypass}
+	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PolicyWithoutHTTP: g.anyPolicy, PreAttachBypass: bypass,
+		Windows: slices.Clone(g.windows)}
 }
 
 // Observe takes one round of probes through the state machine.
@@ -502,7 +539,9 @@ func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) e
 	g.mu.Unlock()
 	if g.OnChange != nil && (before.State != after.State || before.Unhealthy != after.Unhealthy ||
 		before.NodeControllerDegraded != after.NodeControllerDegraded || before.RootFingerprint != after.RootFingerprint ||
-		len(before.PreAttachBypass) != len(after.PreAttachBypass)) {
+		// A gateway rollback drops policyWithoutHTTP: unbind those pods now, not at the next refresh.
+		before.PolicyWithoutHTTP != after.PolicyWithoutHTTP ||
+		len(before.PreAttachBypass) != len(after.PreAttachBypass) || !slices.Equal(before.Windows, after.Windows)) {
 		g.OnChange()
 	}
 	return err
@@ -528,6 +567,7 @@ func (g *HealthGate) observeHealth(ctx context.Context, h Health, starved bool, 
 	now := g.now()
 	if h.CertsAnswered {
 		g.haveCerts, g.canDecrypt, g.validUntil, g.root = true, h.CanDecrypt, h.DecryptValidUntil, h.RootFingerprint
+		g.anyPolicy = h.PolicyWithoutHTTP
 	}
 	g.degraded = !h.CertsAnswered
 	// The certificate signal is the last answer, whether or not the node

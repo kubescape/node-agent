@@ -4,9 +4,9 @@
 //
 //	cc -O2 -static -o file-helper file-helper.c
 //
-// Each command does one system call that the tests judge. On failure it prints
-// "<command> <argument>: <strerror>" and exits 1 (4 for tmpfile-link when the
-// file system has no O_TMPFILE).
+// Each command does one system call that the tests judge. On failure it
+// prints "<command> <argument>: <strerror> (errno <n>)" and exits 1 (4 for
+// tmpfile-link when the file system has no O_TMPFILE).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -28,7 +28,10 @@ static const char *cmd = "", *arg = "";
 
 static int fail(void)
 {
-	fprintf(stderr, "%s %s: %s\n", cmd, arg, strerror(errno));
+	int e = errno;
+
+	// The number, for tests that judge the errno, not the message.
+	fprintf(stderr, "%s %s: %s (errno %d)\n", cmd, arg, strerror(e), e);
 	return 1;
 }
 

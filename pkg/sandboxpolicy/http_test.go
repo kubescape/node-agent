@@ -100,16 +100,19 @@ func TestHTTPPolicies(t *testing.T) {
 		uid       types.UID
 		off, deny bool
 		selects   bool
+		http      bool
 	}
 	var rows []row
 	for _, p := range got {
-		rows = append(rows, row{p.Identity.UID, p.Off, p.Deny, p.Selects(binding())})
+		rows = append(rows, row{p.Identity.UID, p.Off, p.Deny, p.Selects(binding()), p.HTTP})
 	}
 	want := []row{
-		{"a-deny", false, true, true},
-		{"b-allow", false, false, true},
-		{"c-off", true, false, true},
-		{"d-other-namespace", false, false, false},
+		{"a-deny", false, true, true, true},
+		{"b-allow", false, false, true, true},
+		{"c-off", true, false, true, true},
+		{"d-other-namespace", false, false, false, true},
+		// A policy without an http section binds for observation, with posture allow.
+		{"e-no-http", false, false, true, false},
 	}
 	if !reflect.DeepEqual(rows, want) {
 		t.Errorf("got %+v\nwant %+v", rows, want)
