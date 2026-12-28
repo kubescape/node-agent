@@ -379,3 +379,50 @@ func TestForkRefusalSelectionOnAPILabels(t *testing.T) {
 
 // teamRed is binding()'s namespace labels.
 var teamRed = map[string]string{"team": "red"}
+
+// CodeRabbit #1456 (Major): a restarted container whose sourced policy fails
+// to prepare (no previous plan of its new binding) is not bound by that
+// pass; its refusal record is kept and reported, also once the container is
+// gone from the snapshot, never dropped as if the bind had succeeded.
+func TestForkRefusalKeptWhenPolicyFailsToPrepare(t *testing.T) {
+	ctx := context.Background()
+	p := policy("policy", "ns")
+	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c, b, w, _ := setup(t, p)
+	missing := false
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) {
+		if missing {
+			return nil, errors.New("missing profile")
+		}
+		return []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/ls"}}}}}, nil
+	})
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, teamRed, true, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("refused: %+v", r)
+	}
+	missing = true
+	restarted := refused
+	restarted.ContainerID, restarted.CgroupID = "container-2", 13
+	ready(restarted)
+	if len(c.forkRefusals) != 1 {
+		t.Fatalf("restarted, prepare failed: records %v, want the refusal kept", c.forkRefusals)
+	}
+	r := ready()
+	if len(c.forkRefusals) != 1 {
+		t.Fatalf("container gone: records %v, want the refusal kept", c.forkRefusals)
+	}
+	if r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("container gone: %+v, want ExecForkedBeforeBind", r)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -1870,6 +1871,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// ended unknown.
 			backendErr = switchState(backendErr, state)
 		}
+		// The policies that failed before the backend (prepare, a held
+		// route): this pass says nothing about their refusal records.
+		notBound := maps.Clone(failedHere)
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
@@ -1889,7 +1893,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 			}
 		}
-		c.noteForkRefusals(binding, selected, backendErr, touched)
+		c.noteForkRefusals(binding, selected, backendErr, notBound, touched)
 		for uid := range failedHere {
 			failedBindings[uid]++
 		}
@@ -3160,11 +3164,17 @@ type forkRecord struct {
 
 // noteForkRefusals records the ForkedBeforeBind refusal of binding for each
 // selected exec policy, or drops its records when the binding had no error.
-// touched collects the records this pass refreshed.
-func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, touched map[forkRefusal]bool) {
+// A policy in notBound (it failed to prepare, or its route is held) was not
+// bound by this pass: its record is neither refreshed nor dropped, and
+// keptForkRefusals rechecks it. touched collects the records this pass
+// refreshed.
+func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, notBound map[string]bool, touched map[forkRefusal]bool) {
 	var terminal *ExecBindingTerminalError
 	forked := errors.As(err, &terminal) && terminal.ForkedBeforeBind
 	for _, p := range selected {
+		if notBound[string(p.identity.UID)] {
+			continue
+		}
 		k := forkRefusal{pod: binding.PodUID, container: binding.ContainerName, policy: p.identity.UID}
 		touched[k] = true
 		switch {
