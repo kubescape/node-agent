@@ -58,14 +58,16 @@ type Options struct {
 	// PodPresent reports whether the pod namespace/name with this UID still
 	// exists, and its current labels (an error: unknown, the pod is kept).
 	// It must prove absence against the API, not only a cache that may lag
-	// the binding snapshot. fromAPI asks for labels read from the API in this
-	// call: a cache may return labels older than the snapshot, and only
-	// API-read labels drop a refusal whose policy no longer selects them. It bounds forkRefusals: a refusal is kept only
+	// the binding snapshot. fromAPI asks for the pod's labels and its
+	// namespace's labels read from the API in this call (namespaceLabels is
+	// nil without it): a cache, or the refusal's own namespace labels, may be
+	// older than the snapshot, and only API-read labels drop a refusal whose
+	// policy no longer selects them. It bounds forkRefusals: a refusal is kept only
 	// while its pod exists and its policy still selects its container. The
 	// integration always sets it when it has a Kubernetes client (an
 	// exec-only node included). Nil (tests, no client): no refusal is kept
 	// past its container.
-	PodPresent func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (podLabels map[string]string, present bool, err error)
+	PodPresent func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (podLabels, namespaceLabels map[string]string, present bool, err error)
 	// ExecFence coordinates the exec restart fence (nil: none).
 	ExecFence ExecFence
 	// ExecRestartFence: the exec restart fence is active on this node
@@ -3209,19 +3211,21 @@ func (c *Controller) keptForkRefusals(ctx context.Context, policies []desiredPol
 			continue
 		}
 		b := rec.binding
-		podLabels, present, err := c.options.PodPresent(ctx, b.Namespace, b.PodName, k.pod, false)
+		podLabels, _, present, err := c.options.PodPresent(ctx, b.Namespace, b.PodName, k.pod, false)
 		if err == nil && !present {
 			delete(c.forkRefusals, k)
 			continue
 		}
 		// The policy (its containers, its selectors) may have moved away
 		// from the container meanwhile; no later bind would clear it then.
-		// Only labels read from the API in this pass drop it: the
-		// refusal's own labels (on an error) or a cache's may be older
-		// than the policy edit (CodeRabbit #1456).
+		// Only pod and namespace labels both read from the API in this
+		// pass drop it: the refusal's own labels (on an error) or a
+		// cache's may be older than the policy edit (#1456 review).
 		if b.PodLabels = podLabels; err == nil && !byUID[k.policy].matches(b) {
-			podLabels, present, err = c.options.PodPresent(ctx, b.Namespace, b.PodName, k.pod, true)
-			if b.PodLabels = podLabels; err == nil && (!present || !byUID[k.policy].matches(b)) {
+			var namespaceLabels map[string]string
+			podLabels, namespaceLabels, present, err = c.options.PodPresent(ctx, b.Namespace, b.PodName, k.pod, true)
+			b.PodLabels, b.NamespaceLabels = podLabels, namespaceLabels
+			if err == nil && (!present || !byUID[k.policy].matches(b)) {
 				delete(c.forkRefusals, k)
 				continue
 			}

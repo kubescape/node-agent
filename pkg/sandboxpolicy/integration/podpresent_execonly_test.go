@@ -22,7 +22,8 @@ import (
 // or one of another UID is gone, and an API error is unknown.
 func TestPodPresentOnExecOnlyNode(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns", UID: "uid-a", Labels: map[string]string{"app": "a"}}, Spec: corev1.PodSpec{NodeName: "node"}}
-	client := kubefake.NewSimpleClientset(pod)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns", Labels: map[string]string{"team": "blue"}}}
+	client := kubefake.NewSimpleClientset(pod, ns)
 	s := &Service{options: ServiceOptions{Kubernetes: client, NodeName: "node"}}
 	s.nodeInformers()
 	if s.pods != nil || s.namespaces != nil {
@@ -34,7 +35,7 @@ func TestPodPresentOnExecOnlyNode(t *testing.T) {
 	}
 	ctx := t.Context()
 	// Not synced: the API answers.
-	if l, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
+	if l, _, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
 		t.Fatalf("unsynced: %v %v %v, want present from the API", l, ok, err)
 	}
 	s.presence.Start(ctx.Done())
@@ -50,11 +51,12 @@ func TestPodPresentOnExecOnlyNode(t *testing.T) {
 	client.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		return a.(k8stesting.GetAction).GetName() == "a", relabelled, nil
 	})
-	if l, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
+	if l, _, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
 		t.Fatalf("cache: %v %v %v, want the cached labels", l, ok, err)
 	}
-	if l, ok, err := present(ctx, "ns", "a", "uid-a", true); err != nil || !ok || l["app"] != "new" {
-		t.Fatalf("fromAPI: %v %v %v, want the API's labels", l, ok, err)
+	// fromAPI also reads the namespace's labels from the API (#1456 review).
+	if l, nl, ok, err := present(ctx, "ns", "a", "uid-a", true); err != nil || !ok || l["app"] != "new" || nl["team"] != "blue" {
+		t.Fatalf("fromAPI: %v %v %v %v, want the API's pod and namespace labels", l, nl, ok, err)
 	}
 	// A pod the synced informer has not seen yet (it lags the API).
 	late := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns", UID: "uid-b"}, Spec: corev1.PodSpec{NodeName: "node"}}
@@ -69,13 +71,18 @@ func TestPodPresentOnExecOnlyNode(t *testing.T) {
 		uid       string
 		want      bool
 	}{{"lagging informer, pod in the API", "a", "uid-a", true}, {"new pod not yet cached", "b", "uid-b", true}, {"another UID", "a", "uid-old", false}, {"deleted", "gone", "uid-gone", false}} {
-		if _, ok, err := present(ctx, "ns", c.pod, types.UID(c.uid), false); err != nil || ok != c.want {
+		if _, _, ok, err := present(ctx, "ns", c.pod, types.UID(c.uid), false); err != nil || ok != c.want {
 			t.Errorf("%s: %v %v, want %v", c.name, ok, err, c.want)
 		}
 	}
+	// A namespace read error is unknown too.
+	client.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("api down") })
+	if _, _, ok, err := present(ctx, "ns", "a", "uid-a", true); err == nil || ok {
+		t.Errorf("a namespace read error answered %v instead of unknown", ok)
+	}
 	// An API error is unknown.
 	client.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("api down") })
-	if _, _, err := present(ctx, "ns", "gone", "uid-gone", false); err == nil {
+	if _, _, _, err := present(ctx, "ns", "gone", "uid-gone", false); err == nil {
 		t.Error("an API error answered instead of unknown")
 	}
 	// Without a Kubernetes client: nil, no record is kept.

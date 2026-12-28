@@ -2477,10 +2477,11 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 // (pods, or presence on an exec-only node) answers a pod it holds with the
 // same UID; anything else (not synced, not listed, another UID) is proven
 // against the API, which the binding snapshot also lists from, so a cache
-// that lags never drops a refusal (#1456 review). fromAPI skips the cache:
-// its labels can be older than the API's. Nil only without a
+// that lags never drops a refusal (#1456 review). fromAPI skips the cache
+// (its labels can be older than the API's) and reads the namespace's labels
+// too, within the same timeout. Nil only without a
 // Kubernetes client: no refusal is kept past its container.
-func (s *Service) podPresent() func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
+func (s *Service) podPresent() func(context.Context, string, string, types.UID, bool) (map[string]string, map[string]string, bool, error) {
 	factory := s.pods
 	if factory == nil {
 		factory = s.presence
@@ -2492,10 +2493,10 @@ func (s *Service) podPresent() func(context.Context, string, string, types.UID, 
 	informer := factory.Core().V1().Pods().Informer()
 	lister := factory.Core().V1().Pods().Lister()
 	client := s.options.Kubernetes
-	return func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (map[string]string, bool, error) {
+	return func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (map[string]string, map[string]string, bool, error) {
 		if !fromAPI && informer.HasSynced() {
 			if p, err := lister.Pods(namespace).Get(name); err == nil && p.UID == uid {
-				return p.Labels, true, nil
+				return p.Labels, nil, true, nil
 			}
 		}
 		// Bounded: it runs under the controller's lock, and only for a
@@ -2505,13 +2506,19 @@ func (s *Service) podPresent() func(context.Context, string, string, types.UID, 
 		p, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			return nil, false, nil
+			return nil, nil, false, nil
 		case err != nil:
-			return nil, false, err
+			return nil, nil, false, err
 		case p.UID != uid:
-			return nil, false, nil
+			return nil, nil, false, nil
+		case !fromAPI:
+			return p.Labels, nil, true, nil
 		}
-		return p.Labels, true, nil
+		ns, err := client.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("namespace %s: %w", namespace, err)
+		}
+		return p.Labels, ns.Labels, true, nil
 	}
 }
 
