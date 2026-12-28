@@ -167,8 +167,59 @@ bypass the gateway.
 
 `Decide` applies the rule to one pod. A pod is bound when all of these hold:
 
-- a policy with an `http` section selects it, and that policy's `spec.mode` is
-  not `off`;
+- a policy selects it, and that policy's `spec.mode` is not `off`. The policy
+  can have no `http` section: the operator's webhook prepares every pod with
+  the sandbox label, so a sandboxed pod goes through the gateway for
+  observation before any gateway rule exists, and a rule added later applies
+  with no restart. Such a policy counts only when the gateway's last
+  `/healthz/certs` answer had `policyWithoutHTTP: true` (an older gateway
+  resets a pod it does not know), never for a pod on the host network,
+  whose connections the gateway cannot tell from the node's, and never for a
+  pod with no address in its status yet: the gateway's listener accepts only
+  pod addresses it knows, so it would reset such a pod. Before the gateway's
+  first answer it counts, but no pod is newly bound then.
+
+  Observation is not fully neutral. Once such a pod is bound, UDP to port 443
+  is refused (QUIC falls back to TCP), and a real IPv6 destination is refused
+  when the node has no IPv6 gateway listener (`sandboxPolicyGatewayIPv6` off,
+  the chart's default). Before, a pod with only kernel policies had both.
+
+  The Kubernetes API is the first thing such a pod hits. A pod with only
+  kernel policies calls the API server directly today. Once it is bound,
+  `kubectl` or client-go fails with an x509 error, in audit too, because the
+  client trusts only its service-account CA. The gateway reports it as
+  `handshake_failed` with the API server's `ip:port` as the host. When this
+  starts depends on the pod:
+
+  - A pod that is not prepared yet is bound only after it is recreated, which
+    can be days after the upgrade.
+  - A running pod that is already prepared (it has the `gateway-prepared`
+    annotation, for example because an operator with the label rule prepared
+    it before node-agent was upgraded) is bound at the next reconcile after
+    the upgrade, with no restart.
+
+  To keep the API calls working, add the `kubernetes-api` keyword to the
+  bypass annotation before the upgrade, on the pod template for future pods
+  and on the running pods (`kubectl annotate pod`, which applies live):
+  `sandbox.kubescape.io/gateway-bypass: "kubernetes-api"`. A change of the
+  template alone does not protect running pods. See
+  [sandbox-gateway-bypass.md](sandbox-gateway-bypass.md).
+
+  The annotation does not make the bind seamless. A refresh binds the pod
+  first and writes its bypass entries after, so an API connection opened in
+  that short interval goes to the gateway and fails. After a node-agent
+  restart the API server's addresses are read again; until that read
+  succeeds, the `kubernetes-api` entry has no addresses and API connections
+  fail the same way. Clients retry, so this is usually a short error, not a
+  lasting one.
+
+  On a gateway rollback the older gateway answers without
+  `policyWithoutHTTP`. A change of that value starts a reconcile at once, which
+  unbinds these pods. Until then, the older gateway resets their new
+  connections. With the default `maxSurge: 1` and no handoff, the older and the
+  newer gateway pod share the listener port for a short time before that, and
+  the older one already gets part of the connections. So a rollback has a short
+  window in which some new connections of these pods fail;
 - the pod has the annotation `sandbox.kubescape.io/gateway-prepared`, which the
   gateway's admission webhook sets when it injects the trust bundle;
 - the annotation holds the fingerprint of the root CA that signed this node's
@@ -176,7 +227,8 @@ bypass the gateway.
   `/healthz/certs`. Until the gateway has answered, no pod is newly bound.
 
 The binding's posture is `deny` when any covering policy has
-`onUnavailable: deny`, and `allow` otherwise.
+`onUnavailable: deny`, and `allow` otherwise. A policy without an `http`
+section has posture `allow`: the `onUnavailable` default.
 
 During a root rotation the operator publishes the state in the ConfigMap
 `sandbox-gateway-trust` (key `rotation.json`). Inside the rotation window a pod
@@ -195,13 +247,20 @@ earlier process still carries.
 A pod is reported bound only once all its binding entries are written. When a write fails, the pod keeps its binding id and is retried on
 the next reconcile, and it counts as newly bound until every write succeeds,
 so its socket kill runs then. The lookup socket answers for each cgroup the
-kernel already redirects. A pod also counts as newly bound when one of its
+kernel already redirects: a newly bound cgroup's owner is published before its
+row is written, so the gateway never looks up a redirected connection whose
+owner is unknown. A pod also counts as newly bound when one of its
 container cgroups gets its first entry and the pod cgroup above it is not
 bound: that container's connections were direct until then.
 
 The reconciler never changes the gate value of an entry it rewrites; that
 value belongs to the health gate. A `deny` binding's gate is always
 redirecting.
+
+A pod that is no longer bound keeps its rows until their deletion succeeds.
+Known gap: while a deletion fails and a row stays live, the pod's `bypass`
+entries are not kept: the bypass writer gets only the bound pods. Until the
+retry deletes the row, a destination the pod bypassed goes to the gateway.
 
 ## Health gate
 
@@ -211,7 +270,9 @@ listener and turns the answer into the gate value of each binding.
 
 It probes three paths, each answered by a different process:
 `/healthz/envoy`, `/healthz/processor` and `/healthz/certs`. The last one
-returns `canDecrypt`, `decryptValidUntil` and `rootFingerprint`. The defaults
+returns `canDecrypt`, `decryptValidUntil` and `rootFingerprint`, and
+`policyWithoutHTTP` from a gateway that accepts a pod that only policies
+without an `http` section select (see "Which pods are bound"). The defaults
 are a round every 500 ms with a 400 ms timeout.
 
 The gate opens on the first round in which Envoy or the processor does not
@@ -483,9 +544,9 @@ to one minute, until it succeeds or node-agent stops. The manager loads the prog
 three loops: the health gate, a reconcile every five seconds and on every pod,
 container or policy change, and the lookup socket.
 
-Each reconcile lists the node's pods, keeps the ones that a policy with an
-`http` section selects (a policy selects a pod when it selects one of its
-declared containers), and adds each pod's prepared annotation, its pod cgroup
+Each reconcile lists the node's pods, keeps the ones that a policy selects,
+with or without an `http` section (a policy selects a pod when it selects one
+of its declared containers), and adds each pod's prepared annotation, its pod cgroup
 and the cgroups of its running containers. A failed listing changes nothing:
 the bindings stay as they are.
 
@@ -550,7 +611,10 @@ and gate values as they were, until the lease runs out: then `allow` pods go
 direct (see "Node-agent lease"). On start the manager adopts them:
 
 - a pod whose cgroup is already bound keeps its binding id, and the socket
-  kill does not run for it again;
+  kill does not run for it again. Known gap: if the last process stopped after
+  it wrote a pod's first row and before that pod's kill ran, a connection the
+  pod made before the bind stays direct until it closes. A later `http` rule
+  does not close it either, because the binding is not new then;
 - the first health probe goes out at once, and renews the lease; a lease that
   ran out opens a fail-open window, so its direct connections are reset;
 - bindings pinned by an earlier version whose map definition changed are

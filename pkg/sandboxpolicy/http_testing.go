@@ -17,6 +17,8 @@ type HTTPPolicyForTest struct {
 	PodLabels, NamespaceLabels map[string]string
 	Containers                 []string
 	Off, Deny                  bool
+	// NoHTTP leaves the http section out.
+	NoHTTP bool
 }
 
 // HTTPPoliciesForTest builds HTTPPolicy values through the same parser the
@@ -32,6 +34,9 @@ func HTTPPoliciesForTest(policies ...HTTPPolicyForTest) ([]HTTPPolicy, error) {
 		}
 		if t.Deny {
 			spec.HTTP.OnUnavailable = api.HTTPUnavailableDeny
+		}
+		if t.NoHTTP {
+			spec.HTTP = nil
 		}
 		meta := metav1.ObjectMeta{Name: t.UID, Namespace: t.Namespace, UID: types.UID(t.UID), Generation: t.Generation}
 		var object any
@@ -50,7 +55,7 @@ func HTTPPoliciesForTest(policies ...HTTPPolicyForTest) ([]HTTPPolicy, error) {
 		if p.err != nil {
 			return nil, p.err
 		}
-		out = append(out, HTTPPolicy{Identity: p.identity, Off: t.Off, Deny: t.Deny, policy: p})
+		out = append(out, HTTPPolicy{Identity: p.identity, Off: t.Off, Deny: t.Deny && !t.NoHTTP, HTTP: !t.NoHTTP, policy: p})
 	}
 	return out, nil
 }
