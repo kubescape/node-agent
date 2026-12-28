@@ -539,6 +539,8 @@ func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) e
 	g.mu.Unlock()
 	if g.OnChange != nil && (before.State != after.State || before.Unhealthy != after.Unhealthy ||
 		before.NodeControllerDegraded != after.NodeControllerDegraded || before.RootFingerprint != after.RootFingerprint ||
+		// A gateway rollback drops policyWithoutHTTP: unbind those pods now, not at the next refresh.
+		before.PolicyWithoutHTTP != after.PolicyWithoutHTTP ||
 		len(before.PreAttachBypass) != len(after.PreAttachBypass) || !slices.Equal(before.Windows, after.Windows)) {
 		g.OnChange()
 	}

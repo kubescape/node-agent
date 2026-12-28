@@ -4,6 +4,7 @@
 package httpgateway
 
 import (
+	"net/netip"
 	"reflect"
 	"testing"
 )
@@ -17,6 +18,7 @@ func TestBindablePods(t *testing.T) {
 	kernelOff.Off = true
 	withHTTP := policy("p-http", 2)
 	accepts := GateStatus{RootFingerprint: rootA, PolicyWithoutHTTP: true}
+	ip := []netip.Addr{netip.MustParseAddr("10.0.0.5")}
 	older := GateStatus{RootFingerprint: rootA}
 	for _, tc := range []struct {
 		name     string
@@ -26,14 +28,16 @@ func TestBindablePods(t *testing.T) {
 		reason   string
 		policies []PolicyRef
 	}{
-		{"no http section, the gateway accepts it", Pod{Prepared: rootA, Policies: []Policy{kernel}}, accepts, true, "", []PolicyRef{kernel.Ref}},
-		{"no http section, an older gateway", Pod{Prepared: rootA, Policies: []Policy{kernel}}, older, false, ReasonNoPolicy, nil},
-		{"no http section, host network", Pod{Prepared: rootA, HostNetwork: true, Policies: []Policy{kernel}}, accepts, false, ReasonNoPolicy, nil},
-		{"no http section, mode off", Pod{Prepared: rootA, Policies: []Policy{kernelOff}}, accepts, false, ReasonNoPolicy, nil},
-		{"no http section, not prepared", Pod{Policies: []Policy{kernel}}, accepts, false, ReasonNotPrepared, []PolicyRef{kernel.Ref}},
-		{"no http section, before the gateway's first answer", Pod{Prepared: rootA, Policies: []Policy{kernel}}, GateStatus{}, false, ReasonRootUnknown, []PolicyRef{kernel.Ref}},
-		{"both kinds, an older gateway: the http policy binds", Pod{Prepared: rootA, Policies: []Policy{withHTTP, kernel}}, older, true, "", []PolicyRef{withHTTP.Ref}},
-		{"both kinds, the gateway accepts it", Pod{Prepared: rootA, Policies: []Policy{withHTTP, kernel}}, accepts, true, "", []PolicyRef{withHTTP.Ref, kernel.Ref}},
+		{"no http section, the gateway accepts it", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{kernel}}, accepts, true, "", []PolicyRef{kernel.Ref}},
+		{"no http section, an older gateway", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{kernel}}, older, false, ReasonNoPolicy, nil},
+		{"no http section, no address yet", Pod{Prepared: rootA, Policies: []Policy{kernel}}, accepts, false, ReasonNoPolicy, nil},
+		{"both kinds, no address yet: the http policy binds", Pod{Prepared: rootA, Policies: []Policy{withHTTP, kernel}}, accepts, true, "", []PolicyRef{withHTTP.Ref}},
+		{"no http section, host network", Pod{Prepared: rootA, IPs: ip, HostNetwork: true, Policies: []Policy{kernel}}, accepts, false, ReasonNoPolicy, nil},
+		{"no http section, mode off", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{kernelOff}}, accepts, false, ReasonNoPolicy, nil},
+		{"no http section, not prepared", Pod{IPs: ip, Policies: []Policy{kernel}}, accepts, false, ReasonNotPrepared, []PolicyRef{kernel.Ref}},
+		{"no http section, before the gateway's first answer", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{kernel}}, GateStatus{}, false, ReasonRootUnknown, []PolicyRef{kernel.Ref}},
+		{"both kinds, an older gateway: the http policy binds", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{withHTTP, kernel}}, older, true, "", []PolicyRef{withHTTP.Ref}},
+		{"both kinds, the gateway accepts it", Pod{Prepared: rootA, IPs: ip, Policies: []Policy{withHTTP, kernel}}, accepts, true, "", []PolicyRef{withHTTP.Ref, kernel.Ref}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := []Pod{tc.pod}
@@ -66,8 +70,17 @@ func TestGateReportsPolicyWithoutHTTP(t *testing.T) {
 	if !f.gate.Status().PolicyWithoutHTTP {
 		t.Error("a round with no certificate answer dropped the last value")
 	}
+	// Back to a full answer first, so that only policyWithoutHTTP changes in the last round.
+	h = f.healthy()
+	h.PolicyWithoutHTTP = true
+	f.step(tick, h)
+	changes := 0
+	f.gate.OnChange = func() { changes++ }
 	f.step(tick, f.healthy())
 	if f.gate.Status().PolicyWithoutHTTP {
 		t.Error("an older gateway's answer kept the value")
+	}
+	if changes != 1 {
+		t.Errorf("OnChange called %d times when only policyWithoutHTTP changed, want 1: a rollback must reconcile at once", changes)
 	}
 }

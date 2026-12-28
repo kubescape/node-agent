@@ -120,14 +120,15 @@ func preparedRoots(annotation string) []string {
 }
 
 // BindablePods drops the policies without an http section where the gateway cannot serve them: on a pod on the host
-// network, whose connections the gateway cannot tell from the node's, and when the gateway answered without
+// network, whose connections the gateway cannot tell from the node's; on a pod with no address in its status yet,
+// which the gateway's listener does not know and would reset; and when the gateway answered without
 // policyWithoutHTTP (an older gateway resets a pod only such policies select). Before the gateway's first answer
 // they stay: no pod is newly bound then, and a bound pod stays bound.
 func BindablePods(pods []Pod, gate GateStatus) []Pod {
 	known := gate.RootFingerprint != ""
 	out := make([]Pod, 0, len(pods))
 	for _, pod := range pods {
-		if pod.HostNetwork || (known && !gate.PolicyWithoutHTTP) {
+		if pod.HostNetwork || len(pod.IPs) == 0 || (known && !gate.PolicyWithoutHTTP) {
 			pod.Policies = slices.DeleteFunc(slices.Clone(pod.Policies), func(p Policy) bool { return p.NoHTTP })
 		}
 		out = append(out, pod)

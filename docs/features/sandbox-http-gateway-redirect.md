@@ -173,9 +173,24 @@ bypass the gateway.
   observation before any gateway rule exists, and a rule added later applies
   with no restart. Such a policy counts only when the gateway's last
   `/healthz/certs` answer had `policyWithoutHTTP: true` (an older gateway
-  resets a pod it does not know), and never for a pod on the host network,
-  whose connections the gateway cannot tell from the node's. Before the
-  gateway's first answer it counts, but no pod is newly bound then;
+  resets a pod it does not know), never for a pod on the host network,
+  whose connections the gateway cannot tell from the node's, and never for a
+  pod with no address in its status yet: the gateway's listener accepts only
+  pod addresses it knows, so it would reset such a pod. Before the gateway's
+  first answer it counts, but no pod is newly bound then.
+
+  Observation is not fully neutral. Once such a pod is bound, UDP to port 443
+  is refused (QUIC falls back to TCP), and a real IPv6 destination is refused
+  when the node has no IPv6 gateway listener (`sandboxPolicyGatewayIPv6` off,
+  the chart's default). Before, a pod with only kernel policies had both.
+
+  On a gateway rollback the older gateway answers without
+  `policyWithoutHTTP`. A change of that value starts a reconcile at once, which
+  unbinds these pods. Until then, the older gateway resets their new
+  connections. With the default `maxSurge: 1` and no handoff, the older and the
+  newer gateway pod share the listener port for a short time before that, and
+  the older one already gets part of the connections. So a rollback has a short
+  window in which some new connections of these pods fail;
 - the pod has the annotation `sandbox.kubescape.io/gateway-prepared`, which the
   gateway's admission webhook sets when it injects the trust bundle;
 - the annotation holds the fingerprint of the root CA that signed this node's
