@@ -807,8 +807,9 @@ the agent: it is reported as above, with the reason (it wraps
   what its live bindings say until it is refused again. A pod that ended but
   is not deleted (a failed Job pod) keeps its policy at this reason until it
   is deleted. Action: enable the start gate on nodes with containerd 2.0 or
-  later. A Strict policy with only an exec section is refused at the gate (D1),
-  so give it another section, or use Audit.
+  later. With the gate on, a Strict pod whose only Strict section is exec is
+  admitted only while the exec restart fence is active and adopted, and
+  refused without it (D2); its exec is then bound at `StartContainer`.
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not
