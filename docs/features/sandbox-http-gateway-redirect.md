@@ -184,6 +184,18 @@ bypass the gateway.
   when the node has no IPv6 gateway listener (`sandboxPolicyGatewayIPv6` off,
   the chart's default). Before, a pod with only kernel policies had both.
 
+  The Kubernetes API is the first thing such a pod hits. A pod with only
+  kernel policies calls the API server directly today. After the upgrade,
+  nothing changes until the pod is recreated. Then it is prepared and bound,
+  and `kubectl` or client-go fails with an x509 error, in audit too, because
+  the client trusts only its service-account CA. This can happen days after
+  the upgrade. The gateway reports it as `handshake_failed` with the API
+  server's `ip:port` as the host. To keep the API calls working, add the
+  `kubernetes-api` keyword to the bypass annotation on the pod template before
+  the upgrade:
+  `sandbox.kubescape.io/gateway-bypass: "kubernetes-api"`. See
+  [sandbox-gateway-bypass.md](sandbox-gateway-bypass.md).
+
   On a gateway rollback the older gateway answers without
   `policyWithoutHTTP`. A change of that value starts a reconcile at once, which
   unbinds these pods. Until then, the older gateway resets their new
