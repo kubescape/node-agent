@@ -791,8 +791,11 @@ the agent: it is reported as above, with the reason (it wraps
   dropped when that container binds with no error, its policy is removed (or invalid,
   set to `off`, or loses its exec section), or its pod is no longer listed by
   the node's pod informer (deleted; a new pod of the same name has another
-  UID). With no pod informer (no privilege, network or file image
-  configured) no record is kept. Known limit: the records are in memory, so
+  UID). A node with no privilege, network or file image gets a node-scoped
+  pod informer for this check alone (it wakes no refresh); until it has
+  synced, or when it fails, a record is kept (unknown is not gone). A record
+  made under Audit reports the Strict message once its policy is Strict for
+  exec, without waiting for the container's next bind. Known limit: the records are in memory, so
   after a node-agent restart a container that is between restarts reports
   what its live bindings say until it is refused again. A pod that ended but
   is not deleted (a failed Job pod) keeps its policy at this reason until it

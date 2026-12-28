@@ -56,9 +56,11 @@ type Options struct {
 	// of a Ready-capable section. Nil: no report.
 	HooksUnproven func(section string) HooksUnproven
 	// PodPresent reports whether the API still lists a pod of this node by
-	// UID (an error: unknown, the pod is kept). It bounds forkRefusals: a
-	// refusal is kept only while its pod exists. Nil: no refusal is kept
-	// past its container.
+	// UID (an error, also before the cache synced: unknown, the pod is
+	// kept). It bounds forkRefusals: a refusal is kept only while its pod
+	// exists. The integration always sets it when it has a Kubernetes
+	// client (an exec-only node included). Nil (tests, no client): no
+	// refusal is kept past its container.
 	PodPresent func(types.UID) (bool, error)
 	// ExecFence coordinates the exec restart fence (nil: none).
 	ExecFence ExecFence
@@ -3163,8 +3165,14 @@ func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy,
 // restarts) as its policy's ExecForkedBeforeBind failure.
 func (c *Controller) keptForkRefusals(policies []desiredPolicy, touched map[forkRefusal]bool, policyErrors map[string]error) {
 	desired := map[types.UID]bool{}
+	// strict: the policy is Strict for exec now. A record made under Audit
+	// reports Strict once its policy moved to Strict, before the container's
+	// next bind refreshes it (a crash-looping container binds only after
+	// its backoff).
+	strict := map[types.UID]bool{}
 	for _, p := range policies {
 		desired[p.identity.UID] = p.err == nil && p.hasExec() && p.spec.Mode != api.ModeOff
+		strict[p.identity.UID] = p.execStrict()
 	}
 	for k, audit := range c.forkRefusals {
 		if !desired[k.policy] || c.options.PodPresent == nil {
@@ -3179,7 +3187,7 @@ func (c *Controller) keptForkRefusals(policies []desiredPolicy, touched map[fork
 			continue
 		}
 		uid := string(k.policy)
-		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: audit, ForkedBeforeBind: true,
+		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: audit && !strict[k.policy], ForkedBeforeBind: true,
 			Err: fmt.Errorf("container %s of pod %s has no exec binding now (restarting or exited); IG refused its last binding (AdoptionIdentity)", k.container, k.pod)})
 	}
 }

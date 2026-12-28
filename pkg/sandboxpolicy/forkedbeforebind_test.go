@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -126,5 +128,41 @@ func TestForkRefusalNotKeptWithoutPodPresent(t *testing.T) {
 	_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil })
 	if r := w.reports["policy"].Status.Conditions[0]; r.Status != metav1.ConditionTrue || len(c.forkRefusals) != 0 {
 		t.Fatalf("%+v, records %v", r, c.forkRefusals)
+	}
+}
+
+// A record made under Audit reports the Strict message as soon as its policy
+// is Strict for exec, before the container's next bind refreshes it (a
+// crash-looping container binds again only after its backoff).
+func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
+	ctx := context.Background()
+	p := policy("policy", "ns")
+	p.Spec.Mode = api.ModeAudit
+	c, b, w, client := setup(t, p)
+	c.options.PodPresent = func(types.UID) (bool, error) { return true, nil }
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: true, ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind || !strings.Contains(r.Message, "exec coverage ended") {
+		t.Fatalf("Audit refusal: %+v", r)
+	}
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetGeneration(2)
+	if err := unstructured.SetNestedField(obj.Object, "enforce", "spec", "mode"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := ready(); r.Reason != ExecForkedBeforeBind || strings.Contains(r.Message, "exec coverage ended") || !strings.Contains(r.Message, "fail closed") {
+		t.Fatalf("moved to Strict, between restarts: %+v", r)
 	}
 }
