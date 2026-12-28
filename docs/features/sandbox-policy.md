@@ -797,7 +797,10 @@ the agent: it is reported as above, with the reason (it wraps
   pod informer; one the informer does not hold with that UID (not synced
   yet, or behind the API that the bindings are listed from) is read from the
   API, and only a not-found pod or another UID drops the record (an API
-  error keeps it). All the API reads of one pass share one 2 s deadline
+  error keeps it). A selector mismatch drops it only with labels read from
+  the API in that pass: a mismatch on the cache's labels is read again from
+  the API, and a read error keeps the record (the cache, or the refusal's
+  own labels, may be older than the policy edit). All the API reads of one pass share one 2 s deadline
   (`forkRefusalPassTimeout`): once it expires, the rest fail at once and their
   records are kept. A node with no privilege, network or file image gets a
   node-scoped pod informer for this check alone (it wakes no refresh). A record

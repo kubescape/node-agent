@@ -58,7 +58,7 @@ func TestForkRefusalKeptWhilePodExists(t *testing.T) {
 			ctx := context.Background()
 			c, b, w, client := setup(t, policy("policy", "ns"))
 			pods := map[types.UID]bool{"pod": true}
-			c.options.PodPresent = func(_ context.Context, _, _ string, uid types.UID) (map[string]string, bool, error) {
+			c.options.PodPresent = func(_ context.Context, _, _ string, uid types.UID, _ bool) (map[string]string, bool, error) {
 				return map[string]string{"app": "test"}, pods[uid], nil
 			}
 			refused := binding()
@@ -142,7 +142,7 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	p := policy("policy", "ns")
 	p.Spec.Mode = api.ModeAudit
 	c, b, w, client := setup(t, p)
-	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, true, nil
 	}
 	refused := binding()
@@ -181,7 +181,7 @@ func TestForkRefusalSurvivesLaggingPodPresent(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, _ := setup(t, policy("policy", "ns"))
 	found := false
-	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, found, nil
 	}
 	refused := binding()
@@ -208,7 +208,7 @@ func TestForkRefusalSurvivesLaggingPodPresent(t *testing.T) {
 func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, client := setup(t, policy("policy", "ns"))
-	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
 		return map[string]string{"app": "test"}, true, nil
 	}
 	refused := binding()
@@ -251,7 +251,7 @@ func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
 		t.Fatalf("refused again: %+v", r)
 	}
-	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+	c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
 		return map[string]string{"app": "relabelled"}, true, nil
 	}
 	if r := ready(); r.Reason == ExecForkedBeforeBind || len(c.forkRefusals) != 0 {
@@ -265,7 +265,7 @@ func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 func TestForkRefusalPassSharesOneDeadline(t *testing.T) {
 	ctx := context.Background()
 	c, b, w, _ := setup(t, policy("policy", "ns"))
-	c.options.PodPresent = func(ctx context.Context, _, _ string, _ types.UID) (map[string]string, bool, error) {
+	c.options.PodPresent = func(ctx context.Context, _, _ string, _ types.UID, _ bool) (map[string]string, bool, error) {
 		<-ctx.Done()
 		return nil, false, ctx.Err()
 	}
@@ -290,5 +290,70 @@ func TestForkRefusalPassSharesOneDeadline(t *testing.T) {
 	}
 	if r := w.reports["policy"].Status.Conditions[0]; len(c.forkRefusals) != len(refused) || r.Reason != ExecForkedBeforeBind {
 		t.Fatalf("%+v, records %v", r, c.forkRefusals)
+	}
+}
+
+// CodeRabbit #1456: a refusal is dropped on a selector mismatch only with
+// labels read from the API in this pass. On a read error the refusal's own
+// labels, and on a cache hit the cache's, may be older than the policy edit
+// (pod and selector both moved, app=old to app=new): the record is kept.
+func TestForkRefusalKeptOnUnconfirmedLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		present func(fromAPI bool) (map[string]string, bool, error)
+		kept    bool
+	}{
+		{"read error", func(bool) (map[string]string, bool, error) { return nil, false, errors.New("api down") }, true},
+		{"stale cache, API has the new labels", func(fromAPI bool) (map[string]string, bool, error) {
+			if fromAPI {
+				return map[string]string{"app": "new"}, true, nil
+			}
+			return map[string]string{"app": "old"}, true, nil
+		}, true},
+		{"stale cache, API read fails", func(fromAPI bool) (map[string]string, bool, error) {
+			if fromAPI {
+				return nil, false, errors.New("api down")
+			}
+			return map[string]string{"app": "old"}, true, nil
+		}, true},
+		{"API confirms the old labels", func(bool) (map[string]string, bool, error) { return map[string]string{"app": "old"}, true, nil }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p := policy("policy", "ns")
+			p.Spec.Selector.PodSelector = metav1.LabelSelector{MatchLabels: map[string]string{"app": "old"}}
+			c, b, w, client := setup(t, p)
+			c.options.PodPresent = func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
+				return map[string]string{"app": "old"}, true, nil
+			}
+			refused := binding()
+			refused.PodLabels = map[string]string{"app": "old"}
+			b.failKeys = map[string]bool{bindingKey(refused): true}
+			b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+			b.protectionUnconfirmed = true
+			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{refused}, nil })
+			if len(c.forkRefusals) != 1 {
+				t.Fatalf("records %v", c.forkRefusals)
+			}
+			obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj.SetGeneration(2)
+			if err := unstructured.SetNestedStringMap(obj.Object, map[string]string{"app": "new"}, "spec", "selector", "podSelector", "matchLabels"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.options.PodPresent = func(_ context.Context, _, _ string, _ types.UID, fromAPI bool) (map[string]string, bool, error) {
+				return tc.present(fromAPI)
+			}
+			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil })
+			r := w.reports["policy"].Status.Conditions[0]
+			if kept := len(c.forkRefusals) == 1 && r.Reason == ExecForkedBeforeBind; kept != tc.kept {
+				t.Fatalf("kept %v, want %v: %+v, records %v", kept, tc.kept, r, c.forkRefusals)
+			}
+		})
 	}
 }

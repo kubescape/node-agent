@@ -34,12 +34,27 @@ func TestPodPresentOnExecOnlyNode(t *testing.T) {
 	}
 	ctx := t.Context()
 	// Not synced: the API answers.
-	if l, ok, err := present(ctx, "ns", "a", "uid-a"); err != nil || !ok || l["app"] != "a" {
+	if l, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
 		t.Fatalf("unsynced: %v %v %v, want present from the API", l, ok, err)
 	}
 	s.presence.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), s.presence.Core().V1().Pods().Informer().HasSynced) {
 		t.Fatal("not synced")
+	}
+	// The cache answers with its labels; fromAPI reads the API's, which a
+	// cache that lags may not have yet (CodeRabbit #1456).
+	relabelled := pod.DeepCopy()
+	relabelled.Labels = map[string]string{"app": "new"}
+	// The API answers a GET with the new labels; no watch event reaches
+	// the informer, so it keeps the old ones.
+	client.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return a.(k8stesting.GetAction).GetName() == "a", relabelled, nil
+	})
+	if l, ok, err := present(ctx, "ns", "a", "uid-a", false); err != nil || !ok || l["app"] != "a" {
+		t.Fatalf("cache: %v %v %v, want the cached labels", l, ok, err)
+	}
+	if l, ok, err := present(ctx, "ns", "a", "uid-a", true); err != nil || !ok || l["app"] != "new" {
+		t.Fatalf("fromAPI: %v %v %v, want the API's labels", l, ok, err)
 	}
 	// A pod the synced informer has not seen yet (it lags the API).
 	late := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns", UID: "uid-b"}, Spec: corev1.PodSpec{NodeName: "node"}}
@@ -54,13 +69,13 @@ func TestPodPresentOnExecOnlyNode(t *testing.T) {
 		uid       string
 		want      bool
 	}{{"lagging informer, pod in the API", "a", "uid-a", true}, {"new pod not yet cached", "b", "uid-b", true}, {"another UID", "a", "uid-old", false}, {"deleted", "gone", "uid-gone", false}} {
-		if _, ok, err := present(ctx, "ns", c.pod, types.UID(c.uid)); err != nil || ok != c.want {
+		if _, ok, err := present(ctx, "ns", c.pod, types.UID(c.uid), false); err != nil || ok != c.want {
 			t.Errorf("%s: %v %v, want %v", c.name, ok, err, c.want)
 		}
 	}
 	// An API error is unknown.
 	client.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("api down") })
-	if _, _, err := present(ctx, "ns", "gone", "uid-gone"); err == nil {
+	if _, _, err := present(ctx, "ns", "gone", "uid-gone", false); err == nil {
 		t.Error("an API error answered instead of unknown")
 	}
 	// Without a Kubernetes client: nil, no record is kept.

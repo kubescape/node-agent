@@ -2477,9 +2477,10 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 // (pods, or presence on an exec-only node) answers a pod it holds with the
 // same UID; anything else (not synced, not listed, another UID) is proven
 // against the API, which the binding snapshot also lists from, so a cache
-// that lags never drops a refusal (#1456 review). Nil only without a
+// that lags never drops a refusal (#1456 review). fromAPI skips the cache:
+// its labels can be older than the API's. Nil only without a
 // Kubernetes client: no refusal is kept past its container.
-func (s *Service) podPresent() func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+func (s *Service) podPresent() func(context.Context, string, string, types.UID, bool) (map[string]string, bool, error) {
 	factory := s.pods
 	if factory == nil {
 		factory = s.presence
@@ -2491,8 +2492,8 @@ func (s *Service) podPresent() func(context.Context, string, string, types.UID) 
 	informer := factory.Core().V1().Pods().Informer()
 	lister := factory.Core().V1().Pods().Lister()
 	client := s.options.Kubernetes
-	return func(ctx context.Context, namespace, name string, uid types.UID) (map[string]string, bool, error) {
-		if informer.HasSynced() {
+	return func(ctx context.Context, namespace, name string, uid types.UID, fromAPI bool) (map[string]string, bool, error) {
+		if !fromAPI && informer.HasSynced() {
 			if p, err := lister.Pods(namespace).Get(name); err == nil && p.UID == uid {
 				return p.Labels, true, nil
 			}
