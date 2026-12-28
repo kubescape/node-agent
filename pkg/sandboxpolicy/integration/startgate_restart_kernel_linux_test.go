@@ -144,18 +144,19 @@ func (e *gateE2E) restartCase(required bool) {
 	e.stopAgent()
 	e.logf("agent stopped; creating slot-sg2 during the outage")
 	start := time.Now()
-	type created struct {
-		cid    string
-		pid    uint32
-		stderr string
-		err    error
-	}
-	done := make(chan created, 1)
-	go func() {
-		cid, pid, stderr, err := e.tryCreatePod("sg2", "rc", 180)
-		done <- created{cid, pid, stderr, err}
-	}()
-	var got created
+	// The worker only runs pods.sh and returns its result: the API object,
+	// the container PID and every failure stay on this goroutine. A
+	// cleanup cancels and joins it on any early exit; the pod's removal,
+	// registered before, runs after the join.
+	uid := newUUID(t)
+	e.writePodObject("sg2", "rc", uid, "")
+	t.Cleanup(func() { e.removePod("sg2", "rc") })
+	ctx, cancel := context.WithCancel(e.ctx)
+	done := make(chan podCreate, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() { done <- runPodsCreate(ctx, e.pods, "sg2", "rc", uid, 180) })
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	var got podCreate
 	select {
 	case got = <-done:
 	case <-time.After(15 * time.Second):
@@ -177,26 +178,28 @@ func (e *gateE2E) restartCase(required bool) {
 		if got.err != nil {
 			t.Fatalf("slot-sg2: %v\n%s", got.err, got.stderr)
 		}
+		pid2 := e.createdPod(got)
 		refused := refusals(got.stderr)
 		e.logf("slot-sg2 refused %d times while the gate was away, e.g. %q; agent connected %s after its start, container ready %s after it",
 			len(refused), first(refused), connected.Round(time.Millisecond), time.Since(agentStart).Round(time.Millisecond))
 		if len(refused) == 0 || !strings.Contains(first(refused), "required plugin") {
 			t.Fatalf("no required-plugin refusal during the outage: %q", got.stderr)
 		}
-		e.expectProbe("first exec after the restart", got.pid, got.cid, "126", true)
+		e.expectProbe("first exec after the restart", pid2, got.cid, "126", true)
 		return
 	}
 	if got.err != nil || got.cid == "" {
 		t.Fatalf("without required_plugins the pod did not start during the outage: %+v", got)
 	}
+	pid2 := e.createdPod(got)
 	e.logf("slot-sg2 started with the agent down in %s (%d refusals)", time.Since(start).Round(time.Millisecond), len(refusals(got.stderr)))
-	e.expectProbe("during the outage (no required_plugins)", got.pid, got.cid, "0", false)
+	e.expectProbe("during the outage (no required_plugins)", pid2, got.cid, "0", false)
 	e.startAgent(true)
 	e.waitConnected(90 * time.Second)
 	// Recorded, not asserted: what the restarted agent makes of a container
 	// it did not see start.
 	time.Sleep(15 * time.Second)
-	out := fenceSwitchCommand(context.Background(), t, got.pid, "go")
+	out := fenceSwitchCommand(context.Background(), t, pid2, "go")
 	e.logf("slot-sg2 after the restart: %q, verdicts %d", out, len(e.verdicts(got.cid)))
 }
 
@@ -391,19 +394,33 @@ func (e *gateE2E) startAgent(gate bool) {
 
 // stopAgent stops the agent as the kubelet does: SIGTERM, then SIGKILL
 // after 60 s.
+// An agent that exited before the signal, exits with an error (a failed
+// Close fails its test) or needs the kill fails the test (Errorf: the
+// cleanups, containerd's configuration included, still run).
 func (e *gateE2E) stopAgent() {
 	if e.agent == nil {
 		return
 	}
+	defer func() { e.agent = nil }()
+	log := filepath.Join(e.dir, fmt.Sprintf("agent-%d.log", e.agentRun))
+	select {
+	case err := <-e.agentDone:
+		e.t.Errorf("agent %d exited before it was stopped: %v (log %s)", e.agentRun, err, log)
+		return
+	default:
+	}
 	_ = e.agent.Process.Signal(syscall.SIGTERM)
 	select {
 	case err := <-e.agentDone:
-		e.logf("agent %d exited: %v", e.agentRun, err)
+		if err != nil {
+			e.t.Errorf("agent %d: shutdown failed: %v (log %s)", e.agentRun, err, log)
+			return
+		}
+		e.logf("agent %d exited", e.agentRun)
 	case <-time.After(60 * time.Second):
 		_ = e.agent.Process.Kill()
-		e.logf("agent %d killed after 60 s: %v", e.agentRun, <-e.agentDone)
+		e.t.Errorf("agent %d did not exit within 60 s of SIGTERM, killed: %v (log %s)", e.agentRun, <-e.agentDone, log)
 	}
-	e.agent = nil
 }
 
 type agentState struct {
@@ -503,48 +520,75 @@ func newUUID(t *testing.T) string {
 	return strings.TrimSpace(string(data))
 }
 
-// tryCreatePod creates the serve pod slot-<name> under a kubelet pod
-// cgroup, retrying a refused container create for up to retry seconds.
-func (e *gateE2E) tryCreatePod(name, ns string, retry int) (string, uint32, string, error) {
-	uid := newUUID(e.t)
-	e.writePodObject(name, ns, uid, "")
-	cmd := exec.CommandContext(e.ctx, e.pods, "create", name, "serve")
+// podCreate is the result of one pods.sh create.
+type podCreate struct {
+	name, ns, uid string
+	cid, stderr   string
+	err           error
+}
+
+// runPodsCreate creates the serve pod slot-<name> under a kubelet pod cgroup
+// (pods.sh, POD_UID), retrying a refused container create for up to retry
+// seconds. It touches no test state, so it may run on a worker goroutine.
+func runPodsCreate(ctx context.Context, pods, name, ns, uid string, retry int) podCreate {
+	cmd := exec.CommandContext(ctx, pods, "create", name, "serve")
 	cmd.Env = append(os.Environ(), "POD_UID="+uid, "POD_NS="+ns, fmt.Sprintf("CREATE_RETRY=%d", retry))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	e.t.Cleanup(func() { e.removePod(name, ns) })
-	if err != nil {
-		return "", 0, stderr.String(), err
-	}
-	cid := strings.TrimSpace(string(out))
-	pidOut, err := exec.Command("crictl", "inspect", "-o", "go-template", "--template", "{{.info.pid}}", cid).Output()
-	if err != nil {
-		return cid, 0, stderr.String(), err
-	}
-	pid, err := strconv.ParseUint(strings.TrimSpace(string(pidOut)), 10, 32)
-	e.writePodObject(name, ns, uid, cid)
-	return cid, uint32(pid), stderr.String(), err
+	return podCreate{name: name, ns: ns, uid: uid, cid: strings.TrimSpace(string(out)), stderr: stderr.String(), err: err}
 }
 
-func (e *gateE2E) createPod(name, ns string) (string, uint32) {
-	cid, pid, stderr, err := e.tryCreatePod(name, ns, 0)
+// createdPod finishes a successful create on the test goroutine: it reads
+// the container's init PID and writes the pod's kubelet status.
+func (e *gateE2E) createdPod(c podCreate) uint32 {
+	t := e.t
+	t.Helper()
+	pidOut, err := exec.Command("crictl", "inspect", "-o", "go-template", "--template", "{{.info.pid}}", c.cid).Output()
 	if err != nil {
-		e.t.Fatalf("pod slot-%s: %v\n%s", name, err, stderr)
+		t.Fatalf("crictl inspect %s: %v", c.cid, err)
 	}
-	e.logf("pod slot-%s container %s pid %d", name, cid[:12], pid)
-	return cid, pid
+	pid, err := strconv.ParseUint(strings.TrimSpace(string(pidOut)), 10, 32)
+	if err != nil || pid == 0 {
+		t.Fatalf("container %s pid %q: %v", c.cid, pidOut, err)
+	}
+	e.writePodObject(c.name, c.ns, c.uid, c.cid)
+	return uint32(pid)
+}
+
+// createPod creates slot-<name> while the gate is connected; it must start.
+func (e *gateE2E) createPod(name, ns string) (string, uint32) {
+	uid := newUUID(e.t)
+	e.writePodObject(name, ns, uid, "")
+	e.t.Cleanup(func() { e.removePod(name, ns) })
+	c := runPodsCreate(e.ctx, e.pods, name, ns, uid, 0)
+	if c.err != nil {
+		e.t.Fatalf("pod slot-%s: %v\n%s", name, c.err, c.stderr)
+	}
+	pid := e.createdPod(c)
+	e.logf("pod slot-%s container %s pid %d", name, c.cid[:12], pid)
+	return c.cid, pid
 }
 
 // removeLeftoverPods removes the pods of an earlier run (namespaces rc and
 // lat), so that no stale sandbox fails the gate's Synchronize.
 func (e *gateE2E) removeLeftoverPods() {
 	for _, ns := range []string{"rc", "lat"} {
-		out, err := exec.Command("crictl", "pods", "--namespace", ns, "-q").Output()
+		// --namespace is a regular expression: anchored, and each pod's
+		// exact namespace checked again before it is removed.
+		out, err := exec.Command("crictl", "pods", "--namespace", "^"+ns+"$", "-q").Output()
 		if err != nil {
 			e.t.Fatalf("crictl pods: %v", err)
 		}
 		for id := range strings.FieldsSeq(string(out)) {
+			got, err := exec.Command("crictl", "inspectp", "-o", "go-template", "--template", "{{.status.metadata.namespace}}", id).Output()
+			if err != nil {
+				e.t.Fatalf("crictl inspectp %s: %v", id, err)
+			}
+			if strings.TrimSpace(string(got)) != ns {
+				e.logf("kept pod %s: namespace %q, not %q", id, strings.TrimSpace(string(got)), ns)
+				continue
+			}
 			if out, err := exec.Command("sh", "-c", "crictl stopp "+id+" && crictl rmp "+id).CombinedOutput(); err != nil {
 				e.t.Fatalf("remove leftover pod %s: %v %s", id, err, out)
 			}
@@ -564,7 +608,7 @@ func (e *gateE2E) removePod(name, ns string) {
 
 // crictlState is what the CRI shows of a pod: its sandbox and containers.
 func (e *gateE2E) crictlState(pod string) string {
-	sandboxes, _ := exec.Command("crictl", "pods", "--name", pod).CombinedOutput()
+	sandboxes, _ := exec.Command("crictl", "pods", "--name", "^"+pod+"$").CombinedOutput()
 	containers, _ := exec.Command("crictl", "ps", "-a").CombinedOutput()
 	return fmt.Sprintf("crictl pods:\n%s\ncrictl ps -a:\n%s", sandboxes, containers)
 }
