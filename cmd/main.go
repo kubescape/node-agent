@@ -148,10 +148,6 @@ func main() {
 		logger.L().Info("credentials loaded", helpers.Int("accountLength", len(credentials.Account)))
 	}
 
-	var otelOpts []otelsetup.ProviderOption
-	if len(cfg.AlertMetricLabels) > 0 {
-		otelOpts = append(otelOpts, otelsetup.WithMetricCardinalityLimit(otelsetup.DefaultAlertMetricCardinalityLimit))
-	}
 	otelShutdown, err := otelsetup.InitProviders(ctx, otelsetup.ProviderConfig{
 		ServiceName:    "node-agent",
 		ServiceVersion: os.Getenv("RELEASE"),
@@ -161,7 +157,7 @@ func main() {
 		ClusterName:    clusterData.ClusterName,
 		AccountID:      clusterData.AccountID,
 		AccessKey:      accessKey,
-	}, otelOpts...)
+	})
 	if err != nil {
 		logger.L().Warning("OTEL init failed, running without telemetry", helpers.Error(err))
 	} else if berr := igmetricsbridge.Install(); berr != nil {
