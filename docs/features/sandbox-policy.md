@@ -229,7 +229,34 @@ binding is refused (IG `ErrSharedBindingCapacity`): the container runs without
 exec enforcement,
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
-other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
+other sections binds those, and reports `ProtectionUnconfirmed`, with a
+condition `ExecBindingCapacity` (reason `ExecBindingCapacityExhausted`) that
+carries the refusal message. The message names who holds the node's slots at
+the refusal, counts first:
+
+```
+exec slots at the refusal: 2 bound in this namespace, 14 bound in other namespaces,
+1 removed with cleanup pending, 1 being bound (may hold a slot), 1 refused adoption(s)
+with no live binding, at least 13 of 32 held by IG with no live node-agent binding
+(removed route retained or recycling); held in this namespace: web-0/app, web-1/app; ...
+```
+
+Only bindings in the refused container's namespace are named (pod/container,
+at most 8, then `+N more`), because the status is stored in the policy's
+namespace. Bindings in other namespaces are only counted. The last count is
+`Profile.Bindings` minus every slot node-agent can attribute: its own bound
+sessions, those removed with cleanup pending, and the refused adoptions that
+IG reports with no live binding (`AdoptionReport`). IG does not list the other
+slots it holds, so these slots are counted but never named or guessed. A
+binding still being bound may not hold a slot yet. Each one is subtracted, and
+then the count reads `at least`. It is exact when no binding is being bound.
+When the adoption report cannot be read, the message says `refused adoptions
+unknown`, never 0, and those slots are part of the last count. The counts are a
+snapshot taken just after IG refused, so a slot freed and taken again in
+between can move from one count to another. The counts fit the condition
+bound (512 characters). The names can be cut there (`truncated` is set).
+`status.error` (up to 2048 characters) carries them too. The agent logs every holder (namespace, pod,
+container, state), across all namespaces, at most once a minute. A slot frees
 when a binding is removed and its route is recycled. A refused adoption (for
 example an early fork, or IG's root contract refusal of an init that chrooted
 or left the host user namespace after node-agent's last lease Check) frees its
