@@ -185,15 +185,24 @@ bypass the gateway.
   the chart's default). Before, a pod with only kernel policies had both.
 
   The Kubernetes API is the first thing such a pod hits. A pod with only
-  kernel policies calls the API server directly today. After the upgrade,
-  nothing changes until the pod is recreated. Then it is prepared and bound,
-  and `kubectl` or client-go fails with an x509 error, in audit too, because
-  the client trusts only its service-account CA. This can happen days after
-  the upgrade. The gateway reports it as `handshake_failed` with the API
-  server's `ip:port` as the host. To keep the API calls working, add the
-  `kubernetes-api` keyword to the bypass annotation on the pod template before
-  the upgrade:
-  `sandbox.kubescape.io/gateway-bypass: "kubernetes-api"`. See
+  kernel policies calls the API server directly today. Once it is bound,
+  `kubectl` or client-go fails with an x509 error, in audit too, because the
+  client trusts only its service-account CA. The gateway reports it as
+  `handshake_failed` with the API server's `ip:port` as the host. When this
+  starts depends on the pod:
+
+  - A pod that is not prepared yet is bound only after it is recreated, which
+    can be days after the upgrade.
+  - A running pod that is already prepared (it has the `gateway-prepared`
+    annotation, for example because an operator with the label rule prepared
+    it before node-agent was upgraded) is bound at the next reconcile after
+    the upgrade, with no restart.
+
+  To keep the API calls working, add the `kubernetes-api` keyword to the
+  bypass annotation before the upgrade, on the pod template for future pods
+  and on the running pods (`kubectl annotate pod`, which applies live):
+  `sandbox.kubescape.io/gateway-bypass: "kubernetes-api"`. A change of the
+  template alone does not protect running pods. See
   [sandbox-gateway-bypass.md](sandbox-gateway-bypass.md).
 
   On a gateway rollback the older gateway answers without
