@@ -61,8 +61,8 @@ func TestLoadConfig_ExcludeLabelsEnvironmentOverride(t *testing.T) {
 	assert.Equal(t, map[string][]string{"jobName": {"env"}, "app": {"debug-pod"}}, cfg.ExcludeLabels)
 }
 
-// Viper merges these forms by its own rules, so they stay as Viper decodes them.
-func TestLoadConfig_ExcludeLabelsOtherFormsStayAsViperDecodesThem(t *testing.T) {
+// Preserve Viper's value precedence while keeping the configured label key spelling.
+func TestLoadConfig_ExcludeLabelsOtherFormsUseViperPrecedence(t *testing.T) {
 	for name, tt := range map[string]struct {
 		file     string
 		expected map[string][]string
@@ -73,7 +73,7 @@ func TestLoadConfig_ExcludeLabelsOtherFormsStayAsViperDecodesThem(t *testing.T) 
 		"flattened key wins over a value that is not valid": {`{"excludeLabels": {"jobName": [{"bad": "value"}]}, "excludeLabels::jobname": ["flat"]}`,
 			map[string][]string{"jobname": {"flat"}}},
 		"flattened key in uppercase": {`{"excludeLabels": {"jobName": ["nested"]}, "EXCLUDELABELS::jobName": ["flat"]}`,
-			map[string][]string{"jobname": {"flat"}}},
+			map[string][]string{"jobName": {"flat"}}},
 		"list of objects": {`{"excludeLabels": [{"app": ["debug-pod"], "jobname": ["a"]}, {"jobname": ["b"]}]}`,
 			map[string][]string{"app": {"debug-pod"}, "jobname": {"b"}}},
 	} {
