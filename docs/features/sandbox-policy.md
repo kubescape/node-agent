@@ -4668,11 +4668,19 @@ builds the three gadget images, exports them, compiles the test binaries
   a renamed or removed case cannot leave it green.
 
 The VM's root file system is the runner's (vimto shares it read-only), so
-the commands the tests run in a container are the runner's. The job pins
-`ubuntu-24.04`: the tests match the GNU coreutils message for EPERM
-("Operation not permitted"), and the uutils coreutils of Ubuntu 26.04 print
-"Permission denied" for EPERM too. The job runs vimto with stdin from
-`/dev/null`: with the runner's stdin pipe, vimto never starts the command.
+the commands the tests run in a container are the runner's. The job runs on
+`ubuntu-latest`. The file suites do not read the message of a denied
+command: the coreutils differ between runners (the uutils of Ubuntu 26.04
+print EPERM as "Permission denied", as GNU coreutils print EACCES). A deny
+is a command that fails while the gadget makes an enforced deny verdict of
+a path the command names, or a pathless deny (a fault, the root barrier, an
+unresolved path) where the test then checks that verdict (`judgeDenied` in `pkg/ebpf/gadgets/enforce_file/runtime/denied_test.go`,
+checked by `TestJudgeDenied` in the unit tests). The program clears the path
+of a verdict when another task on the CPU overwrote its path scratch, so a
+named command whose only denies have no path is run again, up to 3 times;
+the commands the tests deny are safe to repeat. The job runs vimto with
+stdin from `/dev/null`: with the runner's stdin pipe, vimto never starts
+the command.
 
 The job sets `CI`, so a test whose fixture or kernel feature is missing fails
 instead of skipping (`skipOrFail` in each suite). The tests the VM cannot run

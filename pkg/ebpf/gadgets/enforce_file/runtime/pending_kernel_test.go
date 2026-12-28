@@ -101,7 +101,8 @@ func TestPendingSlotKernel(t *testing.T) {
 		t.Fatalf("Strict pending entry: slot %#x flags %#x", slot, flags)
 	}
 	before, from := f.sectionErrors(t), f.mark()
-	f.denied(t, f.id, read)
+	// The fault verdict has no path (pathless); waitFaultSince checks it.
+	f.deniedAt(t, f.id, read, pathless)
 	f.waitFaultSince(t, from, 2)
 	after := f.sectionErrors(t)
 	t.Logf("Strict pending: section errors %d -> %d", before, after)
