@@ -21,11 +21,14 @@ type FileNode struct {
 	Mode     uint32               // File permissions and type
 	Uid      uint32               // Owner user ID
 	Gid      uint32               // Owner group ID
+	Nlink    uint64               // Number of hard links
 	Mtime    time.Time            // Last modification time
 	Ctime    time.Time            // Last status change time
 	Children map[string]*FileNode // Child nodes (for directories)
 	Parent   *FileNode            // Parent node
 	mu       sync.RWMutex         // Mutex for thread-safe access
+
+	BirthTime time.Time // Creation time of a directory, zero if the filesystem does not store it
 }
 
 // FileTree represents the complete file system tree
@@ -108,13 +111,17 @@ func (n *FileNode) SetMetadata(info os.FileInfo, stat *syscall.Stat_t) {
 	n.Size = info.Size()
 	n.Mode = uint32(info.Mode())
 	n.Mtime = info.ModTime()
-	n.Ctime = info.ModTime() // Use mtime as fallback for ctime
+	n.Ctime = info.ModTime() // Fallback without a status change time
 
 	if stat != nil {
 		n.Inode = stat.Ino
 		n.Device = uint64(stat.Dev)
 		n.Uid = stat.Uid
 		n.Gid = stat.Gid
+		n.Nlink = uint64(stat.Nlink)
+		if ctime, ok := statusChangeTime(stat); ok {
+			n.Ctime = ctime
+		}
 	}
 }
 

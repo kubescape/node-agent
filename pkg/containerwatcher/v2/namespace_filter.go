@@ -102,9 +102,24 @@ func (cw *ContainerWatcher) watchNamespaceFilter(ctx context.Context, ticks <-ch
 func (cw *ContainerWatcher) removeExcludedNamespaceContainers() {
 	for _, container := range cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}) {
 		if !utils.IsHostContainer(container) && cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels) {
-			cw.removeContainer(container)
+			cw.removeExcludedContainer(container)
 		}
 	}
+}
+
+// removeExcludedContainer keeps the fact that profiling ended. The removal
+// drops the deferred EOL of a bound container, and no second one may follow.
+func (cw *ContainerWatcher) removeExcludedContainer(container *containercollection.Container) {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	podID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
+	cw.bindingMu.Lock()
+	_, finished := cw.deferredEOL[podID][container]
+	cw.bindingMu.Unlock()
+	if finished {
+		cw.rememberEOL(container)
+	}
+	cw.removeContainer(container)
 }
 
 // reconcileNamespaceFilter admits containers independently of filter polling.
@@ -121,17 +136,52 @@ func (cw *ContainerWatcher) reconcileNamespaceFilter(ctx context.Context, previo
 		if utils.IsHostContainer(container) || !previous.SkipNamespace(container.K8s.Namespace) || cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels) {
 			continue
 		}
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
+		if cw.finishedWithoutBinding(container) {
+			// A later binding restores it, see restoreBoundPod and queueLostBindings.
 			continue
 		}
-		cw.lateAdmissions.Store(container, struct{}{})
-		cw.containerCollection.AddContainer(container)
-		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
-			cw.lateAdmissions.Delete(container)
+		if cw.admitRunningContainer(container) {
+			// Profiling already ended: the next unbind must clean up.
+			cw.unregisterContainer(container)
+			continue
 		}
 		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == nil {
 			err = fmt.Errorf("container %s could not be admitted; retrying discovery", container.Runtime.ContainerID)
 		}
 	}
 	return err
+}
+
+// finishedWithoutBinding reports whether the watcher removed this runtime
+// instance at the end of profiling and no rule needs it now.
+func (cw *ContainerWatcher) finishedWithoutBinding(container *containercollection.Container) bool {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.removedAfterEOL == nil || !cw.removedAfterEOL.Contains(container.Runtime.ContainerID) {
+		return false
+	}
+	podID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
+	cw.bindingMu.Lock()
+	bound, ifUnbound := cw.ruleManagedPods.Contains(podID), cw.removeIfUnbound
+	cw.bindingMu.Unlock()
+	// The cache can know a binding whose Added is still in the queue, or was
+	// lost. Without the cache nothing could restore the container later.
+	return !bound && ifUnbound != nil && ifUnbound(podID, func() {})
+}
+
+// admitRunningContainer reports whether this admission restored a runtime
+// instance that the watcher previously removed after the end of profiling.
+func (cw *ContainerWatcher) admitRunningContainer(container *containercollection.Container) bool {
+	cw.admissionMu.Lock()
+	defer cw.admissionMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != nil {
+		return false
+	}
+	cw.lateAdmissions.Store(container, struct{}{})
+	cw.containerCollection.AddContainer(container)
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		cw.lateAdmissions.Delete(container)
+		return false
+	}
+	return cw.removedAfterEOL != nil && cw.removedAfterEOL.Remove(container.Runtime.ContainerID)
 }

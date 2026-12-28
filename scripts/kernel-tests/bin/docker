@@ -1,0 +1,110 @@
+#!/bin/bash
+# A stand-in for the docker CLI in the kernel test VM (vm-run.sh puts it on
+# PATH; the VM has no container runtime). It implements what the enforcement
+# kernel tests call: run -d, exec [-d] [-i], cp, inspect and rm -f.
+#
+# A container is a cgroup under /sys/fs/cgroup/kernel-test/ and a sleep in its
+# own pid and mount namespaces. Its root is an overlay of the VM root with a
+# tmpfs upper layer, and /etc/hostname is bind-mounted from that tmpfs, as
+# Docker does. /dev/shm is its own tmpfs. The directories in
+# FAKEDOCKER_BINDS (colon-separated) are bind-mounted at the same path.
+# exec enters the namespaces first and then the cgroup, as runc does, and
+# runs with Docker's default capability bounding set plus the run's
+# --cap-add names (--privileged keeps them all), and with Docker's default
+# PATH. Other run flags are ignored.
+set -u
+R=/run/fakedocker
+CG=/sys/fs/cgroup/kernel-test
+init_of() { cat "$R/$1/pid"; }
+
+run() {
+	local id d r p caps=-all,+chown,+dac_override,+fsetid,+fowner,+mknod,+net_raw,+setgid,+setuid,+setfcap,+setpcap,+net_bind_service,+sys_chroot,+kill,+audit_write
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--cap-add) caps+=,+$(echo "$2" | tr A-Z a-z); shift ;;
+		--cap-add=*) caps+=,+$(echo "${1#--cap-add=}" | tr A-Z a-z) ;;
+		--privileged) caps=+all ;;
+		esac
+		shift
+	done
+	id=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	d=$R/$id r=$R/$id/root
+	mkdir -p "$d/rw" "$r" "$CG/$id"
+	echo "$caps" >"$d/caps"
+	mount -t tmpfs -o mode=755 "fakedocker-${id:0:12}" "$d/rw"
+	mkdir "$d/rw/upper" "$d/rw/work"
+	echo "${id:0:12}" >"$d/rw/hostname"
+	mount -t overlay overlay -o "lowerdir=/,upperdir=$d/rw/upper,workdir=$d/rw/work" "$r"
+	[ -e "$r/etc/hostname" ] || touch "$r/etc/hostname"
+	# The init joins the cgroup, then makes its namespaces, moves into the
+	# root and keeps only the container's capabilities (a task reads
+	# /proc/1/environ only when the init holds no capability it lacks).
+	setsid bash -c '
+		echo $$ >"$1/cgroup.procs"
+		exec unshare -p -f -m --propagation private bash -c "
+			set -e
+			r=\$1
+			mount --rbind /dev \$r/dev
+			mkdir -p \$r/dev/shm; mount -t tmpfs -o mode=1777 shm \$r/dev/shm
+			mount --rbind /sys \$r/sys
+			mount -t proc proc \$r/proc
+			mount --bind \$2/hostname \$r/etc/hostname
+			IFS=: ; for b in \${3}; do [ -n \"\$b\" ] || continue; mkdir -p \$r\$b; mount --rbind \$b \$r\$b; done
+			cd \$r; mkdir -p .old; pivot_root . .old; umount -l /.old; rmdir /.old
+			exec setpriv --bounding-set \$4 sleep 3600" fakedocker-init "$2" "$3" "$4" "$5"' fakedocker "$CG/$id" "$r" "$d/rw" "${FAKEDOCKER_BINDS:-}" "$caps" </dev/null >/dev/null 2>&1 &
+	for _ in $(seq 100); do
+		for p in $(cat "$CG/$id/cgroup.procs"); do
+			[ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ] && echo "$p" >"$d/pid"
+		done
+		[ -s "$d/pid" ] && break
+		sleep 0.1
+	done
+	[ -s "$d/pid" ] || { echo "fake docker: container $id did not start" >&2; exit 1; }
+	echo "$id"
+}
+
+case "${1:-}" in
+run) shift; run "$@" ;;
+exec)
+	shift
+	bg=0
+	while [ "${1#-}" != "$1" ]; do [ "$1" = -d ] && bg=1; shift; done
+	id=$1; shift
+	init=$(init_of "$id") || exit 1
+	caps=$(cat "$R/$id/caps")
+	# Docker's default PATH, not the caller's: a command lookup through a
+	# caller directory that root enters only with CAP_DAC_OVERRIDE (the
+	# runner's 0750 home) adds capability checks that the tests count.
+	j='export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; echo $$ >'"$CG/$id"'/cgroup.procs && exec "$@"'
+	if [ $bg = 1 ]; then
+		setsid nsenter -t "$init" -p -m -r -w -- setpriv --bounding-set "$caps" sh -c "$j" sh "$@" </dev/null >/dev/null 2>&1 &
+		exit 0
+	fi
+	exec nsenter -t "$init" -p -m -r -w -- setpriv --bounding-set "$caps" sh -c "$j" sh "$@" ;;
+cp)
+	id=${3%%:*} dst=${3#*:}
+	cp "$2" "/proc/$(init_of "$id")/root$dst" ;;
+inspect)
+	id=${*: -1}
+	case "$3" in
+	*State.Pid*) init_of "$id" ;;
+	*GraphDriver*) echo "overlay2 $R/$id/rw/upper" ;;
+	*) echo ;;
+	esac ;;
+rm)
+	# Every ID is checked before any cleanup: an empty or malformed one
+	# would name $R itself or a path outside it.
+	for id in "${@:2}"; do
+		[ "$id" = -f ] || [[ $id =~ ^[0-9a-f]{64}$ ]] || { echo "fake docker: invalid container ID '$id'" >&2; exit 1; }
+	done
+	for id in "${@:2}"; do
+		[ "$id" = -f ] && continue
+		[ -d "$R/$id" ] || continue
+		kill -9 "$(init_of "$id")" 2>/dev/null
+		for _ in $(seq 50); do rmdir "$CG/$id" 2>/dev/null && break; sleep 0.1; done
+		umount "$R/$id/root" 2>/dev/null
+		umount "$R/$id/rw" 2>/dev/null
+		rm -rf "${R:?}/$id"
+	done ;;
+*) echo "fake docker: ${1:-} is not supported" >&2; exit 1 ;;
+esac

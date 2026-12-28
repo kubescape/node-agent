@@ -164,6 +164,7 @@ func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 	if g.synced[1] != "2:[]" && g.synced[1] != "2:[1]" {
 		t.Fatalf("second sync %q, want epoch 2", g.synced[1])
 	}
+	registered(t, r, g, 2, time.Second)
 	if _, err := r.CreateContainer(t.Context(), req); err == nil {
 		t.Fatal("after the reconnect a Strict Faulted create was admitted")
 	}

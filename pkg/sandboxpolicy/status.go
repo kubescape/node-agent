@@ -42,6 +42,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// unconfirmedOther: an unconfirmed binding of the policy whose cause is
 	// not (only) a kept Audit route under a refused Audit to Strict plan.
 	unconfirmedOther := false
+	// unconfirmedNotTerminal: an unconfirmed binding of the policy whose
+	// cause is not (only) a terminal exec binding (installed.execTerminal).
+	unconfirmedNotTerminal := false
 	podFaulted := false
 	var cleanup *cleanupError
 	cleanupPending := errors.As(failure, &cleanup)
@@ -85,6 +88,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// now (its handover may be gone): the note keeps its cause but not the
 	// Audit claim (auditClaimPhrase).
 	weakenUnconfirmed := false
+	// mergeNotes: how this policy's exec section, merged with another
+	// policy's on a container, is not enforced or reported as written
+	// (execMergeStatus); mergeDegraded lists its left-out audit rules.
+	var mergeNotes []string
+	var mergeDegraded []api.DegradedRule
 	for _, installed := range c.active {
 		onExecRoute := slices.ContainsFunc(installed.committedExec(), func(compiled CompiledPolicy) bool {
 			return compiled.Identity.UID == p.identity.UID
@@ -101,6 +109,18 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if installed.execMappingsNotEnforceable && onExecRoute {
 			mappingsUnjudged++
 		}
+		if onExecRoute && !installed.protectionUnconfirmed {
+			if note, entries := execMergeStatus(installed.committedExec(), p.identity.UID); note != "" && !slices.Contains(mergeNotes, note) {
+				mergeNotes = append(mergeNotes, note)
+				for _, e := range entries {
+					// The status CRD keys degraded entries by rule: two
+					// routes (P+Q, P+R) can name the same left-out rules.
+					if !slices.ContainsFunc(mergeDegraded, func(d api.DegradedRule) bool { return d.Rule == e.Rule }) {
+						mergeDegraded = append(mergeDegraded, e)
+					}
+				}
+			}
+		}
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
 				continue
@@ -111,6 +131,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
 				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit && !installed.execKeepsStrict
+				unconfirmedNotTerminal = unconfirmedNotTerminal || !installed.execTerminal
 				continue
 			}
 			count(compiled, "exact")
@@ -297,6 +318,15 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			message = "Owned binding protection cannot be confirmed: a Strict binding with a fault fails closed (the workload may be over-blocked), other bindings may be unprotected; ownership retained only for recovery/cleanup"
 			stale = true
 		}
+		// A terminal exec binding needs a container restart: name it, with
+		// the count, also in place of ProtectionUnconfirmed when every
+		// unconfirmed binding of the policy is unconfirmed by it alone (its
+		// other sections bound and confirmed). Ready stays False. The
+		// overrides below (witness, refused section, kernel runtime) win.
+		if n, audit := terminalExecs(failure); n > 0 && (reason == ExecBindingTerminal ||
+			reason == "ProtectionUnconfirmed" && !unconfirmedNotTerminal && !podFaulted && protectionOnly(failure, terminalOnly)) {
+			reason, message = ExecBindingTerminal, fmt.Sprintf(map[bool]string{true: execTerminalAuditMessage, false: execTerminalStrictMessage}[audit], n)
+		}
 		if witnessUnknown && refused == nil && kernelRuntime == nil {
 			ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
 			message = "A witness counter of an owned binding cannot be read; its protection is unknown"
@@ -412,7 +442,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			message, cut = appendBounded(message, composed)
 			status.Truncated = status.Truncated || cut || composedCut
 		}
-	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
+	} else if r, m := notReady(network, file); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
@@ -471,7 +501,20 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			ready, reason, message = metav1.ConditionFalse, "ExecSlotLeak", execSlotLeakMessage(execRoot)
 			weakenInMessage = false
 		case execRoot.StalledAudit.Count > 0 && ready == metav1.ConditionTrue:
-			ready, reason, message = metav1.ConditionFalse, "ExecReaperStalled", execStalledMessage(execRoot.StalledAudit)+"; new processes and threads run without being checked"
+			// The held count of any Audit binding, stalled or not, stays in
+			// the message: the stall reason wins, the count is not lost. It
+			// comes first, before the container names, so the message bound
+			// (BoundCondition) never cuts it.
+			held := ExecLimitAgg{
+				Held:           execRoot.StalledAudit.Held + execRoot.TaskAudit.Held,
+				Running:        execRoot.StalledAudit.Running + execRoot.TaskAudit.Running,
+				RunningUnknown: execRoot.StalledAudit.RunningUnknown + execRoot.TaskAudit.RunningUnknown,
+			}
+			message = execStalledMessage(execRoot.StalledAudit)
+			if s := execOverLimitPart(held); s != "" {
+				message = s + "; " + message
+			}
+			ready, reason, message = metav1.ConditionFalse, "ExecReaperStalled", message+"; new processes and threads run without being checked"
 			weakenInMessage = false
 		case (execRoot.TaskAudit.Count > 0 || execRoot.WorkAudit.Count > 0) && ready == metav1.ConditionTrue:
 			ready, reason, message = metav1.ConditionFalse, execLimitReason(execRoot, true), execLimitAuditMessage(execRoot)
@@ -562,6 +605,19 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			degraded.Message += "; " + note
 		}
 	}
+	if len(mergeNotes) > 0 && p.spec.Mode != api.ModeOff {
+		slices.Sort(mergeNotes) // c.active is a map
+		note := strings.Join(mergeNotes, "; ")
+		switch {
+		case degraded == nil || degraded.Status == metav1.ConditionFalse:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: ExecPolicyMerged, Message: note}
+		case degraded.Status == metav1.ConditionUnknown:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: ExecPolicyMerged, Message: note + "; " + degraded.Message}
+		default:
+			degraded.Reason, _ = BoundConditionReason(degraded.Reason + "," + ExecPolicyMerged)
+			degraded.Message += "; " + note
+		}
+	}
 	if execRootOK && (execRoot.TaskStrict.Count > 0 || execRoot.WorkStrict.Count > 0) {
 		// A Strict-class binding at its own per-container TASK/WORK limit
 		// refuses (fail closed): the policy stays Ready and reports the full
@@ -600,9 +656,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		degraded.ObservedGeneration, degraded.LastTransitionTime = p.identity.Generation, now
 		status.Conditions = append(status.Conditions, *degraded)
 	}
-	if network != nil || file != nil || len(p.identityStatus.Degraded) > 0 {
+	if network != nil || file != nil || len(mergeDegraded) > 0 {
 		status.Compiled = &api.CompiledStatus{}
-		degraded := append([]api.DegradedRule(nil), p.identityStatus.Degraded...)
+		degraded := slices.Clone(mergeDegraded)
 		for _, section := range []struct {
 			report    *NetworkReport
 			condition string
@@ -724,12 +780,12 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 
 // notReady returns the Ready=False reason and message when a section rule
 // cannot be resolved or enforced, else "".
-func notReady(network, file *NetworkReport, identity string) (string, string) {
+func notReady(network, file *NetworkReport) (string, string) {
 	var reason string
 	var parts []string
 	if network != nil && network.NotReady == "NotEnforceable" {
 		reason = network.NotReady
-		parts = append(parts, "part of an enforce network deny cannot be enforced (a class resolved in part, an unsupported proto, or the listen direction); the rest enforces")
+		parts = append(parts, "part of an enforce network deny cannot be enforced (a class resolved in part or an unsupported proto); the rest enforces")
 	} else if network != nil && network.NotReady != "" {
 		reason = network.NotReady
 		parts = append(parts, "network rule or except entry cannot be resolved; enforcement is kept (an enforce default deny over-blocks)")
@@ -739,12 +795,6 @@ func notReady(network, file *NetworkReport, identity string) (string, string) {
 			reason = file.NotReady
 		}
 		parts = append(parts, "file rule or except entry cannot be resolved or enforced; an unresolved class keeps enforcement, an unenforceable allow runs the defaults of its access kinds in audit, an enforce deny keeps its paths without what cannot be judged (it over-blocks) and drops the globs the gadget cannot express, and an enforce execMap deny is not enforced at all (FileNotEnforced)")
-	}
-	if identity != "" {
-		if reason == "" {
-			reason = identity
-		}
-		parts = append(parts, "identity enforce default deny cannot be enforced (identity has no default of its own) and runs in audit")
 	}
 	if reason == "" {
 		return "", ""
@@ -880,12 +930,36 @@ func appendJoinedErrorTexts(out *[]string, err error) {
 // messageDigits matches the numbers a count-only message change differs in.
 var messageDigits = regexp.MustCompile(`[0-9]+`)
 
+// failOpenWindowsChanged reports fail-open windows that differ from the stored
+// ones, to the second the API keeps. A store with no list says nothing: an API
+// server with an older CRD prunes the list, and that must not make every
+// refresh write. The first window comes with a gate change, which writes.
+func failOpenWindowsChanged(stored, next *api.NodeStatus) bool {
+	if stored.HTTP == nil || len(stored.HTTP.FailOpenWindows) == 0 {
+		return false
+	}
+	var windows []api.HTTPFailOpenWindow
+	if next.HTTP != nil {
+		windows = next.HTTP.FailOpenWindows
+	}
+	return !slices.EqualFunc(stored.HTTP.FailOpenWindows, windows, func(a, b api.HTTPFailOpenWindow) bool {
+		second := func(t *metav1.Time) int64 {
+			if t == nil {
+				return -1
+			}
+			return t.Unix()
+		}
+		return second(&a.OpenedAt) == second(&b.OpenedAt) && second(a.ClosedAt) == second(b.ClosedAt)
+	})
+}
+
 // identityMessageConditions carry installed generations and revisions, not
 // counts: their messages are compared exactly.
 var identityMessageConditions = map[string]bool{"ActiveRevision": true, "AdoptedLastGood": true}
 
 // statusWriteDue reports whether next must replace the stored status: on any
-// change other than lastReported, condition-message numbers and the http bypass list, when the
+// change other than lastReported, condition-message numbers and the http bypass list (fail-open windows: see
+// failOpenWindowsChanged), when the
 // stored report is a heartbeat old, when only message numbers changed and the
 // stored report is StatusCountCoalesce old, or when the stored lastReported is
 // missing or ahead of next (a clock step).
@@ -897,12 +971,16 @@ func statusWriteDue(stored, next *api.NodeStatus) bool {
 	if elapsed < 0 || elapsed >= StatusHeartbeat {
 		return true
 	}
+	if failOpenWindowsChanged(stored, next) {
+		return true
+	}
 	a, b := stored.DeepCopy(), next.DeepCopy()
 	a.LastReported, b.LastReported = metav1.Time{}, metav1.Time{}
-	// Bypass counts ride on the next write: alone they never cause one.
+	// Bypass counts ride on the next write: alone they never cause one. Fail-open
+	// windows are compared above, only once the store holds a list.
 	for _, s := range []*api.NodeStatus{a, b} {
 		if s.HTTP != nil {
-			s.HTTP.Bypass, s.HTTP.BypassDropped = nil, 0
+			s.HTTP.Bypass, s.HTTP.BypassDropped, s.HTTP.FailOpenWindows = nil, 0, nil
 		}
 	}
 	if equality.Semantic.DeepEqual(a, b) {
@@ -1227,10 +1305,12 @@ func execLimitPart(resource string, a ExecLimitAgg) string {
 func execLimitAuditMessage(rep ExecRootReport) string {
 	var parts []string
 	if rep.TaskAudit.Count > 0 {
-		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
+		// The held count first, before the container names, so the message
+		// bound (BoundCondition) never cuts it.
 		if s := execOverLimitPart(rep.TaskAudit); s != "" {
 			parts = append(parts, s)
 		}
+		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
 	}
 	if rep.WorkAudit.Count > 0 {
 		parts = append(parts, execLimitPart("WORK", rep.WorkAudit))
@@ -1238,9 +1318,9 @@ func execLimitAuditMessage(rep ExecRootReport) string {
 	return strings.Join(parts, "; ") + "; new processes and threads run without being checked"
 }
 
-// execOverLimitPart renders the processes still running unchecked on the Audit
-// bindings held past their TASK limit. An unreadable count is "count unknown",
-// never 0; a known 0 adds nothing.
+// execOverLimitPart renders the tasks whose checks could not be verified on the
+// Audit bindings held past their TASK limit (IG counts each thread). An
+// unreadable count is "count unknown", never 0; a known 0 adds nothing.
 func execOverLimitPart(a ExecLimitAgg) string {
 	switch {
 	case a.Held == 0:
@@ -1248,11 +1328,11 @@ func execOverLimitPart(a ExecLimitAgg) string {
 	case a.RunningUnknown == 0 && a.Running == 0:
 		return ""
 	case a.RunningUnknown == 0:
-		return fmt.Sprintf("%d processes running unchecked (started over the limit or by a runtime exec)", a.Running)
+		return fmt.Sprintf("%d tasks still running whose exec checks could not be verified (each thread counts)", a.Running)
 	case a.Running == 0:
-		return "processes running unchecked (count unknown)"
+		return "tasks still running whose exec checks could not be verified (count unknown)"
 	default:
-		return fmt.Sprintf("at least %d processes running unchecked (started over the limit or by a runtime exec; count unknown on %d binding(s))", a.Running, a.RunningUnknown)
+		return fmt.Sprintf("at least %d tasks still running whose exec checks could not be verified (each thread counts; count unknown on %d binding(s))", a.Running, a.RunningUnknown)
 	}
 }
 

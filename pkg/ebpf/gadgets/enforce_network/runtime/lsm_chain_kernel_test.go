@@ -6,6 +6,8 @@
 package runtime
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -33,9 +35,10 @@ func memberOffset(t *testing.T, spec *btf.Spec, typ, member string) int16 {
 	return 0
 }
 
-// attachDenier attaches a BPF LSM program on socket_connect and
-// socket_sendmsg that returns -EACCES for an AF_INET or AF_INET6 socket of a
-// task in cgroup cgid, and 0 otherwise. The gadget denies with -EPERM, so the
+// attachDenier attaches a BPF LSM program on every hook of the gadget
+// (Programs; the first argument of each is the struct socket) that returns
+// -EACCES for an AF_INET or AF_INET6 socket of a task in cgroup cgid, and 0
+// otherwise. The gadget denies with -EPERM, so the
 // errno tells which program decided.
 func attachDenier(t *testing.T, cgid uint64) {
 	t.Helper()
@@ -64,7 +67,7 @@ func attachDenier(t *testing.T, cgid uint64) {
 		asm.Mov.Imm(asm.R0, 0).WithSymbol("allow"),
 		asm.Return(),
 	}
-	for _, hook := range []string{"socket_connect", "socket_sendmsg"} {
+	for _, hook := range slices.Sorted(maps.Values(Programs)) {
 		prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{Name: "net_test_deny", Type: ebpf.LSM,
 			AttachType: ebpf.AttachLSMMac, AttachTo: hook, Instructions: insns, License: "GPL"})
 		if err != nil {
@@ -85,6 +88,7 @@ func attachDenier(t *testing.T, cgid uint64) {
 func TestEarlierBPFLSMDenyHolds(t *testing.T) {
 	f := newKernelFixture(t)
 	compiled := matrixPolicy(t)
+	listen := listenPolicy(t)
 	for _, denierFirst := range []bool{true, false} {
 		name := "denier runs after the gadget"
 		if denierFirst {
@@ -117,6 +121,51 @@ func TestEarlierBPFLSMDenyHolds(t *testing.T) {
 			}
 			f.expect(t, f.id, "tcp4", "192.0.2.1", 80, want)
 			f.expect(t, f.id, "udp4-sendto", "192.0.2.1", 53, want)
+		})
+	}
+	// The same for bind, listen and accept, on the listen policy (slot 0
+	// denies serving outside loopback in enforce mode).
+	for _, denierFirst := range []bool{true, false} {
+		name := "listen: denier runs after the gadget"
+		if denierFirst {
+			name = "listen: denier runs before the gadget"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Made before the denier and the binding: only the accept is
+			// judged under them.
+			accept := f.acceptLater(t, f.id, "0.0.0.0", 18091)
+			acceptLoopback := f.acceptLater(t, f.id, "127.0.0.1", 18092)
+			if !denierFirst {
+				attachDenier(t, f.container.CgroupID)
+			}
+			if err := f.start(t, listen); err != nil {
+				t.Fatal(err)
+			}
+			if denierFirst {
+				attachDenier(t, f.container.CgroupID)
+			}
+			if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 0}); err != nil {
+				t.Fatal(err)
+			}
+			defer f.bindings.Unbind(f.container)
+			// Allowed by the gadget: the denier decides.
+			f.expect(t, f.id, "tcp4-listen", "127.0.0.1", 18090, "EACCES")
+			f.expect(t, f.id, "udp4-bind", "127.0.0.1", 5353, "EACCES")
+			if got := acceptLoopback(); got != "EACCES" {
+				t.Errorf("accept on loopback = %s, want EACCES", got)
+			}
+			// Denied by both programs: the program that runs first decides.
+			want := "EACCES"
+			if !denierFirst {
+				want = "EPERM"
+			}
+			// A listen without a bind reaches socket_listen directly.
+			f.expect(t, f.id, "tcp4-listen-unbound", "0.0.0.0", 0, want)
+			f.expect(t, f.id, "tcp4-bind", "0.0.0.0", 18090, want)
+			f.expect(t, f.id, "udp4-bind", "0.0.0.0", 5353, want)
+			if got := accept(); got != want {
+				t.Errorf("accept on 0.0.0.0 = %s, want %s", got, want)
+			}
 		})
 	}
 }

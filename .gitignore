@@ -8,3 +8,4 @@ __pycache__
 tracers.tar
 .omc
 core
+/.kernel-tests

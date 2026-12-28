@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
@@ -437,6 +440,43 @@ func positiveSelector(s string) bool {
 	return false
 }
 
+// envOnlyKeys are the options without a default. viper does not know them when the
+// file omits them, and Unmarshal then skips their environment variable.
+var envOnlyKeys = []string{
+	"applicationProfileServiceEnabled",
+	"dBpf",
+	"dCapSys",
+	"dDns",
+	"dExec",
+	"dExit",
+	"dFork",
+	"dHardlink",
+	"dHttp",
+	"dIouring",
+	"dKmod",
+	"dNetwork",
+	"dOpen",
+	"dPtrace",
+	"dRandomx",
+	"dSeccomp",
+	"dSsh",
+	"dSymlink",
+	"dTop",
+	"dUnshare",
+	"excludeJsonPaths",
+	"excludeNamespaces",
+	"httpDetectionEnabled",
+	"includeNamespaces",
+	"malwareDetectionEnabled",
+	"networkServiceEnabled",
+	"nodeProfileServiceEnabled",
+	"prometheusExporterEnabled",
+	"runtimeDetectionEnabled",
+	"sbomGenerationEnabled",
+	"seccompServiceEnabled",
+	"storageRPCBudget",
+}
+
 // LoadConfig reads configuration from file or environment variables.
 func LoadConfig(path string) (Config, error) {
 	return LoadConfigOptional(path, true)
@@ -615,6 +655,11 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("hostSensorExcludedSensors", []string{})
 
 	viper.AutomaticEnv()
+	for _, key := range envOnlyKeys {
+		if err := viper.BindEnv(key); err != nil {
+			return Config{}, fmt.Errorf("binding %s to the environment: %w", key, err)
+		}
+	}
 
 	if err := viper.ReadInConfig(); err != nil {
 		var notFound viper.ConfigFileNotFoundError
@@ -630,6 +675,13 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	var config Config
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
+	}
+	config.normalizeLists()
+	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
+
+	// The default above only applies when the key is absent, not when it is set to "".
+	if httpExporter := config.Exporters.HTTPExporterConfig; httpExporter != nil && httpExporter.Method == "" {
+		httpExporter.Method = exporterconfig.DefaultMethod
 	}
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
@@ -710,6 +762,87 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// normalizeLists removes the spaces that stay around the entries of a comma-separated list.
+// The entries are compared exactly, so " monitoring" would match no namespace.
+func (c *Config) normalizeLists() {
+	blank := func(name string) bool { return strings.TrimSpace(name) == "" }
+	for _, list := range [][]string{c.ExcludeJsonPaths, c.ExcludeNamespaces, c.IncludeNamespaces} {
+		for i := range list {
+			// a blank entry stays as it is: "" would match the objects that have no namespace
+			if !blank(list[i]) {
+				list[i] = strings.TrimSpace(list[i])
+			}
+		}
+	}
+	// An include list without any name still includes no namespace. Without the list, all would be monitored.
+	if len(c.IncludeNamespaces) > 0 && !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return !blank(name) }) {
+		logger.L().Warning("includeNamespaces has only blank entries, so it matches no named namespace")
+	}
+	for _, name := range slices.Concat(c.ExcludeNamespaces, c.IncludeNamespaces) {
+		if errs := validation.IsDNS1123Label(name); !blank(name) && len(errs) != 0 {
+			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
+		}
+	}
+}
+
+// restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
+// in the config file. Viper lowercases map keys, but Kubernetes label keys are
+// case-sensitive, so a key with an uppercase letter would match no pod.
+// It only does so when the file has excludeLabels as one object. Viper merges the
+// other forms by its own rules, so they stay as Viper decoded them.
+func (c *Config) restoreExcludeLabelKeys(path string) {
+	if len(c.ExcludeLabels) == 0 || path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var file map[string]any
+	if err := json.Unmarshal(data, &file); err != nil {
+		return
+	}
+	var written map[string]any
+	for setting, value := range file {
+		name, _, _ := strings.Cut(setting, "::")
+		if !strings.EqualFold(name, "excludeLabels") {
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok || name != setting || written != nil {
+			return
+		}
+		written = object
+	}
+	spellings := map[string]int{}
+	for key := range written {
+		spellings[strings.ToLower(key)]++
+	}
+	labels := maps.Clone(c.ExcludeLabels)
+	for key := range written {
+		delete(labels, strings.ToLower(key))
+	}
+	for key, value := range written {
+		values, ok := c.ExcludeLabels[strings.ToLower(key)]
+		if !ok {
+			continue
+		}
+		if spellings[strings.ToLower(key)] > 1 {
+			// Viper keeps one value for keys that differ only in case, so read each
+			// one on its own. An environment variable still wins over the file.
+			v := viper.NewWithOptions(viper.KeyDelimiter("::"))
+			v.AutomaticEnv()
+			v.SetDefault("excludeLabels::"+key, value)
+			values = nil
+			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+				return
+			}
+		}
+		labels[key] = values
+	}
+	c.ExcludeLabels = labels
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {

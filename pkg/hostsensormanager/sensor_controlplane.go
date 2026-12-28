@@ -13,11 +13,12 @@ const (
 	controllerManagerExe = "/kube-controller-manager"
 	schedulerExe         = "/kube-scheduler"
 	etcdExe              = "/etcd"
-	auditPolicyFileArg   = "--audit-policy-file"
 
 	apiServerSpecsPath         = "/etc/kubernetes/manifests/kube-apiserver.yaml"
 	controllerManagerSpecsPath = "/etc/kubernetes/manifests/kube-controller-manager.yaml"
+	controllerManagerConfPath  = "/etc/kubernetes/controller-manager.conf"
 	schedulerSpecsPath         = "/etc/kubernetes/manifests/kube-scheduler.yaml"
+	schedulerConfPath          = "/etc/kubernetes/scheduler.conf"
 	etcdConfigPath             = "/etc/kubernetes/manifests/etcd.yaml"
 	adminConfigPath            = "/etc/kubernetes/admin.conf"
 	pkiDir                     = "/etc/kubernetes/pki"
@@ -55,25 +56,28 @@ func (s *ControlPlaneInfoSensor) Sense() (any, error) {
 	// API Server
 	if proc, err := LocateProcessByExecSuffix(apiServerExe); err == nil {
 		ret.APIServerInfo = &ApiServerInfo{
-			CmdLine:         proc.RawCmd(),
-			SpecsFile:       makeHostFileInfoVerbose(ctx, apiServerSpecsPath, false),
-			AuditPolicyFile: makeContaineredFileInfoVerbose(ctx, proc, auditPolicyFileArg, false),
+			CmdLine:                      proc.RawCmd(),
+			SpecsFile:                    makeHostFileInfoVerbose(ctx, apiServerSpecsPath, false),
+			AuditPolicyFile:              apiServerFile(ctx, proc, auditPolicyFileArg, auditPolicyContent),
+			EncryptionProviderConfigFile: apiServerFile(ctx, proc, encryptionProviderConfigArg, encryptionConfigContent),
 		}
 	}
 
 	// Controller Manager
 	if proc, err := LocateProcessByExecSuffix(controllerManagerExe); err == nil {
 		ret.ControllerManagerInfo = &ProcessInfo{
-			CmdLine:   proc.RawCmd(),
-			SpecsFile: makeHostFileInfoVerbose(ctx, controllerManagerSpecsPath, false),
+			CmdLine:    proc.RawCmd(),
+			SpecsFile:  makeHostFileInfoVerbose(ctx, controllerManagerSpecsPath, false),
+			ConfigFile: makeHostFileInfoVerbose(ctx, controllerManagerConfPath, false),
 		}
 	}
 
 	// Scheduler
 	if proc, err := LocateProcessByExecSuffix(schedulerExe); err == nil {
 		ret.SchedulerInfo = &ProcessInfo{
-			CmdLine:   proc.RawCmd(),
-			SpecsFile: makeHostFileInfoVerbose(ctx, schedulerSpecsPath, false),
+			CmdLine:    proc.RawCmd(),
+			SpecsFile:  makeHostFileInfoVerbose(ctx, schedulerSpecsPath, false),
+			ConfigFile: makeHostFileInfoVerbose(ctx, schedulerConfPath, false),
 		}
 	}
 

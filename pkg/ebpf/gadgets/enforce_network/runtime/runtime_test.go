@@ -63,7 +63,8 @@ func compiled(t *testing.T) netpolicy.Compiled {
 
 func TestPublicationWritesOneSlotByStorage(t *testing.T) {
 	deny := netpolicy.Document{Version: 1, Policy: netpolicy.Policy{Mode: "enforce", Egress: netpolicy.Section{Default: "allow",
-		Rules: []netpolicy.Rule{{Name: "r", Action: "deny", CIDRs: []string{"192.0.2.0/24"}}}}}}
+		Rules: []netpolicy.Rule{{Name: "r", Action: "deny", CIDRs: []string{"192.0.2.0/24"}}}},
+		Listen: netpolicy.Section{Default: "deny", Rules: []netpolicy.Rule{{Name: "l", Action: "allow", CIDRs: []string{"127.0.0.0/8"}}}}}}
 	audit := deny
 	audit.Policy.Mode = "audit"
 	c, err := netpolicy.CompileSlots([][]netpolicy.Document{{audit}, {deny}}, 5)
@@ -91,10 +92,19 @@ func TestPublicationWritesOneSlotByStorage(t *testing.T) {
 	if (*log)[len(*log)-1] != "slots" {
 		t.Fatalf("the slot header must be written last: %v", *log)
 	}
+	listen := 0
 	for k := range prefixes.data {
-		if k.(netpolicy.PrefixKey).Slot != 3 {
+		slot := k.(netpolicy.PrefixKey).Slot
+		if slot&^netpolicy.KeyListen != 3 {
 			t.Fatalf("a prefix is not keyed by the storage index: %+v", k)
 		}
+		if slot&netpolicy.KeyListen != 0 {
+			listen++
+		}
+	}
+	// The listen rule keeps its direction bit at the storage index.
+	if listen != 1 || len(prefixes.data) != 2 {
+		t.Fatalf("prefixes %+v, want one egress and one listen", prefixes.data)
 	}
 	if err := pub.Write(maps, 3); err == nil {
 		t.Fatal("a storage index that holds lists must not be written again")
@@ -126,10 +136,15 @@ func TestValidateConfig(t *testing.T) {
 	if err := validateConfig(Config{Policy: compiled(t)}); err != nil {
 		t.Fatal(err)
 	}
+	c := compiled(t)
+	c.Prefixes[0].Key.Slot |= netpolicy.KeyListen
+	if err := validateConfig(Config{Policy: c}); err != nil {
+		t.Fatalf("a listen prefix of slot 0 is valid: %v", err)
+	}
 	if err := validateConfig(Config{Policy: netpolicy.Compiled{Generation: 1}}); err != nil {
 		t.Fatalf("an instance with no slot is valid: %v", err)
 	}
-	c := compiled(t)
+	c = compiled(t)
 	c.Generation = 9
 	if err := validateConfig(Config{Policy: c}); err == nil {
 		t.Fatal("generation mismatch must fail")

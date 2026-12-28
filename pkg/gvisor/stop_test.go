@@ -50,7 +50,8 @@ func exitFrameBytes(message uint16, id string, thread, group int32, groupStart i
 }
 
 func TestStartRetainsInitialTaskKey(t *testing.T) {
-	start, ok, err := decodeStartFrame(keyedStartFrame("c1", 2, 555, "canary"), time.Now(), func(string) bool { return true })
+	// A fixed time: ObservedAt is encoded, and a wall-clock time can contain "555".
+	start, ok, err := decodeStartFrame(keyedStartFrame("c1", 2, 555, "canary"), time.Unix(1, 0), func(string) bool { return true })
 	if err != nil || !ok || start.key != (taskKey{group: 2, groupStart: 555}) {
 		t.Fatalf("start key: %+v ok=%t err=%v", start.key, ok, err)
 	}

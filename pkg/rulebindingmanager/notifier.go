@@ -14,6 +14,17 @@ const (
 type RuleBindingNotify struct {
 	Pod    corev1.Pod
 	Action Actions
+	// StillBound checks a queued removal against the producer's latest
+	// decision. Synchronous producers can leave it nil.
+	StillBound func() bool `json:"-"`
+	// RemoveIfUnbound serializes the final removal with binding changes.
+	// It returns false if the removal was deferred. The callback must
+	// not call back into the binding cache.
+	RemoveIfUnbound func(podID string, remove func()) bool `json:"-"`
+	// HasBinding reports whether a rule binding is known to select the pod.
+	// It never waits for an evaluation in progress. False also means that
+	// the producer does not know yet.
+	HasBinding func(podID string) bool `json:"-"`
 }
 
 func NewRuleBindingNotifierImpl(action Actions, pod corev1.Pod) RuleBindingNotify {

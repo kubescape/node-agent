@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -102,6 +103,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 		// class while its rule count changes (a profile regeneration is an
 		// in-place edit, never a hold or a withdrawal).
 		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule(copy))
+		result.execPlaceholder = true
 	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
@@ -212,9 +214,23 @@ func validateShape(spec api.PolicySpec) error {
 
 // sourcePlaceholderRule is the one rule of a sources policy without an exec
 // section whose profiles resolve no exec rule. Such a policy has no default
-// action (no decision for an exec no rule matches), and the rule allows a
-// path nothing runs, so it changes no decision. Each call builds a new path
-// slice: the compiled policy owns it, and later steps write it in place.
+// action (no decision for an exec no rule matches), and the rule never
+// matches, so it changes no decision:
+//   - sourcePlaceholderPath ends in '/': the target path fact is built from
+//     the exec file's dentry names and never ends in '/', so the target
+//     conjunct is false whenever the path is known. This is what keeps a known
+//     path from matching on both evaluators.
+//   - sourcePlaceholderContainer is not a Kubernetes container name (a
+//     DNS-1123 label has no '/' or '.'). The actor.container conjunct is
+//     then known false for every exec, so the rule is known false also when
+//     the target path is UNKNOWN (a deleted file, past 255 bytes, outside
+//     the container root; Kleene AND). This holds in IG's reference
+//     evaluator and on the shared product (IG #112 on; before it, the
+//     product left every container conjunct UNKNOWN, and a Strict route
+//     blocked such an exec as an operational error).
+//
+// Each call builds new slices: the compiled policy owns them, and later
+// steps write them in place.
 // Rule names are unique across the policy and any name can be authored, so
 // it takes the first of source-none, source-none-1, ... that no authored
 // rule of spec's other sections has.
@@ -250,9 +266,27 @@ func sourcePlaceholderRule(spec api.PolicySpec) api.ExecRule {
 		name = fmt.Sprintf("%s-%d", sourcePlaceholderName, i)
 	}
 	return api.ExecRule{
-		Rule:   api.Rule{Name: name, Action: api.ActionAllow},
-		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
+		Rule:   api.Rule{Name: name, Action: api.ActionAllow, Actor: &api.Actor{Container: []string{sourcePlaceholderContainer}}},
+		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{sourcePlaceholderPath}}},
 	}
 }
 
-const sourcePlaceholderName = "source-none"
+const (
+	sourcePlaceholderName      = "source-none"
+	sourcePlaceholderPath      = "/.kubescape-no-source-exec/"
+	sourcePlaceholderContainer = "kubescape.io/no-source-exec"
+)
+
+// ExecPlaceholder reports whether rule name is Compile's placeholder rule of
+// p (sourcePlaceholderRule): Compile generated it (an imported rule of the
+// same path is a real rule), p has no exec default, and the placeholder is
+// its only exec rule. On its own it changes no decision (p
+// has no default); next to another policy's default deny it would be an
+// allow that policy does not have, so a merge leaves it out.
+func (p CompiledPolicy) ExecPlaceholder(name string) bool {
+	if !p.execPlaceholder || p.Exec.Default != "" || len(p.Exec.Rules) != 1 {
+		return false
+	}
+	r := p.Exec.Rules[0]
+	return r.Name == name && r.Action == api.ActionAllow && slices.Equal(r.Target.Path, []string{sourcePlaceholderPath})
+}
