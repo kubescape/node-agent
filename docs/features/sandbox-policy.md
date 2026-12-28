@@ -3597,6 +3597,17 @@ in the gate's last error: after a refused `Configure` or `Synchronize`, the
 connection close that follows (for example "ttrpc: server closed") does not
 replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
+Observed example (the real-runtime run below, before its harness reported
+pod status): after a node-agent restart, a Strict pod that was already
+running, with privilege and exec sections, and whose API status was not
+Running yet, was not bound by the restarted agent's refresh ("not yet
+correlated with a running node pod"). Every `Synchronize` then failed on it
+with "privilege pod rc/slot-sg1: the pod cgroup's entry does not protect it
+as its plan asks, and a pending mark never replaces it", and the gate did
+not register for the 90 s the run waited. That pod holds registration, and
+with `required_plugins` every container create on the node, until the
+kubelet reports it Running and a refresh binds it.
+
 **A refused pod with no container does not block registration (FU-N4-1).**
 containerd's `required_plugins` check guards container creates only, not pod
 sandboxes. While the plugin is away (a node-agent restart, for example),
