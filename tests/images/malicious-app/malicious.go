@@ -201,18 +201,35 @@ func runAllMaliciousBehaviors() error {
 		}
 	}
 
-	// Trigger crypto mining (R1007)
-	// Do a TCP connect to stratum+tcp://xmr.pool.minergate.com:45700
-	fmt.Println("Connecting to stratum+tcp://xmr.pool.minergate.com:45700...")
-	conn, err := net.Dial("tcp", "xmr.pool.minergate.com:45700")
-	if err != nil {
-		fmt.Printf("Failed to connect to stratum+tcp://xmr.pool.minergate.com:45700: %v\n", err)
-	} else {
-		// Close the connection
-		conn.Close()
-	}
+	// Trigger crypto mining domain and port communication (R1008, R1009)
+	connectToMiningPool()
 
 	return nil
+}
+
+// miningPools are stratum endpoints of public mining pools. Each domain is in
+// the list of rule R1008 and each port is in the list of rule R1009. There is
+// more than one, because the test must not depend on a single pool: a pool
+// that has no DNS answer gives no DNS event and no connection.
+var miningPools = []string{
+	"pool.supportxmr.com:3333",
+	"xmr.nanopool.org:3333",
+	"moneroocean.stream:3333",
+}
+
+// connectToMiningPool does a DNS lookup and a TCP connect to the pools in
+// order, and stops at the first pool that accepts the connection.
+func connectToMiningPool() {
+	for _, pool := range miningPools {
+		fmt.Printf("Connecting to stratum+tcp://%s...\n", pool)
+		conn, err := net.DialTimeout("tcp", pool, 10*time.Second)
+		if err != nil {
+			fmt.Printf("Failed to connect to stratum+tcp://%s: %v\n", pool, err)
+			continue
+		}
+		conn.Close()
+		return
+	}
 }
 
 // downloadFile downloads a file from the specified URL and saves it to the given filepath.
