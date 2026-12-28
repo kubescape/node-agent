@@ -328,19 +328,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 	var binding *podWorkloadBinding
 	namespace := enrichedEvent.Event.GetNamespace()
 	pod := enrichedEvent.Event.GetPod()
-	var image, containerName, alertContainerName string
-	if enrichable, ok := enrichedEvent.Event.(utils.EnrichEvent); ok {
-		image = enrichable.GetContainerImage()
-		containerName = enrichable.GetContainer()
-		alertContainerName = containerName
-		if alertContainerName == "" {
-			alertContainerName = enrichable.GetEcsContainerName()
-		}
-	}
-	alertLabels := metricsmanager.AlertLabels{
-		Namespace: namespace,
-		Container: alertContainerName,
-	}
+	alertLabels := metricsmanager.AlertLabelsFromEvent(enrichedEvent.Event)
 
 	// Determine workload ID based on the context type
 	isK8sContext := enrichedEvent.SourceContext == nil || enrichedEvent.SourceContext.Context() == contextdetection.Kubernetes
@@ -497,6 +485,11 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			}
 			rm.alertLogDedupMu.Unlock()
 			if !alreadySeen {
+				var image, containerName string
+				if enrichable, ok := enrichedEvent.Event.(utils.EnrichEvent); ok {
+					image = enrichable.GetContainerImage()
+					containerName = enrichable.GetContainer()
+				}
 				alertCtx, alertSpan := otelsetup.Tracer().Start(rm.ctx, "rule.alert",
 					trace.WithAttributes(
 						attribute.String("rule.id", rule.ID),

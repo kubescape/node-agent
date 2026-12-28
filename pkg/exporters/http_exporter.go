@@ -146,7 +146,7 @@ func (e *HTTPExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	if admitted, notify := e.admitAlert(); !admitted {
 		k8s := failedRule.GetRuntimeAlertK8sDetails()
 		e.metrics.ReportAlertSuppressed(failedRule.GetRuleId(), "rate_limit",
-			metricsmanager.AlertLabelsFromK8s(k8s.Namespace, k8s.PodNamespace, k8s.ContainerName))
+			metricsmanager.AlertLabelsFromDetails(k8s.Namespace, k8s.PodNamespace, k8s.ContainerName, failedRule.GetTriggerEvent()))
 		if notify {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.config.TimeoutSeconds)*time.Second)
 			defer cancel()
@@ -197,7 +197,7 @@ func (e *HTTPExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResu
 	if admitted, notify := e.admitAlert(); !admitted {
 		k8s := malwareResult.GetRuntimeAlertK8sDetails()
 		e.metrics.ReportAlertSuppressed(malwareRuleID, "rate_limit",
-			metricsmanager.AlertLabelsFromK8s(k8s.Namespace, k8s.PodNamespace, k8s.ContainerName))
+			metricsmanager.AlertLabelsFromDetails(k8s.Namespace, k8s.PodNamespace, k8s.ContainerName, malwareResult.GetTriggerEvent()))
 		if notify {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.config.TimeoutSeconds)*time.Second)
 			defer cancel()

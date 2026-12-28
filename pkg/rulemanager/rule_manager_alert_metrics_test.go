@@ -3,7 +3,6 @@ package rulemanager
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -78,7 +77,7 @@ func TestReportEnrichedEventForwardsAlertLabels(t *testing.T) {
 	t.Run("kubernetes alert and cooldown suppression include namespace and container", func(t *testing.T) {
 		metrics := &recordingAlertMetrics{}
 		rm := newRM([]typesv1.Rule{execRule}, rulecooldown.RuleCooldownConfig{
-			CooldownDuration:   time.Minute,
+			CooldownDuration:   0,
 			CooldownAfterCount: 1,
 			OnProfileFailure:   true,
 			MaxSize:            16,

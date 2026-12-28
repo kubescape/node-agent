@@ -31,11 +31,40 @@ type AlertLabels struct {
 	Container string
 }
 
-// AlertLabelsFromK8s builds AlertLabels from Kubernetes/workload metadata,
-// falling back to podNamespace when namespace is empty.
-func AlertLabelsFromK8s(namespace, podNamespace, containerName string) AlertLabels {
+// AlertLabelsFromEvent extracts workload identity labels from a trigger event,
+// falling back to ECS container metadata when Kubernetes container name is empty.
+func AlertLabelsFromEvent(event utils.K8sEvent) AlertLabels {
+	if event == nil {
+		return AlertLabels{}
+	}
+	var container string
+	if enrichable, ok := event.(utils.EnrichEvent); ok {
+		container = enrichable.GetContainer()
+		if container == "" {
+			container = enrichable.GetEcsContainerName()
+		}
+	}
+	return AlertLabels{
+		Namespace: event.GetNamespace(),
+		Container: container,
+	}
+}
+
+// AlertLabelsFromDetails builds AlertLabels from Kubernetes/workload metadata,
+// falling back to podNamespace and optional trigger event metadata (including ECS
+// container name) when K8s fields are empty.
+func AlertLabelsFromDetails(namespace, podNamespace, containerName string, trigger utils.K8sEvent) AlertLabels {
 	if namespace == "" {
 		namespace = podNamespace
+	}
+	if trigger != nil {
+		evLabels := AlertLabelsFromEvent(trigger)
+		if namespace == "" {
+			namespace = evLabels.Namespace
+		}
+		if containerName == "" {
+			containerName = evLabels.Container
+		}
 	}
 	return AlertLabels{
 		Namespace: namespace,

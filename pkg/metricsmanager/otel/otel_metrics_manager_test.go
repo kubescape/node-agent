@@ -281,14 +281,28 @@ func TestAlertMetricLabels(t *testing.T) {
 }
 
 func TestAlertMetricLabelsBoundedCacheAndConcurrency(t *testing.T) {
-	t.Run("wrapper LRU cache stays bounded", func(t *testing.T) {
-		_ = setupTestMeterProvider(t)
+	t.Run("wrapper LRU cache stays bounded and high-cardinality points retain full attributes", func(t *testing.T) {
+		previousProvider := otel.GetMeterProvider()
+		reader := sdkmetric.NewManualReader()
+		const sdkLimit = 10000
+		provider := sdkmetric.NewMeterProvider(
+			sdkmetric.WithReader(reader),
+			sdkmetric.WithCardinalityLimit(sdkLimit),
+		)
+		otel.SetMeterProvider(provider)
+		t.Cleanup(func() {
+			assert.NoError(t, provider.Shutdown(context.Background()))
+			otel.SetMeterProvider(previousProvider)
+		})
+
 		m := NewOTELMetricsManager("", "", false, WithAlertMetricLabels([]string{
 			metricsmanager.AlertMetricLabelTargetNamespace,
 			metricsmanager.AlertMetricLabelTargetContainer,
 		}))
 
-		// Exceed alertTargetCacheSize to verify the wrapper attribute caches stay bounded.
+		// Exceed both the 2,000 OTEL SDK default and alertTargetCacheSize (4,096)
+		// to verify wrapper LRU eviction stays bounded while exported points
+		// keep rule_id, reason, target_namespace, and target_container intact.
 		totalUnique := alertTargetCacheSize + 150
 		for i := range totalUnique {
 			lbls := metricsmanager.AlertLabels{
@@ -300,6 +314,40 @@ func TestAlertMetricLabelsBoundedCacheAndConcurrency(t *testing.T) {
 		}
 		assert.Equal(t, alertTargetCacheSize, m.alertTargetCache.Len())
 		assert.Equal(t, alertTargetCacheSize, m.suppressedTargetCache.Len())
+
+		// Re-report an evicted key to prove LRU eviction does not drop or corrupt attribution.
+		m.ReportRuleAlert("R1001", metricsmanager.AlertLabels{Namespace: "ns", Container: "ctr-0"})
+		m.ReportAlertSuppressed("R1001", "cooldown", metricsmanager.AlertLabels{Namespace: "ns", Container: "ctr-0"})
+
+		assertAttributedHighCard := func(points []metricdata.DataPoint[int64], wantReason bool) {
+			require.Len(t, points, totalUnique)
+			seen := make(map[string]int64, totalUnique)
+			for _, pt := range points {
+				_, hasOverflow := pt.Attributes.Value("otel.metric.overflow")
+				require.False(t, hasOverflow, "must not spill into otel.metric.overflow under configured limit")
+
+				ruleID, ok := pt.Attributes.Value("rule_id")
+				require.True(t, ok)
+				assert.Equal(t, "R1001", ruleID.AsString())
+				if wantReason {
+					reason, ok := pt.Attributes.Value("reason")
+					require.True(t, ok)
+					assert.Equal(t, "cooldown", reason.AsString())
+				}
+				ns, ok := pt.Attributes.Value("target_namespace")
+				require.True(t, ok)
+				assert.Equal(t, "ns", ns.AsString())
+				ctr, ok := pt.Attributes.Value("target_container")
+				require.True(t, ok)
+				seen[ctr.AsString()] = pt.Value
+			}
+			require.Len(t, seen, totalUnique)
+			assert.Equal(t, int64(2), seen["ctr-0"])
+			assert.Equal(t, int64(1), seen[fmt.Sprintf("ctr-%d", totalUnique-1)])
+		}
+
+		assertAttributedHighCard(collectMetricPoints(t, reader, "node_agent.alert.total"), false)
+		assertAttributedHighCard(collectMetricPoints(t, reader, "node_agent.alert.suppressed.total"), true)
 	})
 
 	t.Run("concurrent increments preserve exact counts", func(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
+	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -117,6 +118,13 @@ func (m *recordingRateLimitMetrics) ReportAlertSuppressed(ruleID, reason string,
 	}{ruleID: ruleID, reason: reason, labels: labels})
 }
 
+type ecsRateLimitEvent struct {
+	utils.StructEvent
+	ecsContainer string
+}
+
+func (e *ecsRateLimitEvent) GetEcsContainerName() string { return e.ecsContainer }
+
 func TestRateLimitForwardsAlertMetricLabels(t *testing.T) {
 	rec := &recordingRateLimitMetrics{}
 	e, err := NewHTTPExporter(HTTPExporterConfig{
@@ -140,19 +148,34 @@ func TestRateLimitForwardsAlertMetricLabels(t *testing.T) {
 			ContainerName: "checkout",
 		},
 	})
+	e.SendRuleAlert(&types.GenericRuleFailure{
+		RuleID:       "R1002",
+		TriggerEvent: &ecsRateLimitEvent{ecsContainer: "ecs-rule-worker"},
+	})
 	e.SendMalwareAlert(&mmtypes.GenericMalwareResult{
 		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
 			Namespace:     "security",
 			ContainerName: "scanner",
 		},
 	})
+	e.SendMalwareAlert(&mmtypes.GenericMalwareResult{
+		TriggerEvent: &ecsRateLimitEvent{ecsContainer: "ecs-malware-worker"},
+	})
 
-	require.Len(t, rec.suppressed, 2)
+	require.Len(t, rec.suppressed, 4)
 	assert.Equal(t, "R1001", rec.suppressed[0].ruleID)
 	assert.Equal(t, "rate_limit", rec.suppressed[0].reason)
 	assert.Equal(t, metricsmanager.AlertLabels{Namespace: "payments", Container: "checkout"}, rec.suppressed[0].labels)
 
-	assert.Equal(t, malwareRuleID, rec.suppressed[1].ruleID)
+	assert.Equal(t, "R1002", rec.suppressed[1].ruleID)
 	assert.Equal(t, "rate_limit", rec.suppressed[1].reason)
-	assert.Equal(t, metricsmanager.AlertLabels{Namespace: "security", Container: "scanner"}, rec.suppressed[1].labels)
+	assert.Equal(t, metricsmanager.AlertLabels{Container: "ecs-rule-worker"}, rec.suppressed[1].labels)
+
+	assert.Equal(t, malwareRuleID, rec.suppressed[2].ruleID)
+	assert.Equal(t, "rate_limit", rec.suppressed[2].reason)
+	assert.Equal(t, metricsmanager.AlertLabels{Namespace: "security", Container: "scanner"}, rec.suppressed[2].labels)
+
+	assert.Equal(t, malwareRuleID, rec.suppressed[3].ruleID)
+	assert.Equal(t, "rate_limit", rec.suppressed[3].reason)
+	assert.Equal(t, metricsmanager.AlertLabels{Container: "ecs-malware-worker"}, rec.suppressed[3].labels)
 }

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -34,6 +35,28 @@ import (
 // ProviderConfig is a type alias for the shared config so callers in this
 // module need not import go-logger/otelsetup directly.
 type ProviderConfig = gotelsetup.ProviderConfig
+
+// DefaultAlertMetricCardinalityLimit raises the Prometheus MeterProvider's
+// per-instrument series limit when opt-in alertMetricLabels are enabled so
+// workload-labeled alert counters retain attribution beyond the OTEL SDK's
+// 2,000-series default while remaining explicitly bounded. Operators can override
+// this budget with OTEL_GO_X_CARDINALITY_LIMIT.
+const DefaultAlertMetricCardinalityLimit = 10000
+
+type providerOptions struct {
+	metricCardinalityLimit int
+}
+
+// ProviderOption configures optional behavior on InitProviders.
+type ProviderOption func(*providerOptions)
+
+// WithMetricCardinalityLimit configures the per-instrument cardinality limit on
+// the Prometheus MeterProvider when OTEL_GO_X_CARDINALITY_LIMIT is not set.
+func WithMetricCardinalityLimit(limit int) ProviderOption {
+	return func(o *providerOptions) {
+		o.metricCardinalityLimit = limit
+	}
+}
 
 // SlowEvalThreshold returns the threshold above which rule evaluations should
 // emit a trace span. It forwards to otelapi.SlowEvalThreshold.
@@ -76,7 +99,14 @@ func NewProfileLifecycleTracker() *ProfileLifecycleTracker {
 // and resolves the node-agent-specific slow-evaluation threshold.
 // When OTEL_METRICS_EXPORTER=prometheus, a Prometheus scrape endpoint is
 // started on :8080/metrics in addition to (or instead of) OTLP metric export.
-func InitProviders(ctx context.Context, cfg ProviderConfig) (shutdown func(context.Context) error, err error) {
+func InitProviders(ctx context.Context, cfg ProviderConfig, opts ...ProviderOption) (shutdown func(context.Context) error, err error) {
+	var pOpts providerOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&pOpts)
+		}
+	}
+
 	thresholdMs := int64(5)
 	if v := os.Getenv("OTEL_SLOW_EVAL_THRESHOLD_MS"); v != "" {
 		if parsed, perr := strconv.ParseInt(v, 10, 64); perr == nil && parsed > 0 {
@@ -95,7 +125,7 @@ func InitProviders(ctx context.Context, cfg ProviderConfig) (shutdown func(conte
 	// OTEL_METRICS_EXPORTER=prometheus is set, the OTLP metric exporter that
 	// go-logger may have configured is replaced by the prometheus reader.
 	if os.Getenv("OTEL_METRICS_EXPORTER") == "prometheus" {
-		promShutdown, perr := initPrometheusMeterProvider(cfg)
+		promShutdown, perr := initPrometheusMeterProvider(cfg, pOpts)
 		if perr != nil {
 			// Soft-fail: port conflict (e.g. sidecar process when main agent owns :8080)
 			// or other listener issue. Traces and logs from baseShutdown are preserved;
@@ -114,7 +144,7 @@ func InitProviders(ctx context.Context, cfg ProviderConfig) (shutdown func(conte
 // initPrometheusMeterProvider creates a prometheus.Exporter-backed MeterProvider,
 // registers it as the global provider, and starts an HTTP server on :8080/metrics.
 // Returns a shutdown func that stops the HTTP server and flushes the provider.
-func initPrometheusMeterProvider(cfg ProviderConfig) (func(context.Context) error, error) {
+func initPrometheusMeterProvider(cfg ProviderConfig, opts providerOptions) (func(context.Context) error, error) {
 	res, err := resource.Merge(resource.Default(), resource.NewSchemaless(
 		semconv.ServiceName(cfg.ServiceName),
 		semconv.ServiceVersion(cfg.ServiceVersion),
@@ -140,10 +170,7 @@ func initPrometheusMeterProvider(cfg ProviderConfig) (func(context.Context) erro
 		return nil, err
 	}
 
-	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(promExp),
-		sdkmetric.WithResource(res),
-	)
+	mp := newPrometheusMeterProvider(res, promExp, opts)
 	otel.SetMeterProvider(mp)
 
 	mux := http.NewServeMux()
@@ -161,4 +188,28 @@ func initPrometheusMeterProvider(cfg ProviderConfig) (func(context.Context) erro
 	return func(ctx context.Context) error {
 		return errors.Join(srv.Shutdown(ctx), mp.Shutdown(ctx))
 	}, nil
+}
+
+func resolveMetricCardinalityLimit(configured int) (int, bool) {
+	if configured <= 0 {
+		return 0, false
+	}
+	// Honor an explicit OTEL_GO_X_CARDINALITY_LIMIT override when set and valid.
+	if v := strings.TrimSpace(os.Getenv("OTEL_GO_X_CARDINALITY_LIMIT")); v != "" {
+		if _, err := strconv.Atoi(v); err == nil {
+			return 0, false
+		}
+	}
+	return configured, true
+}
+
+func newPrometheusMeterProvider(res *resource.Resource, reader sdkmetric.Reader, opts providerOptions) *sdkmetric.MeterProvider {
+	meterOpts := []sdkmetric.Option{
+		sdkmetric.WithReader(reader),
+		sdkmetric.WithResource(res),
+	}
+	if limit, ok := resolveMetricCardinalityLimit(opts.metricCardinalityLimit); ok {
+		meterOpts = append(meterOpts, sdkmetric.WithCardinalityLimit(limit))
+	}
+	return sdkmetric.NewMeterProvider(meterOpts...)
 }
