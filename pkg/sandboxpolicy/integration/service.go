@@ -8,7 +8,6 @@ import (
 	stdmaps "maps"
 	"path/filepath"
 	goruntime "runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +34,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -2473,10 +2473,13 @@ func (s *Service) KernelEventStats(ctx context.Context) (igbackend.KernelEventSt
 	return source.KernelEventStats(ctx)
 }
 
-// podPresent is sandboxpolicy.Options.PodPresent from the pod informer of
-// this node (pods, or presence on an exec-only node; nil only without a
-// Kubernetes client: no refusal is kept past its container).
-func (s *Service) podPresent() func(types.UID) (bool, error) {
+// podPresent is sandboxpolicy.Options.PodPresent: the node's pod informer
+// (pods, or presence on an exec-only node) answers a pod it holds with the
+// same UID; anything else (not synced, not listed, another UID) is proven
+// against the API, which the binding snapshot also lists from, so a cache
+// that lags never drops a refusal (#1456 review). Nil only without a
+// Kubernetes client: no refusal is kept past its container.
+func (s *Service) podPresent() func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
 	factory := s.pods
 	if factory == nil {
 		factory = s.presence
@@ -2487,15 +2490,29 @@ func (s *Service) podPresent() func(types.UID) (bool, error) {
 	// Informer before the factory's Start, which starts only those asked for.
 	informer := factory.Core().V1().Pods().Informer()
 	lister := factory.Core().V1().Pods().Lister()
-	return func(uid types.UID) (bool, error) {
-		// An unsynced cache lists too little: unknown, the record is kept.
-		if !informer.HasSynced() {
-			return false, errors.New("the node's pod informer has not synced")
+	client := s.options.Kubernetes
+	return func(ctx context.Context, namespace, name string, uid types.UID) (map[string]string, bool, error) {
+		if informer.HasSynced() {
+			if p, err := lister.Pods(namespace).Get(name); err == nil && p.UID == uid {
+				return p.Labels, true, nil
+			}
 		}
-		pods, err := lister.List(labels.Everything())
-		if err != nil {
-			return false, err
+		// Bounded: it runs under the controller's lock, and only for a
+		// record the cache cannot confirm (a pod gone once, or lag).
+		ctx, cancel := context.WithTimeout(ctx, podPresentTimeout)
+		defer cancel()
+		p, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil, false, nil
+		case err != nil:
+			return nil, false, err
+		case p.UID != uid:
+			return nil, false, nil
 		}
-		return slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.UID == uid }), nil
+		return p.Labels, true, nil
 	}
 }
+
+// podPresentTimeout bounds podPresent's API read.
+const podPresentTimeout = 2 * time.Second

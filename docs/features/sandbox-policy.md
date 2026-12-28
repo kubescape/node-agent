@@ -789,11 +789,16 @@ the agent: it is reported as above, with the reason (it wraps
   container name and policy (`Controller.forkRefusals`), and reports each
   record its refresh did not see as that policy's failure. A record is
   dropped when that container binds with no error, its policy is removed (or invalid,
-  set to `off`, or loses its exec section), or its pod is no longer listed by
-  the node's pod informer (deleted; a new pod of the same name has another
-  UID). A node with no privilege, network or file image gets a node-scoped
-  pod informer for this check alone (it wakes no refresh); until it has
-  synced, or when it fails, a record is kept (unknown is not gone). A record
+  set to `off`, or loses its exec section), its policy no longer selects the
+  container (its `containers` list or its selectors, matched against the
+  pod's current labels and the namespace labels of the refusal), or its pod
+  is gone (deleted; a new pod of the same name has another UID). A record
+  made in a pass is never dropped in that pass. A pod is found by the node's
+  pod informer; one the informer does not hold with that UID (not synced
+  yet, or behind the API that the bindings are listed from) is read from the
+  API, and only a not-found pod or another UID drops the record (an API
+  error keeps it). A node with no privilege, network or file image gets a
+  node-scoped pod informer for this check alone (it wakes no refresh). A record
   made under Audit reports the Strict message once its policy is Strict for
   exec, without waiting for the container's next bind. Known limit: the records are in memory, so
   after a node-agent restart a container that is between restarts reports

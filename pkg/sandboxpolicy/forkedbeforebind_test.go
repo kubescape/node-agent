@@ -57,7 +57,9 @@ func TestForkRefusalKeptWhilePodExists(t *testing.T) {
 			ctx := context.Background()
 			c, b, w, client := setup(t, policy("policy", "ns"))
 			pods := map[types.UID]bool{"pod": true}
-			c.options.PodPresent = func(uid types.UID) (bool, error) { return pods[uid], nil }
+			c.options.PodPresent = func(_ context.Context, _, _ string, uid types.UID) (map[string]string, bool, error) {
+				return map[string]string{"app": "test"}, pods[uid], nil
+			}
 			refused := binding()
 			b.failKeys = map[string]bool{bindingKey(refused): true}
 			b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: audit, ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
@@ -139,7 +141,9 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	p := policy("policy", "ns")
 	p.Spec.Mode = api.ModeAudit
 	c, b, w, client := setup(t, p)
-	c.options.PodPresent = func(types.UID) (bool, error) { return true, nil }
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, true, nil
+	}
 	refused := binding()
 	b.failKeys = map[string]bool{bindingKey(refused): true}
 	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: true, ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
@@ -164,5 +168,92 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	}
 	if r := ready(); r.Reason != ExecForkedBeforeBind || strings.Contains(r.Message, "exec coverage ended") || !strings.Contains(r.Message, "fail closed") {
 		t.Fatalf("moved to Strict, between restarts: %+v", r)
+	}
+}
+
+// #1456 review (High): the binding snapshot lists pods from the API, a
+// cache can lag it. A refusal recorded in this pass is never dropped in the
+// same pass, so a PodPresent that missed the pod during the refused bind
+// does not turn Ready True on the next pass, when the container is in its
+// backoff and the pod is found.
+func TestForkRefusalSurvivesLaggingPodPresent(t *testing.T) {
+	ctx := context.Background()
+	c, b, w, _ := setup(t, policy("policy", "ns"))
+	found := false
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, found, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("refused while the cache lags: %+v", r)
+	}
+	found = true
+	if r := ready(); r.Status != metav1.ConditionFalse || r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("backoff after the lag: %+v, records %v", r, c.forkRefusals)
+	}
+}
+
+// #1456 review (Medium): a policy edited so that it no longer selects the
+// refused container (spec.containers moved to another container) drops the
+// record: no later bind of that container would clear it.
+func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
+	ctx := context.Background()
+	c, b, w, client := setup(t, policy("policy", "ns"))
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, true, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("refused: %+v", r)
+	}
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetGeneration(2)
+	if err := unstructured.SetNestedStringSlice(obj.Object, []string{"sidecar"}, "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := ready(); r.Reason == ExecForkedBeforeBind || len(c.forkRefusals) != 0 {
+		t.Fatalf("retargeted to sidecar: %+v, records %v", r, c.forkRefusals)
+	}
+	// Selection by labels: the pod's current labels no longer match.
+	obj.SetGeneration(3)
+	if err := unstructured.SetNestedStringSlice(obj.Object, []string{"*"}, "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedStringMap(obj.Object, map[string]string{"app": "test"}, "spec", "selector", "podSelector", "matchLabels"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("refused again: %+v", r)
+	}
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, bool, error) {
+		return map[string]string{"app": "relabelled"}, true, nil
+	}
+	if r := ready(); r.Reason == ExecForkedBeforeBind || len(c.forkRefusals) != 0 {
+		t.Fatalf("relabelled pod: %+v, records %v", r, c.forkRefusals)
 	}
 }
