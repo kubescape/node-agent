@@ -1899,6 +1899,11 @@ func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, 
 	err := p.admitContainer(ctx, pod, ctr, mark, epoch)
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
+	if uid := types.UID(pod.GetUid()); err == nil && !mark && removeInstanceLocked(p.execPending, uid, ctr.GetId()) {
+		// Started on a path that bound no exec (its policy no longer has
+		// exec for it): its pending bind is over all the same.
+		p.settleLocked(uid)
+	}
 	if err == nil && p.lost.Load() < epoch && time.Since(start) < time.Duration(p.requestTimeout.Load())-ReturnMargin {
 		p.sawContainer(pod, ctr, !mark, epoch)
 	} else if seen, ok := p.seen[ctr.GetId()]; !mark && ok && seen.epoch <= epoch {
@@ -1919,12 +1924,8 @@ func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	// By ID: an earlier instance of a restarted container's name clears
 	// only its own entries, never its replacement's.
 	removeInstanceLocked(p.execFailed, uid, ctr.GetId())
-	if removeInstanceLocked(p.execPending, uid, ctr.GetId()) && len(p.execPending[uid]) == 0 && len(p.execFailed[uid]) == 0 {
-		// The last pending bind went with its container: the status only
-		// that wait kept goes as forget would have dropped it.
-		if st, ok := p.status[uid]; ok && st.State == StateNotStartGated && st.Reason == reasonNoMarkSection {
-			delete(p.status, uid)
-		}
+	if removeInstanceLocked(p.execPending, uid, ctr.GetId()) {
+		p.settleLocked(uid)
 	}
 	delete(p.seen, ctr.GetId())
 	if u, ok := p.ungated[uid]; ok {
@@ -2591,6 +2592,19 @@ func (p *Plugin) forget(uid types.UID) {
 		delete(p.status, uid)
 	}
 	p.statusMu.Unlock()
+}
+
+// settleLocked drops the pod's pending-only status (NotStartGated,
+// reasonNoMarkSection) once no pending bind and no failure keep it: the last
+// pending container started on a path without exec, or was removed. Runs
+// under statusMu.
+func (p *Plugin) settleLocked(uid types.UID) {
+	if len(p.execPending[uid]) > 0 || len(p.execFailed[uid]) > 0 {
+		return
+	}
+	if st, ok := p.status[uid]; ok && st.State == StateNotStartGated && st.Reason == reasonNoMarkSection {
+		delete(p.status, uid)
+	}
 }
 
 // drop drops the pod's status entry and its exec bind failures: its last

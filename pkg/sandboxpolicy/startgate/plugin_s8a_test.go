@@ -812,3 +812,43 @@ func TestExecFailureNoteLeavesWithTheFailure(t *testing.T) {
 		t.Fatalf("b removed: the pod is still listed: %+v", st)
 	}
 }
+
+// TestExecPendingClearedByStartWithoutExec (CodeRabbit #1457): a Strict
+// exec-only container is pending from its CreateContainer; the policy then
+// swaps exec for a section a pod mark holds, and the container starts on
+// the marked path, which binds no exec. Its start ends its pending bind: the
+// pod is unlisted once no sibling is pending.
+func TestExecPendingClearedByStartWithoutExec(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d containers", n), func(t *testing.T) {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, confs: conf(sandboxpolicy.PodSectionConfirmed, true)}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			pod := testPod("sb7")
+			if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			names := []string{"a", "b"}[:n]
+			for _, name := range names {
+				if _, _, err := p.CreateContainer(t.Context(), pod, testContainer(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.mu.Lock()
+			g.classes, g.classified = []sandboxpolicy.PodClassification{sel(true)}, 0
+			g.mu.Unlock()
+			for i, name := range names {
+				if err := p.StartContainer(t.Context(), pod, testContainer(name)); err != nil {
+					t.Fatal(err)
+				}
+				st, listed := statusOf(p, "pod-uid")
+				if last := i == n-1; listed == last {
+					t.Fatalf("%s started (last %v): status %+v listed %v", name, last, st, listed)
+				}
+			}
+			if g.count("BindExec") != 0 {
+				t.Fatalf("calls %v, want no exec bind", g.calls)
+			}
+		})
+	}
+}
