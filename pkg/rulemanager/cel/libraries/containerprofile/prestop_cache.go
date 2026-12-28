@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 )
 
 const (
@@ -18,7 +18,7 @@ const (
 // It uses an LRU cache with time-based expiration to automatically clean up
 // old entries and limit memory usage.
 type PreStopHookCache struct {
-	cache *expirable.LRU[string, struct{}]
+	cache *ttlcache.Cache[string, struct{}]
 	mu    sync.RWMutex
 }
 
@@ -46,7 +46,7 @@ func NewPreStopHookCache(maxSize int, ttl time.Duration) *PreStopHookCache {
 		ttl = DefaultPreStopCacheTTL
 	}
 
-	cache := expirable.NewLRU[string, struct{}](maxSize, nil, ttl)
+	cache := ttlcache.New[string, struct{}](maxSize, ttl)
 
 	return &PreStopHookCache{
 		cache: cache,
@@ -58,7 +58,7 @@ func NewPreStopHookCache(maxSize int, ttl time.Duration) *PreStopHookCache {
 func (c *PreStopHookCache) MarkPreStopTriggered(containerID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache.Add(containerID, struct{}{})
+	c.cache.Set(containerID, struct{}{})
 }
 
 // WasPreStopTriggered returns true if the preStop hook was triggered for the given
@@ -74,7 +74,7 @@ func (c *PreStopHookCache) WasPreStopTriggered(containerID string) bool {
 func (c *PreStopHookCache) Remove(containerID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache.Remove(containerID)
+	c.cache.Delete(containerID)
 }
 
 // Len returns the current number of entries in the cache.

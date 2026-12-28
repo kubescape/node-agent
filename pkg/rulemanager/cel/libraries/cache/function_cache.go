@@ -9,7 +9,7 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/cel-go/common/types/traits"
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 )
 
@@ -61,7 +61,7 @@ func DefaultFunctionCacheConfig() FunctionCacheConfig {
 }
 
 type FunctionCache struct {
-	cache *expirable.LRU[string, ref.Val]
+	cache *ttlcache.Cache[string, ref.Val]
 }
 
 func NewFunctionCache(config FunctionCacheConfig) *FunctionCache {
@@ -72,7 +72,7 @@ func NewFunctionCache(config FunctionCacheConfig) *FunctionCache {
 		config.TTL = time.Minute
 	}
 
-	cache := expirable.NewLRU[string, ref.Val](config.MaxSize, nil, config.TTL)
+	cache := ttlcache.New[string, ref.Val](config.MaxSize, config.TTL)
 
 	return &FunctionCache{
 		cache: cache,
@@ -130,7 +130,7 @@ func (fc *FunctionCache) WithCache(fn CelFunction, functionName string, extraKey
 		result := fn(values...)
 
 		if !types.IsError(result) {
-			fc.cache.Add(key.String(), result)
+			fc.cache.Set(key.String(), result)
 		}
 
 		return result
@@ -183,7 +183,7 @@ func (fc *FunctionCache) valueToString(val ref.Val) string {
 }
 
 func (fc *FunctionCache) ClearCache() {
-	fc.cache.Purge()
+	fc.cache.DeleteAll()
 }
 
 func (fc *FunctionCache) GetCacheStats() (size int) {

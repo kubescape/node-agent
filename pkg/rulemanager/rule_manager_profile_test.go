@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/contextdetection"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
@@ -134,7 +134,7 @@ func TestReportEnrichedEventProfileDependency(t *testing.T) {
 					objectCache:      &stateObjectCacheFake{cpc: &profileGateCache{profile: tc.profile}},
 					celEvaluator:     evaluator, exporter: exporter, metrics: metrics,
 					ruleCooldown:       rulecooldown.NewRuleCooldown(rulecooldown.RuleCooldownConfig{Disabled: true, MaxSize: 1}),
-					alertLogDedup:      expirable.NewLRU[string, struct{}](1, nil, 0),
+					alertLogDedup:      ttlcache.New[string, struct{}](1, 0),
 					ruleFailureCreator: profileGateFailureCreator{},
 				}
 				rm.podToWorkload.Set("test/pod", &podWorkloadBinding{wlid: "workload"})

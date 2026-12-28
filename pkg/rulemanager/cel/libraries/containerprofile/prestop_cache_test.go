@@ -6,7 +6,16 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/goleak"
 )
+
+func TestPreStopHookCache_ConstructionStartsNoGoroutines(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	for range 100 {
+		cache := NewPreStopHookCache(100, time.Minute)
+		cache.MarkPreStopTriggered("container")
+	}
+}
 
 func TestPreStopHookCache_MarkAndCheck(t *testing.T) {
 	cache := NewPreStopHookCache(100, time.Minute)
@@ -78,9 +87,7 @@ func TestPreStopHookCache_TTLExpiration(t *testing.T) {
 	// Wait for TTL to expire
 	time.Sleep(100 * time.Millisecond)
 
-	// Entry should have expired - WasPreStopTriggered should return false
-	// Note: Len() may not immediately reflect expired entries as the expirable LRU
-	// only removes them lazily on access operations
+	// Entry should have expired - WasPreStopTriggered should return false.
 	assert.False(t, cache.WasPreStopTriggered("container-1"))
 }
 

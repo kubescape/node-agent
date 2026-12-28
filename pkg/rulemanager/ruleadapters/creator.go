@@ -11,10 +11,10 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/dustin/go-humanize"
 	"github.com/goradd/maps"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/contextdetection"
 	"github.com/kubescape/node-agent/pkg/dnsmanager"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
@@ -42,13 +42,13 @@ type RuleFailureCreator struct {
 	containerIdToPid *maps.SafeMap[string, uint32]
 	dnsManager       dnsmanager.DNSResolver
 	enricher         types.Enricher
-	hashCache        *expirable.LRU[string, *FileHashCache]
+	hashCache        *ttlcache.Cache[string, *FileHashCache]
 	alertPlatform    armotypes.AlertSourcePlatform
 	agentVersion     string
 }
 
 func NewRuleFailureCreator(enricher types.Enricher, dnsManager dnsmanager.DNSResolver, adapterFactory *EventRuleAdapterFactory, alertPlatform armotypes.AlertSourcePlatform, agentVersion string, containerIdToPid *maps.SafeMap[string, uint32]) *RuleFailureCreator {
-	hashCache := expirable.NewLRU[string, *FileHashCache](hashCacheMaxSize, nil, hashCacheTTL)
+	hashCache := ttlcache.New[string, *FileHashCache](hashCacheMaxSize, hashCacheTTL)
 	return &RuleFailureCreator{
 		adapterFactory:   adapterFactory,
 		containerIdToPid: containerIdToPid,
@@ -274,7 +274,7 @@ func (r *RuleFailureCreator) setBaseRuntimeAlert(ruleFailure *types.GenericRuleF
 				if err == nil {
 					baseRuntimeAlert.MD5Hash = md5hash
 					baseRuntimeAlert.SHA1Hash = sha1hash
-					r.hashCache.Add(hostPath, &FileHashCache{
+					r.hashCache.Set(hostPath, &FileHashCache{
 						SHA1Hash: sha1hash,
 						MD5Hash:  md5hash,
 					})

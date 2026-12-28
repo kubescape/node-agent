@@ -8,9 +8,9 @@ import (
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
@@ -64,7 +64,7 @@ type RBCache struct {
 	watchResources    []watcher.WatchResource
 	notifiers         []*chan rulebindingmanager.RuleBindingNotify
 	mutex             sync.RWMutex
-	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
+	rulesForPod       *ttlcache.Cache[string, []rulemanagertypesv1.Rule]
 	notificationQueue chan pendingNotification
 }
 
@@ -79,7 +79,7 @@ func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, rule
 		podToRBNames:      maps.SafeMap[string, mapset.Set[string]]{},
 		rbNameToPods:      maps.SafeMap[string, mapset.Set[string]]{},
 		watchResources:    resourcesToWatch(config.NodeName, config.IgnoreRuleBindings),
-		rulesForPod:       expirable.NewLRU[string, []rulemanagertypesv1.Rule](1000, nil, 5*time.Second),
+		rulesForPod:       ttlcache.New[string, []rulemanagertypesv1.Rule](1000, 5*time.Second),
 		notificationQueue: make(chan pendingNotification, 10000),
 	}
 	go c.processNotifications()
@@ -163,7 +163,7 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 			return rules
 		}
 		rules = c.getRules()
-		c.rulesForPod.Add(podID, rules)
+		c.rulesForPod.Set(podID, rules)
 		return rules
 	}
 
@@ -188,7 +188,7 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 		}
 	}
 
-	c.rulesForPod.Add(podID, rulesSlice)
+	c.rulesForPod.Set(podID, rulesSlice)
 
 	return rulesSlice
 }
@@ -397,7 +397,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 			}
 
 			c.rbNameToPods.Get(rbName).Add(podName)
-			c.rulesForPod.Remove(podName)
+			c.rulesForPod.Delete(podName)
 			if !c.allPods.Contains(podName) {
 				rbs = append(rbs, c.evaluatePod(context.Background(), &pod)...)
 			}
@@ -450,7 +450,7 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 			continue
 		}
 		rbNames.Remove(rbName)
-		c.rulesForPod.Remove(podName)
+		c.rulesForPod.Delete(podName)
 
 		if rbNames.Cardinality() != 0 {
 			// if this pod is still bound to other rule bindings, continue
@@ -603,7 +603,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 
 	// Even a partial evaluation can change the rules. Retry incomplete
 	// checks on the next event, even if the pod's labels stay the same.
-	c.rulesForPod.Remove(podName)
+	c.rulesForPod.Delete(podName)
 	if state, ok := c.podToState.Load(podName); ok {
 		state.incomplete = !complete
 		c.podToState.Set(podName, state)

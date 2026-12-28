@@ -1,5 +1,13 @@
 # Fixed-TTL expiration in the evaluation adapter
 
+## Production adoption (2026-12-29)
+
+Issue #1014 migrated all remaining production call sites to the passive adapter, removing the
+never-exiting expiration goroutines started by Hashicorp `expirable`. The latency-gate results
+recorded below were measured before this migration and have not been re-run. The
+expiration-heavy p95 failure remains a known performance limitation; this lifecycle migration
+does not claim a passing latency gate.
+
 PR #1018 measured a 42.0160 ms median first-write p99 for the passive adapter after 50,000 entries expired together. Hashicorp measured 0.0468 ms. The mutex profile attributed 99.76% of contention delay to the adapter's full purge. The deployed process-tree cache holds 10,000 entries with a one-minute TTL, so the 50,000-entry result identifies a mechanism but cannot quantify the deployed delay. [Original evaluation](https://github.com/kubescape/node-agent/blob/349273dd2e38fe8ff031595f1afce90478eb4ea6/benchmark/CACHE_MIGRATION.md) · [Process-tree constructor](https://github.com/kubescape/node-agent/blob/30e9c378548fc320b0a652574d74503d11206b6f/pkg/processtree/process_tree_manager.go#L38)
 
 ## Cleanup options
@@ -10,7 +18,7 @@ The revised passive adapter tracks keys in last-write order. With one fixed TTL,
 
 ## Performance evidence
 
-The maintainer requested controlled paired idle-to-first-write and expiration-heavy tests at deployed capacity, plus the corrected workload matrix. The checked-in runner compares p95 and p99 against Hashicorp with a 0% regression budget and paired, multiplicity-adjusted bootstrap intervals. An interval crossing zero is inconclusive. Allocation counts, retained heap under sustained maximum capacity, goroutine lifecycle, system CPU and event throughput are separate requirements for a later production migration. The original system comparison used identical candidate and baseline image digests, so it cannot measure the revised adapter's production effect. [Issue #1014](https://github.com/kubescape/node-agent/issues/1014) · [Maintainer follow-up](https://github.com/kubescape/node-agent/pull/1018#issuecomment-6285930149) · [Benchmark methodology](https://github.com/kubescape/node-agent/blob/349273dd2e38fe8ff031595f1afce90478eb4ea6/benchmark/CACHE_MIGRATION.md)
+The maintainer requested controlled paired idle-to-first-write and expiration-heavy tests at deployed capacity, plus the corrected workload matrix. The checked-in runner compares p95 and p99 against Hashicorp with a 0% regression budget and paired, multiplicity-adjusted bootstrap intervals. An interval crossing zero is inconclusive. Allocation counts, retained heap under sustained maximum capacity, goroutine lifecycle, system CPU and event throughput are separate requirements identified for a later production migration. The original system comparison used identical candidate and baseline image digests, so it cannot measure the revised adapter's production effect. [Issue #1014](https://github.com/kubescape/node-agent/issues/1014) · [Maintainer follow-up](https://github.com/kubescape/node-agent/pull/1018#issuecomment-6285930149) · [Benchmark methodology](https://github.com/kubescape/node-agent/blob/349273dd2e38fe8ff031595f1afce90478eb4ea6/benchmark/CACHE_MIGRATION.md)
 
 ## Local measurements
 
@@ -62,4 +70,4 @@ The separate 50,000-entry hashicorp diagnostic recorded first-write p99 of 0.038
 The separate 50,000-entry adapter diagnostic recorded first-write p99 of 0.0946 ms over 100 idle cycles.
 The 50,000-entry diagnostics used one process per implementation. They do not establish a paired gate at that capacity.
 
-The deployed-capacity expiration-heavy failure blocks adoption. The full workload matrix and system CPU/event-throughput comparison remain outstanding. The production binary does not exercise this adapter.
+The deployed-capacity expiration-heavy failure remains the last recorded gate result. The full workload matrix and system CPU/event-throughput comparison remain outstanding. After this evaluation, #1014 migrated production call sites to the passive adapter; the gate has not been re-run and no passing latency result is claimed.
