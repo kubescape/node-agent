@@ -167,8 +167,15 @@ bypass the gateway.
 
 `Decide` applies the rule to one pod. A pod is bound when all of these hold:
 
-- a policy with an `http` section selects it, and that policy's `spec.mode` is
-  not `off`;
+- a policy selects it, and that policy's `spec.mode` is not `off`. The policy
+  can have no `http` section: the operator's webhook prepares every pod with
+  the sandbox label, so a sandboxed pod goes through the gateway for
+  observation before any gateway rule exists, and a rule added later applies
+  with no restart. Such a policy counts only when the gateway's last
+  `/healthz/certs` answer had `policyWithoutHTTP: true` (an older gateway
+  resets a pod it does not know), and never for a pod on the host network,
+  whose connections the gateway cannot tell from the node's. Before the
+  gateway's first answer it counts, but no pod is newly bound then;
 - the pod has the annotation `sandbox.kubescape.io/gateway-prepared`, which the
   gateway's admission webhook sets when it injects the trust bundle;
 - the annotation holds the fingerprint of the root CA that signed this node's
@@ -176,7 +183,8 @@ bypass the gateway.
   `/healthz/certs`. Until the gateway has answered, no pod is newly bound.
 
 The binding's posture is `deny` when any covering policy has
-`onUnavailable: deny`, and `allow` otherwise.
+`onUnavailable: deny`, and `allow` otherwise. A policy without an `http`
+section has posture `allow`: the `onUnavailable` default.
 
 During a root rotation the operator publishes the state in the ConfigMap
 `sandbox-gateway-trust` (key `rotation.json`). Inside the rotation window a pod
@@ -211,7 +219,9 @@ listener and turns the answer into the gate value of each binding.
 
 It probes three paths, each answered by a different process:
 `/healthz/envoy`, `/healthz/processor` and `/healthz/certs`. The last one
-returns `canDecrypt`, `decryptValidUntil` and `rootFingerprint`. The defaults
+returns `canDecrypt`, `decryptValidUntil` and `rootFingerprint`, and
+`policyWithoutHTTP` from a gateway that accepts a pod that only policies
+without an `http` section select (see "Which pods are bound"). The defaults
 are a round every 500 ms with a 400 ms timeout.
 
 The gate opens on the first round in which Envoy or the processor does not
@@ -483,9 +493,9 @@ to one minute, until it succeeds or node-agent stops. The manager loads the prog
 three loops: the health gate, a reconcile every five seconds and on every pod,
 container or policy change, and the lookup socket.
 
-Each reconcile lists the node's pods, keeps the ones that a policy with an
-`http` section selects (a policy selects a pod when it selects one of its
-declared containers), and adds each pod's prepared annotation, its pod cgroup
+Each reconcile lists the node's pods, keeps the ones that a policy selects,
+with or without an `http` section (a policy selects a pod when it selects one
+of its declared containers), and adds each pod's prepared annotation, its pod cgroup
 and the cgroups of its running containers. A failed listing changes nothing:
 the bindings stay as they are.
 

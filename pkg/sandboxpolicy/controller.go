@@ -1346,33 +1346,38 @@ func parsePolicy(u *unstructured.Unstructured) desiredPolicy {
 	return p
 }
 
-// HTTPPolicy is a valid policy with an http section, as the gateway redirect
-// needs it: who it is, whether it binds anything, and its fail posture.
+// HTTPPolicy is a valid policy as the gateway redirect needs it: who it is,
+// whether it binds anything, its fail posture, and whether it has an http
+// section. A policy without one binds a prepared pod for observation.
 type HTTPPolicy struct {
 	Identity PolicyIdentity
 	// Off: spec.mode is "off".
 	Off bool
 	// Deny: http.onUnavailable is "deny".
-	Deny   bool
+	Deny bool
+	// HTTP: the policy has an http section.
+	HTTP   bool
 	policy desiredPolicy
 }
 
 // Selects reports whether the policy selects the container b belongs to.
 func (p HTTPPolicy) Selects(b Binding) bool { return p.policy.matches(b) }
 
-// HTTPPolicies returns the policies with an http section from the last
-// listing. A policy that does not decode or validate is left out: it binds
-// nothing.
+// HTTPPolicies returns the policies from the last listing, with or without an
+// http section. A policy that does not decode or validate is left out: it
+// binds nothing. A policy without an http section has posture allow.
 func (c *Controller) HTTPPolicies() []HTTPPolicy {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []HTTPPolicy
 	for _, object := range c.objects {
 		p := parsePolicy(object)
-		if p.err != nil || p.spec.HTTP == nil {
+		if p.err != nil {
 			continue
 		}
-		out = append(out, HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, Deny: p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny, policy: p})
+		h := HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, HTTP: p.spec.HTTP != nil, policy: p}
+		h.Deny = h.HTTP && p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny
+		out = append(out, h)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Identity.UID < out[j].Identity.UID })
 	return out

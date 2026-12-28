@@ -47,6 +47,8 @@ type Health struct {
 	StartedAt time.Time
 	// PodUID is the gateway pod's UID ("": an image without the blue/green handoff).
 	PodUID string
+	// PolicyWithoutHTTP: the gateway accepts a pod that only policies without an http section select.
+	PolicyWithoutHTTP bool
 	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
 	ProxyUnlimited bool
 	// TimedOut: Envoy or the processor failed, and each that failed got no
@@ -122,13 +124,14 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 			RootFingerprint   string    `json:"rootFingerprint"`
 			StartedAt         time.Time `json:"startedAt"`
 			PodUID            string    `json:"podUID"`
+			PolicyWithoutHTTP bool      `json:"policyWithoutHTTP"`
 		}
 		if json.Unmarshal(body, &certs) != nil {
 			return
 		}
 		h.CertsAnswered, h.CanDecrypt = true, certs.CanDecrypt
 		h.DecryptValidUntil, h.RootFingerprint = certs.DecryptValidUntil, normalizeFingerprint(certs.RootFingerprint)
-		h.StartedAt, h.PodUID = certs.StartedAt, certs.PodUID
+		h.StartedAt, h.PodUID, h.PolicyWithoutHTTP = certs.StartedAt, certs.PodUID, certs.PolicyWithoutHTTP
 	}()
 	wg.Wait()
 	h.TimedOut = (!h.Envoy || !h.Processor) && (h.Envoy || envoyLate) && (h.Processor || processorLate)
@@ -324,6 +327,8 @@ type GateStatus struct {
 	RootFingerprint string
 	// DecryptValidUntil is the last known value (zero until then).
 	DecryptValidUntil time.Time
+	// PolicyWithoutHTTP is the last value the gateway reported (false until then).
+	PolicyWithoutHTTP bool
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
 	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
@@ -404,6 +409,7 @@ type HealthGate struct {
 	canDecrypt   bool
 	validUntil   time.Time
 	root         string
+	anyPolicy    bool
 	healthySince time.Time
 	// opened holds the binding ids that failed open in the current window:
 	// their direct connections are closed before the window ends.
@@ -513,7 +519,7 @@ func (g *HealthGate) status() GateStatus {
 	for uid, n := range g.bypass {
 		bypass[uid] = n
 	}
-	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PreAttachBypass: bypass,
+	return GateStatus{State: g.state, Unhealthy: g.unhealthy, NodeControllerDegraded: g.degraded, RootFingerprint: g.root, DecryptValidUntil: g.validUntil, PolicyWithoutHTTP: g.anyPolicy, PreAttachBypass: bypass,
 		Windows: slices.Clone(g.windows)}
 }
 
@@ -559,6 +565,7 @@ func (g *HealthGate) observeHealth(ctx context.Context, h Health, starved bool, 
 	now := g.now()
 	if h.CertsAnswered {
 		g.haveCerts, g.canDecrypt, g.validUntil, g.root = true, h.CanDecrypt, h.DecryptValidUntil, h.RootFingerprint
+		g.anyPolicy = h.PolicyWithoutHTTP
 	}
 	g.degraded = !h.CertsAnswered
 	// The certificate signal is the last answer, whether or not the node

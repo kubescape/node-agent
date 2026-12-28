@@ -50,6 +50,7 @@ func TestGatewayPods(t *testing.T) {
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-init-only", Namespace: "ns", Generation: 1, PodLabels: map[string]string{"app": "batch"}, Containers: []string{"init"}},
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-other-ns", Namespace: "elsewhere", Generation: 1, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"*"}},
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-cluster", Generation: 2, PodLabels: map[string]string{"app": "agent"}, NamespaceLabels: map[string]string{"sandboxed": "yes"}, Containers: []string{"*"}},
+		sandboxpolicy.HTTPPolicyForTest{UID: "p-kernel", Namespace: "ns", Generation: 4, PodLabels: map[string]string{"app": "kernel"}, Containers: []string{"*"}, NoHTTP: true, Deny: true},
 	)
 	pods := []*corev1.Pod{
 		gatewayTestPod("agent", map[string]string{"app": "agent", "tier": "strict", "pod-template-hash": "5d4f8c"}, func(p *corev1.Pod) {
@@ -70,6 +71,7 @@ func TestGatewayPods(t *testing.T) {
 			p.Spec.DNSPolicy = corev1.DNSDefault
 			p.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}}
 		}),
+		gatewayTestPod("kernel", map[string]string{"app": "kernel"}, nil),
 		gatewayTestPod("unselected", map[string]string{"app": "web"}, nil),
 		gatewayTestPod("finished", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }),
 	}
@@ -106,6 +108,8 @@ func TestGatewayPods(t *testing.T) {
 			Bypass: "kubernetes-api, *.mongodb.net:27017", DNSServers: addrs("10.0.0.53", "10.96.0.10")},
 		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{},
 			DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSPrivileged},
+		{UID: "uid-kernel", Namespace: "ns", Name: "kernel", ControllerKind: "ReplicaSet", ControllerName: "app-5d4f8c",
+			Policies: []httpgateway.Policy{{Ref: ref("p-kernel", 4), NoHTTP: true}}, Containers: map[string]uint64{}},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
 			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
 			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSRaw},
