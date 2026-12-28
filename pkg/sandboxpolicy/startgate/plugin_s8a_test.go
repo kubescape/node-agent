@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/nri/pkg/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -675,4 +676,96 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExecPendingPerInstance (#1457 review): a pending exec bind is tracked
+// per container instance (ID). Removing the last pending container clears
+// the pod's pending-only status (a recorded failure keeps it listed), and
+// the removal of an earlier instance of a restarted container's name clears
+// neither its replacement's pending bind nor its exec bind failure.
+func TestExecPendingPerInstance(t *testing.T) {
+	execOnly := noSections(withExec(sel(true)))
+	instance := func(name, id string) *api.Container { c := testContainer(name); c.Id = id; return c }
+	var alerts []Alert
+	setup := func(t *testing.T, class sandboxpolicy.PodClassification, bindErrs ...error) *Plugin {
+		t.Helper()
+		g := &fakeGate{classes: []sandboxpolicy.PodClassification{class}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, bindErrs: bindErrs}
+		p := configured(t, g, &alerts)
+		if err := p.RunPodSandbox(t.Context(), testPod("sb7")); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(t *testing.T, p *Plugin, c *api.Container) {
+		t.Helper()
+		_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), c)
+		must(t, err)
+	}
+	listed := func(p *Plugin) bool { _, ok := statusOf(p, "pod-uid"); return ok }
+
+	t.Run("start a, then remove b", func(t *testing.T) {
+		// Start A, then remove B before it starts: unlisted.
+		p := setup(t, execOnly)
+		create(t, p, testContainer("a"))
+		create(t, p, testContainer("b"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if !listed(p) {
+			t.Fatal("start a: unlisted while b is pending")
+		}
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")))
+		if st, ok := statusOf(p, "pod-uid"); ok {
+			t.Fatalf("b removed: the pod is still listed: %+v", st)
+		}
+
+	})
+	t.Run("failure recorded", func(t *testing.T) {
+		// The same with a recorded exec bind failure: still listed.
+		p := setup(t, execOnly)
+		create(t, p, testContainer("a"))
+		create(t, p, testContainer("b"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		p.setExecFailure("pod-uid", testContainer("c"), "capacity")
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")))
+		if !listed(p) {
+			t.Fatal("b removed with a failure recorded: unlisted")
+		}
+
+	})
+	t.Run("restarted b pending", func(t *testing.T) {
+		// A restarted b: the old instance's removal keeps the new one pending.
+		p := setup(t, execOnly)
+		create(t, p, instance("b", "c-b-1"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		create(t, p, instance("b", "c-b-2"))
+		create(t, p, testContainer("a"))
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if !listed(p) {
+			t.Fatal("old b removed, a started: unlisted while the new b is pending")
+		}
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-2")))
+		if st, ok := statusOf(p, "pod-uid"); ok {
+			t.Fatalf("new b bound: the pod is still listed: %+v", st)
+		}
+
+	})
+	t.Run("restarted b failure", func(t *testing.T) {
+		// An Audit b whose two instances' binds failed: the old instance's
+		// removal keeps the new one's failure, so a's bind does not unlist it.
+		capacity := errors.New("capacity")
+		p := setup(t, noSections(withExec(sel(false))), capacity, capacity, nil)
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-2")))
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if st, ok := statusOf(p, "pod-uid"); !ok || !strings.Contains(st.Reason, "container b: ") {
+			t.Fatalf("old b removed: status %+v listed %v, want the new b's failure", st, ok)
+		}
+	})
 }

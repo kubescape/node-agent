@@ -3371,8 +3371,11 @@ if the container is then an Audit container whose start-time bind is refused
 before its census row is rewritten, its exec is denied by the pod's fallback
 until that refresh. A failed Audit exec bind is recorded
 for that container: the pod stays listed `NotStartGated`, naming it, until
-that container binds, is removed, or the pod goes away or becomes
-Unselected. Another container's start does not clear it.
+that container (or a later instance of its name, after a restart) binds or
+fails again, that instance is removed, or the pod goes away or becomes
+Unselected. Another container's start does not clear it, nor does the
+removal of an earlier instance of the same name (the record is per container
+ID).
 
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
@@ -3382,7 +3385,8 @@ is Strict for exec) is admitted while the fence is active and adopted, and
 refused without it (D2). It gets no pod mark: each container's exec route is
 bound at `StartContainer` (only a confirmed bind starts it; the pod is listed
 `NotStartGated` until every such container created so far has bound or been
-removed) and the fence covers it across a node-agent
+removed, counted per container ID: an earlier instance's removal does not
+clear its restarted replacement) and the fence covers it across a node-agent
 restart; before `StartContainer` the container runs nothing. Owner decision,
 2026-12-27: this reverses the earlier ruling that refused such a pod (D1)
 with or without the fence. A Strict pod with no section a pod mark holds whose

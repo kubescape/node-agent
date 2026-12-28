@@ -337,20 +337,24 @@ type Plugin struct {
 	status    map[types.UID]PodStatus
 	statusSeq uint64
 	evicted   uint64
-	// execFailed holds, per pod and container name, why an Audit
-	// container's exec bind before start failed (startExec). The pod stays
+	// execFailed holds, per pod and container ID, the container's name and
+	// why its Audit exec bind before start failed (startExec). The pod stays
 	// listed NotStartGated while any is unresolved: another container's
-	// decision never clears it, only that container's own later outcome, its
-	// removal (RemoveContainer), the pod's last sandbox going, or the pod
-	// becoming Unselected. Guarded by statusMu.
-	execFailed map[types.UID]map[string]string
-	// execPending holds, per pod, the Strict containers that a sectionless
-	// CreateContainer admitted and whose exec bind at StartContainer has not
-	// confirmed yet: forget keeps the pod listed while any is pending, so a
-	// sibling's confirmed bind does not hide it. An entry goes on that
-	// container's confirmed bind, its removal (RemoveContainer), or the
-	// pod's drop. Guarded by statusMu.
-	execPending map[types.UID]map[string]struct{}
+	// decision never clears it, only the outcome of that container or of a
+	// later instance of its name (a restart), its own removal
+	// (RemoveContainer: an earlier instance's removal does not clear it), the
+	// pod's last sandbox going, or the pod becoming Unselected. Guarded by
+	// statusMu.
+	execFailed map[types.UID]map[string]instanceNote
+	// execPending holds, per pod and container ID, the Strict containers
+	// that a sectionless CreateContainer admitted and whose exec bind at
+	// StartContainer has not confirmed yet: forget keeps the pod listed while
+	// any is pending, so a sibling's confirmed bind does not hide it. An
+	// entry goes on that container's confirmed bind, a later instance of its
+	// name, its own removal (RemoveContainer, which drops the pod's
+	// pending-only status with the last one), or the pod's drop. Guarded by
+	// statusMu.
+	execPending map[types.UID]map[string]instanceNote
 	// started is when this plugin instance was made: a container the
 	// runtime created before it is not judged by ungated (FU-UG).
 	started time.Time
@@ -640,7 +644,7 @@ func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
 }
 
 func newPlugin(gate Gate, opts Options) *Plugin {
-	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{}, execPending: map[types.UID]map[string]struct{}{},
+	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]instanceNote{}, execPending: map[types.UID]map[string]instanceNote{},
 		started: time.Now(), seen: map[string]seenContainer{}, ungated: map[types.UID]ungatedPod{}}
 	p.conn.init(nil)
 	return p
@@ -1095,7 +1099,7 @@ func (p *Plugin) unmarkFailed(pod *api.PodSandbox, sb Sandbox, c sandboxpolicy.P
 		return fmt.Errorf("the pod is not start-gated but holds %s; removing it failed: %v", held, unmarkErr)
 	}
 	p.report(fmt.Errorf("start gate: pod %s: removing its older Audit mark failed (the refresh retries): %w", podName(pod), unmarkErr))
-	p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold; removing its older Audit mark failed: "+unmarkErr.Error())
+	p.setStatus(pod, c, StateNotStartGated, reasonNoMarkSection+"; removing its older Audit mark failed: "+unmarkErr.Error())
 	return nil
 }
 
@@ -1337,7 +1341,7 @@ func (p *Plugin) reportSandbox(ctx context.Context, epoch uint64, pod *api.PodSa
 				}
 				return out
 			}
-			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
+			p.setStatus(pod, c, StateNotStartGated, reasonNoMarkSection)
 			// Proven, as an Unselected pod (owner batch 12; Copilot #1176
 			// 4802130614): this run's classification at Synchronize needs
 			// no Strict pending mark, so an inherited one on its cgroup is
@@ -1910,10 +1914,18 @@ func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, 
 // (Gate.RemoveContainer); the refresh withdraws it. It never fails.
 func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	p.gate.RemoveContainer(ctr)
-	p.setExecFailure(types.UID(pod.GetUid()), ctr.GetName(), "")
-	p.setExecPending(types.UID(pod.GetUid()), ctr.GetName(), false)
 	uid := types.UID(pod.GetUid())
 	p.statusMu.Lock()
+	// By ID: an earlier instance of a restarted container's name clears
+	// only its own entries, never its replacement's.
+	removeInstanceLocked(p.execFailed, uid, ctr.GetId())
+	if removeInstanceLocked(p.execPending, uid, ctr.GetId()) && len(p.execPending[uid]) == 0 && len(p.execFailed[uid]) == 0 {
+		// The last pending bind went with its container: the status only
+		// that wait kept goes as forget would have dropped it.
+		if st, ok := p.status[uid]; ok && st.State == StateNotStartGated && st.Reason == reasonNoMarkSection {
+			delete(p.status, uid)
+		}
+	}
 	delete(p.seen, ctr.GetId())
 	if u, ok := p.ungated[uid]; ok {
 		delete(u.ctrs, ctr.GetId())
@@ -1943,7 +1955,7 @@ func (p *Plugin) execUnbound(ctx context.Context, pod *api.PodSandbox, ctr *api.
 	}
 	why := "exec not bound before start (the policy configuration or the pod's labels changed twice during the start)" + p.unboundCensus(ctx, ctr, sb, deadline)
 	p.report(fmt.Errorf("start gate: container %s of %s admitted: %s", ctr.GetName(), podName(pod), why))
-	p.setExecFailure(sb.UID, ctr.GetName(), why)
+	p.setExecFailure(sb.UID, ctr, why)
 	reason := ""
 	if state != "" && state != StateNotStartGated {
 		reason = "sections: " + string(state)
@@ -1985,40 +1997,58 @@ func (p *Plugin) unboundCensus(ctx context.Context, ctr *api.Container, sb Sandb
 // admits again on a fresh classification.
 var errExecStale = errors.New("start gate: the classification changed before the exec bind")
 
+// reasonNoMarkSection is the NotStartGated reason of a pod with no section
+// a pod mark can hold.
+const reasonNoMarkSection = "no section a pod mark can hold"
+
+// instanceNote is a container instance's name and its note.
+type instanceNote struct{ name, note string }
+
+// setInstanceLocked records (set) or clears the entry of the container
+// instance ctr (by ID) in m, as that container's own outcome: the entries of
+// earlier instances of its name (a restart) go too. Runs under statusMu.
+func setInstanceLocked(m map[types.UID]map[string]instanceNote, uid types.UID, ctr *api.Container, note string, set bool) {
+	for id, e := range m[uid] {
+		if e.name == ctr.GetName() {
+			delete(m[uid], id)
+		}
+	}
+	if set {
+		if m[uid] == nil {
+			m[uid] = map[string]instanceNote{}
+		}
+		m[uid][ctr.GetId()] = instanceNote{name: ctr.GetName(), note: note}
+	}
+	if len(m[uid]) == 0 {
+		delete(m, uid)
+	}
+}
+
+// removeInstanceLocked drops the entry of the container instance id alone,
+// reporting whether there was one. Runs under statusMu.
+func removeInstanceLocked(m map[types.UID]map[string]instanceNote, uid types.UID, id string) bool {
+	_, ok := m[uid][id]
+	delete(m[uid], id)
+	if len(m[uid]) == 0 {
+		delete(m, uid)
+	}
+	return ok
+}
+
 // setExecFailure records (why != "") or clears a container's failed Audit
 // exec bind.
-func (p *Plugin) setExecFailure(uid types.UID, container, why string) {
+func (p *Plugin) setExecFailure(uid types.UID, ctr *api.Container, why string) {
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
-	if why == "" {
-		delete(p.execFailed[uid], container)
-		if len(p.execFailed[uid]) == 0 {
-			delete(p.execFailed, uid)
-		}
-		return
-	}
-	if p.execFailed[uid] == nil {
-		p.execFailed[uid] = map[string]string{}
-	}
-	p.execFailed[uid][container] = why
+	setInstanceLocked(p.execFailed, uid, ctr, why, why != "")
 }
 
 // setExecPending records (pending) or clears the container's exec bind
 // still to confirm at its start.
-func (p *Plugin) setExecPending(uid types.UID, container string, pending bool) {
+func (p *Plugin) setExecPending(uid types.UID, ctr *api.Container, pending bool) {
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
-	if !pending {
-		delete(p.execPending[uid], container)
-		if len(p.execPending[uid]) == 0 {
-			delete(p.execPending, uid)
-		}
-		return
-	}
-	if p.execPending[uid] == nil {
-		p.execPending[uid] = map[string]struct{}{}
-	}
-	p.execPending[uid][container] = struct{}{}
+	setInstanceLocked(p.execPending, uid, ctr, "", pending)
 }
 
 // execFailureNote names the pod's unresolved exec bind failures (sorted by
@@ -2029,9 +2059,10 @@ func (p *Plugin) execFailureNoteLocked(uid types.UID) string {
 		return ""
 	}
 	var parts []string
-	for _, name := range slices.Sorted(maps.Keys(fails)) {
-		parts = append(parts, "container "+name+": "+fails[name])
+	for _, e := range fails {
+		parts = append(parts, "container "+e.name+": "+e.note)
 	}
+	slices.Sort(parts)
 	return strings.Join(parts, "; ")
 }
 
@@ -2089,7 +2120,7 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		// Not start-gated for exec (OD-4(b)), whatever the sections' state,
 		// which the reason keeps; the failure stays recorded for this
 		// container (setStatus lists it) until its own outcome changes.
-		p.setExecFailure(sb.UID, ctr.GetName(), why+": "+err.Error()+census)
+		p.setExecFailure(sb.UID, ctr, why+": "+err.Error()+census)
 		reason := ""
 		if state != "" && state != StateNotStartGated {
 			reason = "sections: " + string(state)
@@ -2130,8 +2161,8 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 			return fmt.Errorf("start gate: container %s of pod %s refused: %s", ctr.GetName(), podName(pod), why)
 		}
 	}
-	p.setExecFailure(sb.UID, ctr.GetName(), "")
-	p.setExecPending(sb.UID, ctr.GetName(), false)
+	p.setExecFailure(sb.UID, ctr, "")
+	p.setExecPending(sb.UID, ctr, false)
 	switch {
 	case keep:
 	case state == "":
@@ -2345,11 +2376,11 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				p.setStatus(pod, c, StateFaulted, err.Error())
 				return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 			}
-			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
+			p.setStatus(pod, c, StateNotStartGated, reasonNoMarkSection)
 			if mark && c.Strict && c.Exec {
 				// Its exec binds at its start: until then the pod stays
 				// listed, whatever a sibling's bind confirms (forget).
-				p.setExecPending(sb.UID, ctr.GetName(), true)
+				p.setExecPending(sb.UID, ctr, true)
 			}
 			if bindExec {
 				if unbound {
