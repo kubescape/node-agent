@@ -800,15 +800,17 @@ the agent: it is reported as above, with the reason (it wraps
   read returned; an error on either read keeps the record (the refusal's
   own labels may be older than the edit). All the API reads of one pass
   share one 2 s deadline (`forkRefusalPassTimeout`): once it expires, the
-  rest fail at once and their records are kept. A record
-  made under Audit reports the Strict message once its policy is Strict for
-  exec, without waiting for the container's next bind. Known limit: the records are in memory, so
+  rest fail at once and their records are kept. A kept record reports the
+  message of its policy's current mode (the Strict message once the policy is
+  Strict for exec, the Audit one once it is Audit), without waiting for the
+  container's next bind. Known limit: the records are in memory, so
   after a node-agent restart a container that is between restarts reports
   what its live bindings say until it is refused again. A pod that ended but
   is not deleted (a failed Job pod) keeps its policy at this reason until it
   is deleted. Action: enable the start gate on nodes with containerd 2.0 or
-  later. A Strict policy with only an exec section is refused at the gate (D1),
-  so give it another section, or use Audit.
+  later. With the gate on, a Strict pod whose only Strict section is exec is
+  admitted only while the exec restart fence is active and adopted, and
+  refused without it (D2); its exec is then bound at `StartContainer`.
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not
@@ -3424,14 +3426,28 @@ if the container is then an Audit container whose start-time bind is refused
 before its census row is rewritten, its exec is denied by the pod's fallback
 until that refresh. A failed Audit exec bind is recorded
 for that container: the pod stays listed `NotStartGated`, naming it, until
-that container binds, is removed, or the pod goes away or becomes
-Unselected. Another container's start does not clear it.
+that container (or a later instance of its name, after a restart) binds or
+fails again, that instance is removed, or the pod goes away or becomes
+Unselected. Another container's start does not clear it, nor does the
+removal of an earlier instance of the same name (the record is per container
+ID).
 
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
-"requires the exec restart fence". A Strict pod whose only enforcement is exec
-(no privilege, network or file section) stays refused (D1), with or without
-the fence. Pre-existing tasks are never adopted (owner OD-3(a)).
+"requires the exec restart fence". A Strict pod whose only Strict section is exec
+(no privilege, network or file section, and every gate-Strict policy of the pod
+is Strict for exec) is admitted while the fence is active and adopted, and
+refused without it (D2). It gets no pod mark: each container's exec route is
+bound at `StartContainer` (only a confirmed bind starts it; the pod is listed
+`NotStartGated` until every such container created so far has bound or been
+removed, counted per container ID: an earlier instance's removal does not
+clear its restarted replacement) and the fence covers it across a node-agent
+restart; before `StartContainer` the container runs nothing. Owner decision,
+2026-12-27: this reverses the earlier ruling that refused such a pod (D1)
+with or without the fence. A Strict pod with no section a pod mark holds whose
+strictness is not in exec (for example an enforce identity section that
+expands to nothing, next to an Audit exec policy; `StrictNotExec`) stays
+refused (D1). Pre-existing tasks are never adopted (owner OD-3(a)).
 
 The next full refresh classifies the container again with every other one:
 the prestart registry feeds its census until the API reports the container
@@ -3762,6 +3778,17 @@ that is not `Off`:
   a stop report keeps its `AgentStopping` Ready. An Audit policy gets only the
   condition. The Strict demotion is node-wide: it does not wait for a pod to be
   selected, since the next pod created would start without the gate.
+- with the gate off (not built, or `sandboxPolicyStartGateEnabled` unset, the
+  default): a policy that is Strict for exec (enforce with exec rules, or an
+  exec rule or default overridden to enforce; a report whose caller did not
+  say counts as Strict) is `Degraded` with reason `ExecBoundAfterStart`,
+  whose message names the start gate: exec is bound after each container
+  starts, so a container that forks before its bind is refused and its execs
+  fail closed (it may crash-loop). Ready is unchanged. An Audit exec policy,
+  a policy with no Strict exec and an Off policy get nothing. A gate that is
+  configured but failed to enable is not off: it reports `Unavailable` above,
+  and never `ExecBoundAfterStart`. Owner decision 3 on SUB-10285; the gate
+  stays off by default.
 
 **Pods created or started ungated (`UngatedStart`).** A pod whose container the
 runtime created while the gate was not connected stays visible after the
