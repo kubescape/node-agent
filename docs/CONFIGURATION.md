@@ -159,6 +159,7 @@ correlation is an upgrade, not a dependency.
 | `hostMonitoringEnabled` | bool | `false` | Monitor the host's own namespace as a synthetic container |
 | `nestedContainersEnabled` | bool | `true` | Keep the events of containers started inside a monitored container (Docker-in-Docker), as events of that container. See [nested-containers.md](features/nested-containers.md) |
 | `prometheusExporterEnabled` | bool | `false` | Enable Prometheus metrics |
+| `alertMetricLabels` | []string | `[]` | Optional workload labels attached to `node_agent_alert_total` and `node_agent_alert_suppressed_total`. Supported values: `target_namespace`, `target_container`. Disabled by default to avoid unbounded metric cardinality on high-churn clusters |
 | `fullPathTracingEnabled` | bool | `true` | Include full executable paths |
 | `openEventsBufferBytes` | int64 | `0` | Size of the open event ring buffer in bytes. 0 keeps the gadget default (256 KiB). Otherwise a power of two from one page to 2 GiB. See `docs/features/trace-open-ring-buffer.md` |
 | `enableEmbeddedSBOMs` | bool | `false` | Use embedded SBOMs from images |

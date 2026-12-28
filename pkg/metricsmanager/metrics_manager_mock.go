@@ -67,7 +67,7 @@ func (m *MetricsMock) ReportRuleProcessed(ruleID string) {
 	m.RuleProcessedCounter.Set(ruleID, m.RuleProcessedCounter.Get(ruleID)+1)
 }
 
-func (m *MetricsMock) ReportRuleAlert(ruleID string) {
+func (m *MetricsMock) ReportRuleAlert(ruleID string, _ AlertLabels) {
 	m.RuleAlertCounter.Set(ruleID, m.RuleAlertCounter.Get(ruleID)+1)
 }
 
@@ -122,7 +122,7 @@ func (m *MetricsMock) ReportSBOMScan(_, _ string)                           {}
 func (m *MetricsMock) ObserveSBOMScanDuration(_, _ string, _ time.Duration) {}
 func (m *MetricsMock) ReportSBOMScannerRestart()                            {}
 func (m *MetricsMock) SetSBOMScannerReady(_ bool)                           {}
-func (m *MetricsMock) ReportAlertSuppressed(_, _ string)                    {}
+func (m *MetricsMock) ReportAlertSuppressed(_, _ string, _ AlertLabels)     {}
 func (m *MetricsMock) ReportSandboxPolicyExporterEvents(result string, delta uint64) {
 	m.SandboxPolicyCounter.Set("exporter/"+result, m.SandboxPolicyCounter.Get("exporter/"+result)+delta)
 }

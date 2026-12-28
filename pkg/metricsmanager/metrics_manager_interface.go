@@ -17,6 +17,32 @@ const (
 	ScanPathSidecar = "sidecar"
 )
 
+// Optional workload label keys attached to alert counters when enabled via
+// alertMetricLabels configuration. Closed set.
+const (
+	AlertMetricLabelTargetNamespace = "target_namespace"
+	AlertMetricLabelTargetContainer = "target_container"
+)
+
+// AlertLabels carries optional workload identity labels attached to alert
+// metrics when enabled via alertMetricLabels.
+type AlertLabels struct {
+	Namespace string
+	Container string
+}
+
+// AlertLabelsFromK8s builds AlertLabels from Kubernetes/workload metadata,
+// falling back to podNamespace when namespace is empty.
+func AlertLabelsFromK8s(namespace, podNamespace, containerName string) AlertLabels {
+	if namespace == "" {
+		namespace = podNamespace
+	}
+	return AlertLabels{
+		Namespace: namespace,
+		Container: containerName,
+	}
+}
+
 // MetricsManager is an interface for reporting metrics
 type MetricsManager interface {
 	Start()
@@ -25,7 +51,7 @@ type MetricsManager interface {
 	ReportFailedEvent()
 	ReportRuleProcessed(ruleID string)
 	ReportRulePrefiltered(ruleName string)
-	ReportRuleAlert(ruleID string)
+	ReportRuleAlert(ruleID string, labels AlertLabels)
 	ReportRuleEvaluationTime(ctx context.Context, ruleID string, eventType utils.EventType, duration time.Duration)
 	//ReportEbpfStats(stats *top.Event[toptypes.Stats])
 	ReportContainerStart()
@@ -85,7 +111,7 @@ type MetricsManager interface {
 	SetSBOMScannerReady(ready bool)
 
 	// Alert suppression funnel — counts how many alerts were dropped and why.
-	ReportAlertSuppressed(ruleID, reason string)
+	ReportAlertSuppressed(ruleID, reason string, labels AlertLabels)
 
 	// SandboxPolicy verdict telemetry (observability only; enforcement never
 	// reads it). Deltas of the service's lifetime counters.

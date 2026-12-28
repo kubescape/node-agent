@@ -276,7 +276,12 @@ func main() {
 		ownContainerID, ownPodUID := resolveOwnContainerID(ctx, k8sClient)
 		// true: this entrypoint (the Kubernetes DaemonSet) bind-mounts the HOST's
 		// /sys/fs/cgroup over its own — see NewOTELMetricsManager's doc comment.
-		metricsProvider = otelmetrics.NewOTELMetricsManager(ownContainerID, ownPodUID, true)
+		metricsProvider = otelmetrics.NewOTELMetricsManager(
+			ownContainerID,
+			ownPodUID,
+			true,
+			otelmetrics.WithAlertMetricLabels(cfg.AlertMetricLabels),
+		)
 	} else {
 		logger.L().Info("metrics disabled (prometheusExporterEnabled=false and no OTEL endpoint), using no-op metrics")
 	}

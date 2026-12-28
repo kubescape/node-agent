@@ -6,7 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/armosec/armoapi-go/armotypes"
+	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The alert limit used to stop limiting after its first drop: the notified flag
@@ -95,4 +100,59 @@ func TestAlertLimitUnderConcurrentSenders(t *testing.T) {
 
 	assert.Equal(t, int64(limit), admitted.Load(), "exactly the limit must be admitted")
 	assert.Equal(t, int64(1), notified.Load(), "the notice must be decided once")
+}
+
+type recordingRateLimitMetrics struct {
+	metricsmanager.MetricsMock
+	suppressed []struct {
+		ruleID, reason string
+		labels         metricsmanager.AlertLabels
+	}
+}
+
+func (m *recordingRateLimitMetrics) ReportAlertSuppressed(ruleID, reason string, labels metricsmanager.AlertLabels) {
+	m.suppressed = append(m.suppressed, struct {
+		ruleID, reason string
+		labels         metricsmanager.AlertLabels
+	}{ruleID: ruleID, reason: reason, labels: labels})
+}
+
+func TestRateLimitForwardsAlertMetricLabels(t *testing.T) {
+	rec := &recordingRateLimitMetrics{}
+	e, err := NewHTTPExporter(HTTPExporterConfig{
+		URL:                "http://127.0.0.1:1",
+		MaxAlertsPerMinute: 1,
+	}, "", "", nil, "", armotypes.AlertSourcePlatformK8sAgent, rec)
+	require.NoError(t, err)
+
+	// Exhaust the window and mark the rate-limit alert as already sent so
+	// subsequent Send* calls report metrics without attempting an HTTP send.
+	e.alertMetrics.Lock()
+	e.alertMetrics.count = 1
+	e.alertMetrics.startTime = time.Now()
+	e.alertMetrics.isNotified = true
+	e.alertMetrics.Unlock()
+
+	e.SendRuleAlert(&types.GenericRuleFailure{
+		RuleID: "R1001",
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
+			PodNamespace:  "payments",
+			ContainerName: "checkout",
+		},
+	})
+	e.SendMalwareAlert(&mmtypes.GenericMalwareResult{
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
+			Namespace:     "security",
+			ContainerName: "scanner",
+		},
+	})
+
+	require.Len(t, rec.suppressed, 2)
+	assert.Equal(t, "R1001", rec.suppressed[0].ruleID)
+	assert.Equal(t, "rate_limit", rec.suppressed[0].reason)
+	assert.Equal(t, metricsmanager.AlertLabels{Namespace: "payments", Container: "checkout"}, rec.suppressed[0].labels)
+
+	assert.Equal(t, malwareRuleID, rec.suppressed[1].ruleID)
+	assert.Equal(t, "rate_limit", rec.suppressed[1].reason)
+	assert.Equal(t, metricsmanager.AlertLabels{Namespace: "security", Container: "scanner"}, rec.suppressed[1].labels)
 }

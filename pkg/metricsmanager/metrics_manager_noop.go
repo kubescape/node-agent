@@ -11,14 +11,14 @@ var _ MetricsManager = (*MetricsNoop)(nil)
 
 type MetricsNoop struct{}
 
-func NewMetricsNoop() *MetricsNoop                    { return &MetricsNoop{} }
-func (m *MetricsNoop) Start()                         {}
-func (m *MetricsNoop) Destroy()                       {}
-func (m *MetricsNoop) ReportEvent(_ utils.EventType)  {}
-func (m *MetricsNoop) ReportFailedEvent()             {}
-func (m *MetricsNoop) ReportRuleProcessed(_ string)   {}
-func (m *MetricsNoop) ReportRulePrefiltered(_ string) {}
-func (m *MetricsNoop) ReportRuleAlert(_ string)       {}
+func NewMetricsNoop() *MetricsNoop                             { return &MetricsNoop{} }
+func (m *MetricsNoop) Start()                                  {}
+func (m *MetricsNoop) Destroy()                                {}
+func (m *MetricsNoop) ReportEvent(_ utils.EventType)           {}
+func (m *MetricsNoop) ReportFailedEvent()                      {}
+func (m *MetricsNoop) ReportRuleProcessed(_ string)            {}
+func (m *MetricsNoop) ReportRulePrefiltered(_ string)          {}
+func (m *MetricsNoop) ReportRuleAlert(_ string, _ AlertLabels) {}
 func (m *MetricsNoop) ReportRuleEvaluationTime(_ context.Context, _ string, _ utils.EventType, _ time.Duration) {
 }
 func (m *MetricsNoop) ReportContainerStart()                                              {}
@@ -56,7 +56,7 @@ func (m *MetricsNoop) ReportSBOMScan(_, _ string)                               
 func (m *MetricsNoop) ObserveSBOMScanDuration(_, _ string, _ time.Duration)               {}
 func (m *MetricsNoop) ReportSBOMScannerRestart()                                          {}
 func (m *MetricsNoop) SetSBOMScannerReady(_ bool)                                         {}
-func (m *MetricsNoop) ReportAlertSuppressed(_, _ string)                                  {}
+func (m *MetricsNoop) ReportAlertSuppressed(_, _ string, _ AlertLabels)                   {}
 func (m *MetricsNoop) ReportSandboxPolicyExporterEvents(_ string, _ uint64)               {}
 func (m *MetricsNoop) ReportSandboxPolicyKernelEvents(_ string, _ uint64)                 {}
 func (m *MetricsNoop) ReportSandboxPolicySectionExporterEvents(_ string, _ uint64)        {}
