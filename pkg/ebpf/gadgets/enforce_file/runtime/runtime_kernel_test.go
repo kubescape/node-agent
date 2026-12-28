@@ -1358,7 +1358,13 @@ func TestGadgetOtherProcess(t *testing.T) {
 	f.denied(t, f.id, "cat /work/proc2/1/environ")
 	f.ok(t, f.id, "echo e > /work/environ && cat /work/environ >/dev/null && : < /work/proc2/$$/environ")
 	// The barrier: no new mount namespace for a task of an enforcing slot.
-	f.denied(t, f.id, "unshare -m true")
+	// Its verdict has no path, so the command names none: the deny must be
+	// pathless and come from the barrier hook.
+	from := f.mark()
+	f.deniedAt(t, f.id, "unshare -m true", pathless)
+	if !f.hookSince(from, "FILE_HOOK_ROOT_BARRIER") {
+		t.Error("unshare -m true: no root barrier verdict")
+	}
 	f.waitVerdict(t, verdict{rule: "identity/env", deny: 1, mode: 2, access: accessRead, path: "/proc/1/environ"})
 	// A path that cannot be resolved (a chroot to a directory) is judged by
 	// the otherProcess rule only for a file of another process. The audit
