@@ -247,13 +247,20 @@ earlier process still carries.
 A pod is reported bound only once all its binding entries are written. When a write fails, the pod keeps its binding id and is retried on
 the next reconcile, and it counts as newly bound until every write succeeds,
 so its socket kill runs then. The lookup socket answers for each cgroup the
-kernel already redirects. A pod also counts as newly bound when one of its
+kernel already redirects: a newly bound cgroup's owner is published before its
+row is written, so the gateway never looks up a redirected connection whose
+owner is unknown. A pod also counts as newly bound when one of its
 container cgroups gets its first entry and the pod cgroup above it is not
 bound: that container's connections were direct until then.
 
 The reconciler never changes the gate value of an entry it rewrites; that
 value belongs to the health gate. A `deny` binding's gate is always
 redirecting.
+
+A pod that is no longer bound keeps its rows until their deletion succeeds.
+Known gap: while a deletion fails and a row stays live, the pod's `bypass`
+entries are not kept: the bypass writer gets only the bound pods. Until the
+retry deletes the row, a destination the pod bypassed goes to the gateway.
 
 ## Health gate
 
@@ -604,7 +611,10 @@ and gate values as they were, until the lease runs out: then `allow` pods go
 direct (see "Node-agent lease"). On start the manager adopts them:
 
 - a pod whose cgroup is already bound keeps its binding id, and the socket
-  kill does not run for it again;
+  kill does not run for it again. Known gap: if the last process stopped after
+  it wrote a pod's first row and before that pod's kill ran, a connection the
+  pod made before the bind stays direct until it closes. A later `http` rule
+  does not close it either, because the binding is not new then;
 - the first health probe goes out at once, and renews the lease; a lease that
   ran out opens a fail-open window, so its direct connections are reset;
 - bindings pinned by an earlier version whose map definition changed are

@@ -84,3 +84,35 @@ func TestGateReportsPolicyWithoutHTTP(t *testing.T) {
 		t.Errorf("OnChange called %d times when only policyWithoutHTTP changed, want 1: a rollback must reconcile at once", changes)
 	}
 }
+
+// The lookup socket knows a newly bound cgroup's owner before its row goes live: the gateway may look a redirected
+// connection up at once, and an unknown cgroup is refused, not answered later.
+func TestReconcilerPublishesTheOwnerBeforeTheRow(t *testing.T) {
+	m := newFakeMaps()
+	r := NewReconciler(m)
+	if _, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1))}, rootA, Rotation{}, now); err != nil {
+		t.Fatal(err)
+	}
+	missing := map[uint64]bool{}
+	m.failWhen = func(cgroup uint64, _ Binding) bool {
+		if _, ok := r.Owner(cgroup); !ok {
+			missing[cgroup] = true
+		}
+		return false
+	}
+	states, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1)), pod("b", rootA, 200, policy("p", 1))}, rootA, Rotation{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 2 || !states[1].Decision.Bound {
+		t.Fatalf("states %+v", states)
+	}
+	if len(missing) != 0 {
+		t.Errorf("rows written before the lookup knew their owner: %v", missing)
+	}
+	for _, c := range []uint64{200, 201, 202} {
+		if w, ok := r.Owner(c); !ok || w.Pod != "pod-b" {
+			t.Errorf("owner of %d after Apply: %+v %v", c, w, ok)
+		}
+	}
+}
