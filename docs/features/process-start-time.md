@@ -180,6 +180,40 @@ One builder deliberately still strips it: `utils.CreateProcessTree`
 (`pkg/utils/process.go`), used by the malware manager, so malware alerts carry a
 zero start time. Tracked separately.
 
+## Consumers and the zero start time
+
+These caches and maps store state about a process, and a PID alone is reused by
+the kernel. They include `GetProcessBootTimeNs(pid)` in their key:
+
+- **Process tree cache** (`pkg/processtree/process_tree_manager.go`) uses
+  `(containerID, pid, startTimeNs)`.
+- **File hash cache** (`pkg/rulemanager/ruleadapters/creator.go`) uses
+  `(hostPath, startTimeNs)` for the PID that appears in `hostPath`.
+- **Alert bulk process map** (`pkg/exporters/alert_bulk_manager.go`) uses
+  `(pid, startTimeNs)`. Nodes within one alert chain still link to each other
+  when their start times are unknown.
+
+A zero start time means unknown. It never matches another incarnation: the tree
+and hash caches bypass lookup and storage for it, and the alert bulk map assigns
+each unknown occurrence a fresh internal key. This avoids preferring a stale
+entry over the live process, at the cost of re-reading or re-caching for
+processes whose start time was never captured. The cache TTLs, hash-cache size
+cap, and per-bulk lifecycle still bound memory in that case.
+
+Limits that remain:
+
+- Start time is read from the manager's side map when the cache is consulted. If
+  that entry was already removed after exit cleanup, the lookup is zero and
+  falls into the unknown path. If the PID was already reused and its side-map
+  entry overwritten, the lookup returns the newer start time; an alert built for
+  the previous incarnation can therefore be associated with the newer one.
+- Alert bulk trees are serialized as `armotypes.Process` with PID-keyed
+  `ChildrenMap` entries, so two incarnations of one PID cannot both appear in
+  the same merged output tree even though their cached metadata stays separate.
+- Procfs-feeder synthetic exits resolve their container ID from the process tree
+  so per-container cleanup receives them. A process outside every known
+  container still produces an exit with an empty container ID.
+
 ## A note on the wire
 
 `armotypes.Process.StartTime` is a `time.Time` tagged `omitempty`, and Go's

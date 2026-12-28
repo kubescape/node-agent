@@ -56,6 +56,11 @@ func (m *MockContainerProcessTree) GetShimPIDForProcess(pid uint32, fullTree *ma
 	return args.Get(0).(uint32), args.Bool(1)
 }
 
+func (m *MockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) string {
+	args := m.Called(pid, fullTree)
+	return args.String(0)
+}
+
 func (m *MockContainerProcessTree) GetPidByContainerID(containerID string) (uint32, error) {
 	args := m.Called(containerID)
 	return args.Get(0).(uint32), args.Error(1)

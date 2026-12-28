@@ -925,3 +925,48 @@ func TestContainerProcessTreeImpl_GetPidBranch_CarriesStartTime(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, workerStart, child.StartTime, "branch leaf must carry the source node's StartTime")
 }
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid(t *testing.T) {
+	cpt := &containerProcessTreeImpl{containerIdToShimPid: map[string]uint32{
+		"container-1": 50,
+		"container-2": 60,
+	}}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "init"},
+		50:  {PID: 50, PPID: 1, Comm: "shim-1"},
+		100: {PID: 100, PPID: 50, Comm: "nginx"},
+		101: {PID: 101, PPID: 100, Comm: "worker"},
+		60:  {PID: 60, PPID: 1, Comm: "shim-2"},
+		200: {PID: 200, PPID: 60, Comm: "redis"},
+		201: {PID: 201, PPID: 200, Comm: "redis-child"},
+		300: {PID: 300, PPID: 1, Comm: "unrelated"},
+	})
+
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(101, fullTree))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(200, fullTree))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(201, fullTree))
+	assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree))
+	assert.Empty(t, cpt.GetContainerIDForPid(999, fullTree))
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_PrefersContainerOverHost(t *testing.T) {
+	cpt := &containerProcessTreeImpl{containerIdToShimPid: map[string]uint32{
+		armotypes.HostContainerID: 0,
+		"container-1":             50,
+	}}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "systemd"},
+		2:   {PID: 2, PPID: 1, Comm: "sshd"},
+		50:  {PID: 50, PPID: 1, Comm: "shim-1"},
+		100: {PID: 100, PPID: 50, Comm: "nginx"},
+	})
+
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(2, fullTree))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(1, fullTree))
+}

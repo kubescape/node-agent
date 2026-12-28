@@ -40,9 +40,9 @@ type ProcfsFeeder struct {
 	// bootTime is /proc/stat's btime, read once at Start. Used only to derive the
 	// display-only wall-clock start time; it has whole-second resolution, which is
 	// why boot-relative nanoseconds remain the sole process-identity source.
-	bootTime           time.Time
-	running            bool
-	wg                 sync.WaitGroup
+	bootTime time.Time
+	running  bool
+	wg       sync.WaitGroup
 	// firstScan closes when the first full scan of a run has ended; see
 	// FirstScanDone. Guarded by mutex; replaced by Start only after it closed.
 	firstScan *firstScanSignal
@@ -301,10 +301,11 @@ func (pf *ProcfsFeeder) sendExitEvents(pids []uint32) {
 		if _, ok := pidSet[pid]; !ok {
 			// send exit event
 			exitEvent := conversion.ProcessEvent{
-				Type:      conversion.ExitEvent,
-				Timestamp: now,
-				PID:       pid,
-				Comm:      "exit",
+				Type:        conversion.ExitEvent,
+				Timestamp:   now,
+				PID:         pid,
+				Comm:        "exit",
+				ContainerID: pf.processTreeManager.GetContainerIDForPid(pid),
 			}
 			pf.broadcastEvent(exitEvent)
 		}

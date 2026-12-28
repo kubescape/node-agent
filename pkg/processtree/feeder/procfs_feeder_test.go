@@ -359,3 +359,23 @@ func TestProcfsFeeder_BroadcastEventWithBackpressure_Lossless(t *testing.T) {
 		t.Fatal("broadcastEventWithBackpressure did not unblock on context cancellation")
 	}
 }
+
+func TestProcfsFeeder_SendExitEventsCarriesContainerID(t *testing.T) {
+	mockManager := processtree.NewProcessTreeManagerMock()
+	mockManager.SetPidList([]uint32{101, 102})
+	mockManager.SetContainerIDForPid(101, "container-101")
+	feeder := NewProcfsFeeder(time.Second, time.Second, mockManager)
+	ch := make(chan conversion.ProcessEvent, 2)
+	feeder.Subscribe(ch)
+
+	feeder.sendExitEvents([]uint32{999})
+
+	events := make(map[uint32]conversion.ProcessEvent)
+	for range 2 {
+		event := <-ch
+		events[event.PID] = event
+	}
+	require.Equal(t, conversion.ExitEvent, events[101].Type)
+	assert.Equal(t, "container-101", events[101].ContainerID, "synthetic exits must carry the container ID for per-container cleanup")
+	assert.Empty(t, events[102].ContainerID, "a process outside any container keeps an empty container ID")
+}

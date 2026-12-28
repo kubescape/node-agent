@@ -127,6 +127,42 @@ func (c *containerProcessTreeImpl) GetShimPIDForProcess(pid uint32, fullTree *ma
 	return 0, false
 }
 
+func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) string {
+	targetNode, ok := fullTree.Load(pid)
+	if !ok {
+		return ""
+	}
+
+	c.mutex.RLock()
+	containers := make(map[string]uint32, len(c.containerIdToShimPid))
+	for containerID, shimPID := range c.containerIdToShimPid {
+		containers[containerID] = shimPID
+	}
+	c.mutex.RUnlock()
+
+	var hostID string
+	for containerID, shimPID := range containers {
+		if utils.IsHost(containerID) {
+			hostID = containerID
+			continue
+		}
+		shimNode, ok := fullTree.Load(shimPID)
+		if !ok {
+			continue
+		}
+		if c.isProcessInSubtree(targetNode, shimNode, fullTree) {
+			return containerID
+		}
+	}
+
+	if hostID != "" {
+		if hostRoot, ok := fullTree.Load(1); ok && c.isProcessInSubtree(targetNode, hostRoot, fullTree) {
+			return hostID
+		}
+	}
+	return ""
+}
+
 func (c *containerProcessTreeImpl) GetPidByContainerID(containerID string) (uint32, error) {
 	c.mutex.RLock()
 	shimPID, ok := c.containerIdToShimPid[containerID]
