@@ -3133,12 +3133,12 @@ func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool
 	return b, ok
 }
 
-// forkRefusal is one container's exec refusal that a restart repeats
-// (Controller.forkRefusals).
 // forkRefusalPassTimeout bounds all of one pass's PodPresent reads together
 // (keptForkRefusals).
 const forkRefusalPassTimeout = 2 * time.Second
 
+// forkRefusal is one container's exec refusal that a restart repeats
+// (Controller.forkRefusals).
 type forkRefusal struct {
 	pod       types.UID
 	container string
