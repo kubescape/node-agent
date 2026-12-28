@@ -3,8 +3,9 @@
 package exporters
 
 import (
-	"errors"
 	"net"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ func newGatedConn(t *testing.T) *gatedConn {
 	client, server := net.Pipe()
 	c := &gatedConn{
 		Conn:      client,
-		entered:   make(chan struct{}, 8),
-		release:   make(chan struct{}, 8),
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}, 1),
 		cancelled: make(chan struct{}),
 	}
 	t.Cleanup(func() {
@@ -48,13 +49,17 @@ func newGatedConn(t *testing.T) *gatedConn {
 func (c *gatedConn) cancel() { c.cancelOnce.Do(func() { close(c.cancelled) }) }
 
 func (c *gatedConn) Write(b []byte) (int, error) {
-	c.entered <- struct{}{}
+	// Cleanup must unblock both stages without making concurrent writers
+	// race through reconnect handling when the connection lock is removed.
 	select {
-	case <-c.release:
-		return len(b), nil
+	case c.entered <- struct{}{}:
+		select {
+		case <-c.release:
+		case <-c.cancelled:
+		}
 	case <-c.cancelled:
-		return 0, errors.New("gated write cancelled")
 	}
+	return len(b), nil
 }
 
 func (*gatedConn) SetWriteDeadline(time.Time) error { return nil }
@@ -69,13 +74,34 @@ func (c *gatedConn) waitEntered(t *testing.T, what string) {
 	}
 }
 
-// assertNotEntered fails if a Write is entered within d.
-func (c *gatedConn) assertNotEntered(t *testing.T, d time.Duration, what string) {
+// waitRuleBlocked waits for this test's rule sender to contend on connMu.
+// Check all three markers in one stack so an unrelated blocked send can't
+// satisfy the check while our sender is still waiting to be scheduled.
+func (c *gatedConn) waitRuleBlocked(t *testing.T, done <-chan struct{}) {
 	t.Helper()
-	select {
-	case <-c.entered:
-		t.Fatalf("%s reached the connection", what)
-	case <-time.After(d):
+	timeout := time.After(time.Second)
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-c.entered:
+			t.Fatal("the runtime alert reached the connection while the FIM write was stalled")
+		case <-done:
+			t.Fatal("the runtime send returned while the FIM write was stalled")
+		case <-timeout:
+			t.Fatal("the runtime send did not block on connMu in writeRawBytes")
+		case <-poll.C:
+		}
+
+		var stacks strings.Builder
+		require.NoError(t, pprof.Lookup("goroutine").WriteTo(&stacks, 2))
+		for stack := range strings.SplitSeq(stacks.String(), "\n\n") {
+			if strings.Contains(stack, "[sync.Mutex.Lock") &&
+				strings.Contains(stack, "(*SyslogExporter).writeRawBytes(") &&
+				strings.Contains(stack, ".startRuleSend.") {
+				return
+			}
+		}
 	}
 }
 
@@ -152,9 +178,7 @@ func TestSyslogExporter_StalledFimAndRuntimeAlerts(t *testing.T) {
 		conn.waitEntered(t, "the FIM alert")
 
 		runtimeDone := startRuleSend(t, shared, conn)
-		// The FIM write holds connMu, so the runtime alert cannot reach the
-		// connection until that write returns.
-		conn.assertNotEntered(t, 200*time.Millisecond, "the runtime alert, while the FIM write was stalled,")
+		conn.waitRuleBlocked(t, runtimeDone)
 
 		conn.release <- struct{}{}
 		waitClosed(t, fimDone, "the FIM send")
@@ -178,16 +202,20 @@ func TestInitExportersCreatesSeparateSyslogExporters(t *testing.T) {
 	t.Setenv("SYSLOG_PROTOCOL", "udp")
 	cfg := ExportersConfig{SyslogExporter: receiver.LocalAddr().String()}
 
-	syslogOf := func(bus *ExporterBus) *SyslogExporter {
+	initSyslog := func() *SyslogExporter {
+		t.Helper()
+		bus := InitExporters(cfg, "cluster", "node", nil, "", armotypes.AlertSourcePlatformK8sAgent, nil)
 		for _, exp := range bus.exporters {
 			if se, ok := exp.(*SyslogExporter); ok {
+				require.NotNil(t, se.conn)
+				t.Cleanup(func() { _ = se.conn.Close() })
 				return se
 			}
 		}
 		t.Fatal("bus has no syslog exporter")
 		return nil
 	}
-	runtimeBus := InitExporters(cfg, "cluster", "node", nil, "", armotypes.AlertSourcePlatformK8sAgent, nil)
-	fimBus := InitExporters(cfg, "cluster", "node", nil, "", armotypes.AlertSourcePlatformK8sAgent, nil)
-	assert.NotSame(t, syslogOf(runtimeBus), syslogOf(fimBus))
+	runtimeExporter := initSyslog()
+	fimExporter := initSyslog()
+	assert.NotSame(t, runtimeExporter, fimExporter)
 }
