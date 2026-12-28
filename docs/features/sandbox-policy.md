@@ -3376,9 +3376,18 @@ Unselected. Another container's start does not clear it.
 
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
-"requires the exec restart fence". A Strict pod whose only enforcement is exec
-(no privilege, network or file section) stays refused (D1), with or without
-the fence. Pre-existing tasks are never adopted (owner OD-3(a)).
+"requires the exec restart fence". A Strict pod whose only Strict section is exec
+(no privilege, network or file section, and every gate-Strict policy of the pod
+is Strict for exec) is admitted while the fence is active and adopted, and
+refused without it (D2). It gets no pod mark: each container's exec route is
+bound at `StartContainer` (only a confirmed bind starts it; the pod is listed
+`NotStartGated` until then) and the fence covers it across a node-agent
+restart; before `StartContainer` the container runs nothing. Owner decision,
+2026-12-27: this reverses the earlier ruling that refused such a pod (D1)
+with or without the fence. A Strict pod with no section a pod mark holds whose
+strictness is not in exec (for example an enforce identity section that
+expands to nothing, next to an Audit exec policy; `StrictNotExec`) stays
+refused (D1). Pre-existing tasks are never adopted (owner OD-3(a)).
 
 The next full refresh classifies the container again with every other one:
 the prestart registry feeds its census until the API reports the container
@@ -3709,6 +3718,17 @@ that is not `Off`:
   a stop report keeps its `AgentStopping` Ready. An Audit policy gets only the
   condition. The Strict demotion is node-wide: it does not wait for a pod to be
   selected, since the next pod created would start without the gate.
+- with the gate off (not built, or `sandboxPolicyStartGateEnabled` unset, the
+  default): a policy that is Strict for exec (enforce with exec rules, or an
+  exec rule or default overridden to enforce; a report whose caller did not
+  say counts as Strict) is `Degraded` with reason `ExecBoundAfterStart`,
+  whose message names the start gate: exec is bound after each container
+  starts, so a container that forks before its bind is refused and its execs
+  fail closed (it may crash-loop). Ready is unchanged. An Audit exec policy,
+  a policy with no Strict exec and an Off policy get nothing. A gate that is
+  configured but failed to enable is not off: it reports `Unavailable` above,
+  and never `ExecBoundAfterStart`. Owner decision 3 on SUB-10285; the gate
+  stays off by default.
 
 **Pods created or started ungated (`UngatedStart`).** A pod whose container the
 runtime created while the gate was not connected stays visible after the

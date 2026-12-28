@@ -261,7 +261,9 @@ const (
 	// StateNotStartGated: a Selected pod that is not Strict for the gate
 	// (Audit policies, or an enforce policy whose only section is http:
 	// owner batch 7 F2) with no section a pod mark can hold (sources, exec
-	// or http only, or different sets per container).
+	// or http only, or different sets per container). A Strict pod whose
+	// only Strict section is exec is listed so too until each container's
+	// start-time exec bind confirms (strictRefusal).
 	StateNotStartGated PodState = "NotStartGated"
 	// StateAuditDegraded: an Audit section admitted on its pending mark
 	// (owner decision D9(a)): the accounting is degraded until it binds.
@@ -1024,10 +1026,17 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 // next agent restart). nil when the pod has no Strict policy or none of
 // these. fenceActive is Gate.ExecFenceActive.
 //
-// A Strict pod with exec rules and no section a pod mark holds stays
-// refused (D1) even with the fence active (owner ruling for S8b): the
-// refresh's unmark and the Synchronize proof treat such a pod as not
-// Strict, and are not changed.
+// A Strict pod whose only Strict section is exec (every gate-Strict policy
+// is Strict for exec: StrictNotExec false) and no section a pod mark holds
+// is admitted while the fence is active and adopted (owner decision
+// 2026-12-27, reversing the S8b ruling that refused it, D1). It never has a
+// pod mark: the refresh's unmark and the Synchronize proof treat it as a
+// pod with no section, as before. Its exec is covered by the container's
+// start-time bind (startExec: only a confirmed bind admits a Strict
+// container) and, across an agent restart, by the fence, whose census row
+// that bind writes; before StartContainer the container runs nothing. Any
+// other Strict pod with no section stays refused (D1), and without the
+// fence D2 refuses first.
 //
 // The start gate never covers http: no pod mark holds it, and the gateway
 // binds a pod after it starts. An enforce policy whose only section is http
@@ -1055,14 +1064,14 @@ func strictRefusal(c sandboxpolicy.PodClassification, fenceActive bool) error {
 		return errors.New("a Strict pod with a container in the pod cgroup (or one the gate cannot place) is refused (D1)")
 	case c.Exec && !fenceActive:
 		return errors.New("a Strict pod with exec rules is refused: it requires the exec restart fence, which is not active (D2)")
-	case len(c.Sections) == 0:
+	case len(c.Sections) == 0 && (!c.Exec || c.StrictNotExec):
 		return errors.New("a Strict pod with no section a pod mark can hold is refused (D1)")
 	}
 	return nil
 }
 
 // unmarkFailed decides a pod that is admitted as not start-gated (Selected,
-// not Strict, no section a pod mark holds) when removing its older mark
+// not Strict or Strict for exec only, no section a pod mark holds) when removing its older mark
 // failed (unmarkErr). The pod is refused while that mark may deny: when
 // the gate holds a Strict one, or cannot tell what it holds (fail-closed).
 // An older Audit mark never blocks (D9(a); Copilot round 3 review MEDIUM):
@@ -1301,8 +1310,9 @@ func (p *Plugin) reportSandbox(ctx context.Context, epoch uint64, pod *api.PodSa
 		}
 		if len(c.Sections) == 0 {
 			// Not Strict for the gate (Audit, or an enforce policy whose
-			// only section is http: batch 7 F2; a Strict one was refused
-			// above): nothing a pod mark holds, and it never blocks. An older mark (a Strict one)
+			// only section is http: batch 7 F2), or Strict for exec only
+			// under the fence (strictRefusal; its containers bind at
+			// StartContainer): nothing a pod mark holds. An older mark (a Strict one)
 			// goes first, as for an Unselected pod: the pod is never
 			// admitted as not start-gated while it still denies (D9(a);
 			// Copilot #1176 4792357641).

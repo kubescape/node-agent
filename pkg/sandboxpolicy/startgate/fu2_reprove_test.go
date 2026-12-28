@@ -66,11 +66,14 @@ func TestFU2ReproveAfterTheLastHeldSandbox(t *testing.T) {
 }
 
 // TestFU2StrictSectionlessRefusalKeepsTheMark (rev-b LOW-3): a Strict pod
-// with no section a pod mark holds is refused at RunPodSandbox and
-// CreateContainer (D1) and the handler leaves its mark. The refresh decides
-// it on both of its paths with one rule (owner batch 18 read fail-closed):
-// the exec-only one is unmarked, the sources one keeps its mark
-// (TestFU2UnmarkPathsAgree in the integration package).
+// with no section a pod mark holds and no exec rules, or with sources, is
+// refused at RunPodSandbox and CreateContainer (D1) and the handler leaves
+// its mark. The refresh decides it on both of its paths with one rule
+// (owner batch 18 read fail-closed): the sectionless one is unmarked, the
+// sources one keeps its mark (TestFU2UnmarkPathsAgree in the integration
+// package). A Strict pod whose only Strict section is exec is admitted
+// under the active fence (owner decision 2026-12-27) and its older mark
+// goes, as the refresh would remove it.
 func TestFU2StrictSectionlessRefusalKeepsTheMark(t *testing.T) {
 	for _, c := range []sandboxpolicy.PodClassification{withShape(sel(true), sandboxpolicy.ShapeSources), noSections(sel(true))} {
 		g := &fakeGate{classes: []sandboxpolicy.PodClassification{c}, holdsMark: true, heldStrict: true}
@@ -85,5 +88,17 @@ func TestFU2StrictSectionlessRefusalKeepsTheMark(t *testing.T) {
 		if n := g.count("Unmark"); n != 0 {
 			t.Fatalf("a refusing handler unmarked the pod: %v", g.calls)
 		}
+	}
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, holdsMark: true, heldStrict: true, fenceActive: true}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	if err := p.RunPodSandbox(t.Context(), testPod("sb1")); err != nil {
+		t.Fatalf("exec only, fence active: RunPodSandbox: %v", err)
+	}
+	if _, _, err := p.CreateContainer(t.Context(), testPod("sb1"), testContainer("app")); err != nil {
+		t.Fatalf("exec only, fence active: CreateContainer: %v", err)
+	}
+	if n := g.count("Unmark"); n != 2 {
+		t.Fatalf("exec only, fence active: calls %v, want its older mark removed by both handlers", g.calls)
 	}
 }

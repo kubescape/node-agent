@@ -218,23 +218,63 @@ func TestS8aNotSelectedAdmits(t *testing.T) {
 	}
 }
 
-// TestS8bStrictExecOnlyStaysRefused (owner ruling): a Strict pod whose only
-// enforcement is exec stays refused (D1) even with the fence active; no
-// bind is tried.
-func TestS8bStrictExecOnlyStaysRefused(t *testing.T) {
-	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+// TestS8bStrictExecOnlyUnderFence (owner decision 2026-12-27, reversing
+// the S8b ruling): a Strict pod whose only Strict section is exec is
+// admitted by every handler while the exec restart fence is active, and
+// its container starts only on a confirmed exec bind. Without the fence it
+// is refused (D2); with a gate-Strict policy that is not Strict for exec
+// (StrictNotExec) it stays refused (D1), with no bind tried.
+func TestS8bStrictExecOnlyUnderFence(t *testing.T) {
+	execOnly := noSections(withExec(sel(true)))
+	handlers := func(p *Plugin) []error {
+		errs := []error{p.RunPodSandbox(t.Context(), testPod("sb7"))}
+		_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
+		return append(errs, err, p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")))
+	}
 	var alerts []Alert
+
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
 	p := configured(t, g, &alerts)
-	errs := []error{p.RunPodSandbox(t.Context(), testPod("sb7"))}
-	_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
-	errs = append(errs, err, p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")))
-	for i, err := range errs {
-		if err == nil || !strings.Contains(err.Error(), "(D1)") {
-			t.Fatalf("handler %d: %v", i, err)
+	for i, err := range handlers(p) {
+		if err != nil {
+			t.Fatalf("fence active: handler %d: %v", i, err)
 		}
 	}
-	if g.count("BindExec") != 0 {
-		t.Fatalf("calls %v", g.calls)
+	if g.count("BindExec") != 1 {
+		t.Fatalf("fence active: calls %v, want one BindExec at StartContainer", g.calls)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("fence active: a confirmed bind left the pod listed: %+v", st)
+	}
+
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bindErr: errors.New("capacity")}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("fence active, bind failed: StartContainer %v, want a refusal", err)
+	}
+	if st, _ := statusOf(p, "pod-uid"); st.State != StateFaulted {
+		t.Fatalf("fence active, bind failed: status %+v, want Faulted", st)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		class sandboxpolicy.PodClassification
+		fence bool
+		want  string
+	}{
+		{name: "no fence", class: execOnly, want: "(D2)"},
+		{name: "strict beyond exec", class: func() sandboxpolicy.PodClassification { c := execOnly; c.StrictNotExec = true; return c }(), fence: true, want: "(D1)"},
+	} {
+		g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.class}, fenceActive: tc.fence, bind: ExecBindResult{Confirmed: true}}
+		p := configured(t, g, &alerts)
+		for i, err := range handlers(p) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: handler %d: %v, want %s", tc.name, i, err, tc.want)
+			}
+		}
+		if g.count("BindExec") != 0 {
+			t.Fatalf("%s: calls %v", tc.name, g.calls)
+		}
 	}
 }
 

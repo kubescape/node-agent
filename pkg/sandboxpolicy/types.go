@@ -623,6 +623,25 @@ func PolicyExecFrom(ctx context.Context) (hasExec, known bool) {
 	return hasExec, known
 }
 
+type policyExecStrictKey struct{}
+
+// WithPolicyExecStrict tells a StatusWriter whether the policy whose report
+// it writes makes its containers' exec class Strict (execStrict). The
+// controller sets it on every WriteStatus.
+func WithPolicyExecStrict(ctx context.Context, strict bool) context.Context {
+	return context.WithValue(ctx, policyExecStrictKey{}, strict)
+}
+
+// PolicyExecStrictFrom returns what WithPolicyExecStrict recorded, or true
+// when the caller did not say (fail-closed: a writer then reports what a
+// Strict exec policy lacks).
+func PolicyExecStrictFrom(ctx context.Context) bool {
+	if strict, ok := ctx.Value(policyExecStrictKey{}).(bool); ok {
+		return strict
+	}
+	return true
+}
+
 // PolicyGateClass is how the start gate treats the pods a policy selects
 // (gateStrict), for status writers.
 type PolicyGateClass int

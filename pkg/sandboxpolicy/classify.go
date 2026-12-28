@@ -202,7 +202,13 @@ type PodClassification struct {
 	// policy other than an http-only one, or an Audit policy that overrides
 	// a rule or default of a section other than http to enforce.
 	Strict bool
-	Shape  PodShape
+	// StrictNotExec: a selecting gate-Strict policy is not Strict for exec
+	// (execStrict false), so its strictness is in a section other than exec
+	// and http. With no section a pod mark holds, the gate refuses such a
+	// pod (D1); a pod whose gate-Strict policies are all Strict for exec is
+	// admitted under the exec restart fence (owner decision 2026-12-27).
+	StrictNotExec bool
+	Shape         PodShape
 	// Policies are the identities of the policies that select a container
 	// of the pod, sorted by UID (Selected only). The start gate's status
 	// attributes a pod's state to them.
@@ -554,6 +560,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			selecting[p.identity.UID] = p.identity
 			specs[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
+			out.StrictNotExec = out.StrictNotExec || p.gateStrict() && !p.execStrict()
 			out.Exec = out.Exec || p.hasExec()
 			if pc.Name == req.Container && p.execStrict() {
 				out.ContainerExecStrict = true
@@ -745,7 +752,9 @@ func clonePtr[T any](v *T) *T {
 // before the removal, and what it requested are in p.identityStatus. An
 // identity section counts even when it expands to nothing (an allow default
 // with no rules), so an enforce policy with identity, alone or next to http, is
-// Strict; with no section a pod mark holds, the gate refuses its pod (D1).
+// Strict; with no section a pod mark holds, the gate refuses its pod (D1)
+// unless every gate-Strict policy of the pod is Strict for exec
+// (StrictNotExec).
 func (p desiredPolicy) gateStrict() bool {
 	s := p.spec
 	switch s.Mode {
