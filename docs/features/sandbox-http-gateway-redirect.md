@@ -205,6 +205,14 @@ bypass the gateway.
   template alone does not protect running pods. See
   [sandbox-gateway-bypass.md](sandbox-gateway-bypass.md).
 
+  The annotation does not make the bind seamless. A refresh binds the pod
+  first and writes its bypass entries after, so an API connection opened in
+  that short interval goes to the gateway and fails. After a node-agent
+  restart the API server's addresses are read again; until that read
+  succeeds, the `kubernetes-api` entry has no addresses and API connections
+  fail the same way. Clients retry, so this is usually a short error, not a
+  lasting one.
+
   On a gateway rollback the older gateway answers without
   `policyWithoutHTTP`. A change of that value starts a reconcile at once, which
   unbinds these pods. Until then, the older gateway resets their new
