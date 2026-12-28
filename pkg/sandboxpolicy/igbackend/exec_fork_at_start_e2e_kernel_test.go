@@ -78,17 +78,31 @@ func TestExecForkAtStartE2EKernel(t *testing.T) {
 		t.Logf("source close: %v", source.Close())
 	}()
 	pods := os.Getenv("IG_EXEC_E2E_PODS")
+	// podsCmd is bounded by ctx; WaitDelay bounds the wait for pipes a
+	// killed pods.sh left to its children.
+	podsCmd := func(ctx context.Context, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, pods, args...)
+		cmd.WaitDelay = 10 * time.Second
+		return cmd
+	}
+	// cleanup removes a pod with its own bounded context: the test's ctx is
+	// canceled (deferred) before t.Cleanup runs.
+	cleanup := func(name string) {
+		t.Cleanup(func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer ccancel()
+			out, err := podsCmd(cctx, "remove", name).CombinedOutput()
+			t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
+		})
+	}
 	run := func(args ...string) string {
 		t.Helper()
-		out, err := exec.Command(pods, args...).Output()
+		out, err := podsCmd(ctx, args...).Output()
 		require.NoError(t, err, "pods.sh %v", args)
 		return strings.TrimSpace(string(out))
 	}
 	pod := func(cmd, name string) string {
-		t.Cleanup(func() {
-			out, err := exec.Command(pods, "remove", name).CombinedOutput()
-			t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
-		})
+		cleanup(name)
 		id := run(cmd, name, "fork-serve")
 		require.True(t, fullContainerID(id), "%s %s: %q", cmd, name, id)
 		return id
@@ -123,7 +137,7 @@ func TestExecForkAtStartE2EKernel(t *testing.T) {
 	t.Logf("FAS after start: %v", err)
 	require.True(t, errors.As(err, &refused) && refused.Reason == fullruntime.AdoptionRefusedIdentity, "after start: %v, want an AdoptionIdentity refusal", err)
 	_, _ = backend.Withdraw(ctx, after)
-	removed, err := exec.Command(pods, "remove", "fas-after").CombinedOutput()
+	removed, err := podsCmd(ctx, "remove", "fas-after").CombinedOutput()
 	require.NoError(t, err, "remove fas-after: %s", removed)
 
 	// At start: an NRI plugin binds the container in its StartContainer
@@ -161,11 +175,8 @@ func TestExecForkAtStartE2EKernel(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, nri.Start(ctx))
 	t.Cleanup(nri.Stop)
-	t.Cleanup(func() {
-		out, err := exec.Command(pods, "remove", "fas-start").CombinedOutput()
-		t.Logf("remove fas-start: %v %s", err, strings.TrimSpace(string(out)))
-	})
-	created, createErr := exec.Command(pods, "create", "fas-start", "fork-serve").Output()
+	cleanup("fas-start")
+	created, createErr := podsCmd(ctx, "create", "fas-start", "fork-serve").Output()
 	nri.Stop()
 	var at startBind
 	select {
