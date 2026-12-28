@@ -406,9 +406,17 @@ func TestForkRefusalSelectionOnAPILabels(t *testing.T) {
 				healthy.NamespaceLabels = tc.namespaceLabels
 			}
 			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{healthy}, nil })
-			r := w.reports["cluster"].Status.Conditions[0]
-			if kept := len(c.forkRefusals) == 1 && r.Reason == ExecForkedBeforeBind; kept != tc.kept {
-				t.Fatalf("kept %v, want %v: %+v, records %v", kept, tc.kept, r, c.forkRefusals)
+			// The record count and the reason separately: a record kept
+			// but not reported must fail a drop case too.
+			want := 0
+			if tc.kept {
+				want = 1
+			}
+			if len(c.forkRefusals) != want {
+				t.Fatalf("records %v, want %d", c.forkRefusals, want)
+			}
+			if r := w.reports["cluster"].Status.Conditions[0]; (r.Reason == ExecForkedBeforeBind) != tc.kept {
+				t.Fatalf("reason %s, want ExecForkedBeforeBind %v: %+v", r.Reason, tc.kept, r)
 			}
 		})
 	}
