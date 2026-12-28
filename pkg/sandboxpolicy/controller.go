@@ -3135,6 +3135,10 @@ func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool
 
 // forkRefusal is one container's exec refusal that a restart repeats
 // (Controller.forkRefusals).
+// forkRefusalPassTimeout bounds all of one pass's PodPresent reads together
+// (keptForkRefusals).
+const forkRefusalPassTimeout = 2 * time.Second
+
 type forkRefusal struct {
 	pod       types.UID
 	container string
@@ -3189,6 +3193,11 @@ func (c *Controller) keptForkRefusals(ctx context.Context, policies []desiredPol
 		strict[p.identity.UID] = p.execStrict()
 		byUID[p.identity.UID] = p
 	}
+	// One deadline for the whole pass: during an API outage each kept record
+	// would otherwise hold the controller lock for its own PodPresent timeout.
+	// Once it expires the remaining reads fail at once (unknown: kept).
+	ctx, cancel := context.WithTimeout(ctx, forkRefusalPassTimeout)
+	defer cancel()
 	for k, rec := range c.forkRefusals {
 		if !desired[k.policy] || c.options.PodPresent == nil {
 			delete(c.forkRefusals, k)

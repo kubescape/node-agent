@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -255,5 +256,39 @@ func TestForkRefusalDroppedWhenPolicyStopsSelecting(t *testing.T) {
 	}
 	if r := ready(); r.Reason == ExecForkedBeforeBind || len(c.forkRefusals) != 0 {
 		t.Fatalf("relabelled pod: %+v, records %v", r, c.forkRefusals)
+	}
+}
+
+// #1456 review: PodPresent reads the API under the controller lock. During an
+// outage every kept record would wait its own timeout; one deadline bounds
+// the whole pass, and every record whose read failed is kept.
+func TestForkRefusalPassSharesOneDeadline(t *testing.T) {
+	ctx := context.Background()
+	c, b, w, _ := setup(t, policy("policy", "ns"))
+	c.options.PodPresent = func(ctx context.Context, _, _ string, _ types.UID) (map[string]string, bool, error) {
+		<-ctx.Done()
+		return nil, false, ctx.Err()
+	}
+	b.failKeys = map[string]bool{}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	var refused []Binding
+	for i := range 4 {
+		r := binding()
+		r.ContainerID, r.CgroupID, r.PodUID, r.PodName = fmt.Sprintf("container-%d", i), uint64(20+i), types.UID(fmt.Sprintf("pod-%d", i)), fmt.Sprintf("pod-%d", i)
+		b.failKeys[bindingKey(r)] = true
+		refused = append(refused, r)
+	}
+	_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return refused, nil })
+	if len(c.forkRefusals) != len(refused) {
+		t.Fatalf("records %v", c.forkRefusals)
+	}
+	start := time.Now()
+	_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil })
+	if d := time.Since(start); d > forkRefusalPassTimeout+time.Second {
+		t.Fatalf("the pass took %v for %d records, want about one deadline (%v)", d, len(refused), forkRefusalPassTimeout)
+	}
+	if r := w.reports["policy"].Status.Conditions[0]; len(c.forkRefusals) != len(refused) || r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("%+v, records %v", r, c.forkRefusals)
 	}
 }
