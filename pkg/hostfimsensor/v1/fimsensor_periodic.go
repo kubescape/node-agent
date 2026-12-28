@@ -56,16 +56,6 @@ func (h *HostFimSensorPeriodic) Start() error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Initialize batch collector
-	h.batchCollector = newBatchCollector(h.exporter, h.config.BatchConfig.MaxBatchSize, h.config.BatchConfig.BatchTimeout)
-	h.batchCollector.start()
-
-	// Initialize de-duplication cache if enabled
-	if h.config.DedupConfig.DedupEnabled {
-		h.dedupCache = newDedupCache(h.config.DedupConfig.DedupTimeWindow, h.config.DedupConfig.MaxCacheSize)
-		h.dedupCache.start()
-	}
-
 	// Initialize snapshot managers for each configured directory
 	h.directorySnapshots = make(map[string]*filetree.SnapshotManager)
 
@@ -94,9 +84,18 @@ func (h *HostFimSensorPeriodic) Start() error {
 		helpers.Int("directory_count", len(h.config.PathConfigs)))
 
 	if err := h.performInitialScan(); err != nil {
-		h.batchCollector.stop()
 		h.cleanup()
 		return fmt.Errorf("failed to create initial snapshots: %w", err)
+	}
+
+	// A rejected baseline can be retried. Start the workers only after it succeeds.
+	h.batchCollector = newBatchCollector(h.exporter, h.config.BatchConfig.MaxBatchSize, h.config.BatchConfig.BatchTimeout)
+	h.batchCollector.start()
+
+	// Initialize de-duplication cache if enabled
+	if h.config.DedupConfig.DedupEnabled {
+		h.dedupCache = newDedupCache(h.config.DedupConfig.DedupTimeWindow, h.config.DedupConfig.MaxCacheSize)
+		h.dedupCache.start()
 	}
 
 	// Start periodic scanning

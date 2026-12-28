@@ -14,7 +14,7 @@ The periodic scanner backend periodically scans directories at configurable inte
 - **Configurable Limits**: Maximum scan depth, file size limits, and snapshot node count limits
 - **Pattern-based Exclusions**: Glob patterns to exclude temporary or system files
 - **Symlink Handling**: Optional symlink following with configurable behavior
-- **Memory Management**: Automatic cleanup when snapshot limits are exceeded
+- The scanner retains the last accepted snapshot when a scan exceeds `MaxSnapshotNodes`.
 
 ## Architecture
 
@@ -81,7 +81,31 @@ fimConfig := config.HostFimConfig{
 - `IncludeHidden`: Whether to include hidden files (default: false)
 - `ExcludePatterns`: Glob patterns to exclude (default: `["*.tmp", "*.log.*", "*.swp", "*.bak"]`)
 - `MaxFileSize`: Maximum file size to track (default: 100MB)
-- `FollowSymlinks`: Whether to follow symbolic links (default: false)
+- `FollowSymlinks` defaults to `false`. The scanner skips symbolic links, including
+  intermediate components of a configured path. Configure the real directory
+  if your path includes a link. Enabling this option allows links to point
+  outside the configured directory. Only enable it for trusted paths.
+
+When a path cannot be inspected, the scanner logs the error and retains its
+last known state while continuing to scan other paths. An error that rejects
+the whole snapshot leaves the previous snapshot in place; other configured
+roots continue to be scanned. A missing path or a
+prefix that resolves to a non-directory is treated as absent, unless the
+prefix is a disallowed symlink. When following links, a descendant symlink
+loop or a target with a non-directory prefix is skipped; a loop at the
+configured root is an error. If the initial scan cannot inspect a configured
+root, the periodic sensor reports an error when starting.
+
+The scanner holds an open directory descriptor for each level of the active
+path. If the process runs out of descriptors, the scan fails for that root.
+Reduce `MaxScanDepth` or increase the process file descriptor limit if this
+happens repeatedly.
+
+The scanner checks the file identity, size, modification time and status-change
+time before returning a hash. Even a metadata-only change can make that check
+fail. The scanner still generates the event with an empty hash. A later scan
+with no changes does not resend the event. These checks reduce stale hashes
+but cannot guarantee an atomic snapshot during a write.
 
 #### PathConfig
 

@@ -2,8 +2,11 @@
 
 package filetree
 
-import "time"
+import (
+	"os"
+	"time"
+)
 
-func birthTime(string, uint64) time.Time {
+func birthTime(*os.File) time.Time {
 	return time.Time{}
 }

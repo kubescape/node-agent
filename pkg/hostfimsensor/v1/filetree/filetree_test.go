@@ -184,3 +184,28 @@ func TestTreeComparator(t *testing.T) {
 	events := comparator.ConvertToFimEvents(changes, "")
 	assert.Equal(t, len(changes), len(events))
 }
+
+// Keep the directory open across the exact point at which a prefix is replaced.
+func TestSnapshotDescendsFromOpenedDirectory(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "watched")
+	require.NoError(t, os.Mkdir(root, 0755))
+	child := filepath.Join(root, "file")
+	require.NoError(t, os.WriteFile(child, []byte("old"), 0600))
+	dir, err := os.Open(root)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, dir.Close()) }()
+
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, "file"), []byte("replacement"), 0600))
+	require.NoError(t, os.Rename(root, root+".old"))
+	require.NoError(t, os.Symlink(other, root))
+
+	sm := NewSnapshotManager(100, SnapshotConfig{MaxScanDepth: 3, MaxFileSize: 1024})
+	tree := NewFileTree()
+	tree.SetRoot(NewFileNode("/", root, true))
+	require.NoError(t, sm.buildTreeRecursive(child, tree, 1, tree.GetRoot(), nil, dir))
+	entry := tree.FindNode("file")
+	require.NotNil(t, entry)
+	require.Equal(t, int64(len("old")), entry.Size)
+}
