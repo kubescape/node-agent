@@ -96,6 +96,28 @@ type BindingRefusedError struct {
 // Strict once the refused container's cgroup is empty.
 const ExecBindingCapacityExhausted = "ExecBindingCapacityExhausted"
 
+// refusedFor returns the first BindingRefusedError in err with reason, also
+// behind another refusal that errors.As would find first.
+func refusedFor(err error, reason string) *BindingRefusedError {
+	switch u := err.(type) {
+	case nil:
+		return nil
+	case *BindingRefusedError:
+		if u.Reason == reason {
+			return u
+		}
+		return nil
+	case interface{ Unwrap() []error }:
+		for _, inner := range u.Unwrap() {
+			if r := refusedFor(inner, reason); r != nil {
+				return r
+			}
+		}
+		return nil
+	}
+	return refusedFor(errors.Unwrap(err), reason)
+}
+
 func (e *BindingRefusedError) Error() string {
 	return fmt.Sprintf("%s binding refused: %s", e.Section, e.Detail)
 }

@@ -597,6 +597,15 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 	}
 	status.Conditions = []metav1.Condition{{Type: "Ready", Status: ready, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now}}
+	// An exec binding refused at the node's binding limit names the slot
+	// holders (the refusal's Detail, counts first) also when another reason
+	// wins Ready, for example ProtectionUnconfirmed of a policy whose other
+	// sections bound.
+	if capacity := refusedFor(failure, ExecBindingCapacityExhausted); capacity != nil && reason != ExecBindingCapacityExhausted && p.spec.Mode != api.ModeOff {
+		summary, truncated := boundedText(capacity.Detail, api.MaxStatusDiagnosticLength)
+		status.Truncated = status.Truncated || truncated
+		status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecBindingCapacity", Status: metav1.ConditionTrue, Reason: ExecBindingCapacityExhausted, Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
+	}
 	if ioUringHeld > 0 {
 		// An Audit binding with io_uring rings opened before it binds (a
 		// Strict one is refused, reason IoUringHeld): report it here.
@@ -1388,7 +1397,7 @@ func execSlotLeakMessage(rep ExecRootReport) string {
 // A condition that reports a protection gap is never cut while one of the
 // later ones survives. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "StartGatePods", "StartGateUnavailable",
-	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable",
+	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecBindingCapacity", "ExecLoaderAllowed", "ExecMappingsNotEnforceable",
 	"AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision", "ExecBindingHeld", ExecStrictEligible}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by

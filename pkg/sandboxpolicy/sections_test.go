@@ -177,9 +177,25 @@ func TestSectionBackendExecCapacityReason(t *testing.T) {
 			if failure == nil {
 				t.Fatal("a refused exec binding must fail")
 			}
-			ready := c.report(p, failure).Status.Conditions[0]
+			conds := c.report(p, failure).Status.Conditions
+			ready := conds[0]
 			if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
 				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
+			}
+			// The slot holders reach the status either way (SUB-10935): in
+			// Ready when it names the refusal, else in ExecBindingCapacity.
+			var capacity *metav1.Condition
+			for i := range conds {
+				if conds[i].Type == "ExecBindingCapacity" {
+					capacity = &conds[i]
+				}
+			}
+			if tc.reason == ExecBindingCapacityExhausted {
+				if capacity != nil || !strings.Contains(ready.Message, "binding limit reached") {
+					t.Fatalf("ready %+v, capacity condition %+v", ready, capacity)
+				}
+			} else if capacity == nil || capacity.Reason != ExecBindingCapacityExhausted || capacity.Message != "binding limit reached" {
+				t.Fatalf("capacity condition %+v in %+v", capacity, conds)
 			}
 		})
 	}
