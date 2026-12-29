@@ -15,6 +15,20 @@ const (
 // sandboxPolicyMaxOwners key (a legacy key nothing reads).
 const SandboxPolicyMaxOwnersDefault = 2
 
+// SandboxPolicyExecBindingSlotsMax is the most exec binding slots the shared
+// exec product object addresses (IG fullruntime.SharedProductMaxBindings),
+// and the default of sandboxPolicyExecBindingSlots.
+const SandboxPolicyExecBindingSlotsMax = 32
+
+// ValidateExecBindingSlots refuses a sandboxPolicyExecBindingSlots outside 1
+// to SandboxPolicyExecBindingSlotsMax. It is never clamped.
+func ValidateExecBindingSlots(n int) error {
+	if n < 1 || n > SandboxPolicyExecBindingSlotsMax {
+		return fmt.Errorf("sandboxPolicyExecBindingSlots %d must be between 1 and %d", n, SandboxPolicyExecBindingSlotsMax)
+	}
+	return nil
+}
+
 // SandboxSharedImage is one entry of the deprecated
 // sandboxPolicySharedImages key: an image reference, a profile file and a
 // manifest digest. The default build ignores it (the product image is
@@ -40,6 +54,8 @@ type SandboxSharedProduct struct {
 	// ImageProcRoot and ImageHostRoot locate the host procfs and root as
 	// mounted into the agent (empty: /host/proc and /host).
 	ImageProcRoot, ImageHostRoot string
+	// ExecBindingSlots is sandboxPolicyExecBindingSlots (validated).
+	ExecBindingSlots int
 }
 
 // SandboxSharedProductFrom validates the product keys LoadConfig decoded into
@@ -51,7 +67,13 @@ type SandboxSharedProduct struct {
 // keys are ignored, so an entry is not validated); any other engine value is
 // still refused.
 func SandboxSharedProductFrom(e SandboxPolicyEngineConfig) (SandboxSharedProduct, error) {
-	c := SandboxSharedProduct{Engine: e.Engine, Images: e.SharedImages, ImageProcRoot: e.SharedImageProcRoot, ImageHostRoot: e.SharedImageHostRoot}
+	c := SandboxSharedProduct{Engine: e.Engine, Images: e.SharedImages, ImageProcRoot: e.SharedImageProcRoot, ImageHostRoot: e.SharedImageHostRoot, ExecBindingSlots: e.ExecBindingSlots}
+	if c.ExecBindingSlots == 0 {
+		c.ExecBindingSlots = SandboxPolicyExecBindingSlotsMax // not from LoadConfig: unset, the default
+	}
+	if err := ValidateExecBindingSlots(c.ExecBindingSlots); err != nil {
+		return c, err
+	}
 	if e.SharedProfileFile != "" {
 		// Whatever the engine: a configuration that names its own profile
 		// never runs silently on another profile.

@@ -84,7 +84,7 @@ Copy the three to the guest. Common environment:
 
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
-  IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
+  IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg512 \
   IG_EXEC_E2E_DIGEST=sha256:<manifest> \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
@@ -219,9 +219,17 @@ IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_ROUNDS=3 \
   ./igbackend.test -test.run '^TestExecSlotRecycleE2EKernel$' -test.v -test.count=1 -test.timeout 40m
 ```
 
+`IG_EXEC_E2E_SLOTS` (1 to 32, default unset: the image's 32) loads the node
+with that many binding slots, through IG's `ProfileWithBindings`, as
+`sandboxPolicyExecBindingSlots` does. The run then fills `n - 1` slots, and the
+refused pod's capacity refusal must be `ExecBindingCapacityExhausted` with
+"of n held by IG" in its message (a `CAPACITY` line). A value IG refuses fails
+the test. For example `IG_EXEC_E2E_SLOTS=4` binds the refused pod and 3 fresh
+pods, refuses the 5th, and binds it once the refused pod's slot is released.
+
 Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
 reason). While the refused pod runs, the test binds fresh `serve` pods into
-every other slot (`Bindings - 1`, 31 in the product). IG releases a refused
+every other slot (`Bindings - 1`, 31 in the product at the default 32 slots). IG releases a refused
 slot once its TASK account drained (IG `fullruntime` README, "Refused
 adoptions"): under Strict once the cgroup is empty, under Audit at once for
 `fork` (no task was marked) and once the marked init exits for `userns`. So
@@ -424,7 +432,7 @@ IG_EXEC_E2E_SOAK=10m ./igbackend.test -test.run '^TestExecSwitchSoakE2EKernel$' 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `IG_EXEC_E2E_SOAK` | (required) | duration |
-| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg128 binds 32) |
+| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg512 binds 32) |
 | `IG_EXEC_E2E_SOAK_LOOPS` | 1 | births loops per pod |
 | `IG_EXEC_E2E_SOAK_SLEEP` | 0.004 | seconds between turns |
 | `IG_EXEC_E2E_SOAK_RATE` | 400 | births/s the run must reach (90%) |

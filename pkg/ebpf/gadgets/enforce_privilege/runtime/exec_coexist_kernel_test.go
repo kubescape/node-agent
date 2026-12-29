@@ -17,7 +17,7 @@ package runtime
 //	PRIVILEGE_KERNEL_TEST=1, PRIVILEGE_IMAGE_ARCHIVE, PRIVILEGE_IMAGE  as in runtime_kernel_test.go
 //	PRIVILEGE_EXEC_OBJECTS      the output directory of IG's
 //	                            `make enforce-exec-product-objects` at the pinned IG commit
-//	                            (amd64/ and arm64/, each with the pinned g19pkg128.bpf.o)
+//	                            (amd64/ and arm64/, each with the pinned g19pkg512.bpf.o)
 //	PRIVILEGE_EXEC_CGROUP_ROOT  an empty parent cgroup under /sys/fs/cgroup, one level deep;
 //	                            the test creates and removes its children
 //
@@ -60,7 +60,7 @@ import (
 )
 
 // execProduct is the pinned product image profile the test builds.
-const execProduct = "g19pkg128"
+const execProduct = "g19pkg512"
 
 // cloneHelper forks once with raw clone(2), with CLONE_NEWNS when its
 // argument is "newns". It exits with the clone errno, 0 when the child ran.

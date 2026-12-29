@@ -192,6 +192,9 @@ type sharedNode interface {
 	// AdoptionReport lists the slots with a refused root-task adoption, those
 	// of gone containers included (named in a capacity refusal).
 	AdoptionReport() ([]fullruntime.SharedAdoptionStatus, map[string]uint64, error)
+	// BindingSlots is the binding count the node loaded
+	// (sandboxPolicyExecBindingSlots); 0 when unknown.
+	BindingSlots() uint64
 }
 
 type sharedSession interface {
@@ -595,7 +598,8 @@ const (
 // remainder: a bound session (live, or removed with cleanup pending) and a
 // refused adoption IG reports with no live binding. A binding still being
 // bound may or may not hold a slot yet, so with any the remainder is a lower
-// bound. limit 0: the profile is unknown, and so is the remainder.
+// bound. limit is the node's loaded BindingSlots; 0: unknown, and so is the
+// remainder.
 type slotHolders struct {
 	here, other, removing, pending, adoptions int
 	unknown                                   int // sessions whose slot was not read: node not live, or Inspect busy
@@ -678,10 +682,7 @@ func (e *SharedEngine) capacityHolders(ctx context.Context, node sharedNode, nam
 		}
 	}
 	e.mu.Unlock()
-	h := slotHolders{adoptionsKnown: true}
-	if e.profile != nil {
-		h.limit = e.profile.Bindings
-	}
+	h := slotHolders{adoptionsKnown: true, limit: node.BindingSlots()} // the loaded count, not the object's maximum
 	sort.Slice(held, func(a, b int) bool { return bindingDisplayName(held[a].binding) < bindingDisplayName(held[b].binding) })
 	statuses, adoption, busy := e.collectHolders(ctx, node, held)
 	sort.Slice(held, func(a, b int) bool { return bindingDisplayName(held[a].binding) < bindingDisplayName(held[b].binding) })
@@ -2529,6 +2530,8 @@ func (n *realSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
 func (n *realSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
 	return n.node.HeldLeaks()
 }
+
+func (n *realSharedNode) BindingSlots() uint64 { return n.node.BindingSlots() }
 
 func (n *realSharedNode) AdoptionReport() ([]fullruntime.SharedAdoptionStatus, map[string]uint64, error) {
 	return n.node.AdoptionReport()

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -261,6 +262,12 @@ type SandboxPolicyEngineConfig struct {
 	SharedProfileFile   string `mapstructure:"sandboxPolicySharedProfileFile"`
 	SharedImageProcRoot string `mapstructure:"sandboxPolicySharedImageProcRoot"`
 	SharedImageHostRoot string `mapstructure:"sandboxPolicySharedImageHostRoot"`
+	// ExecBindingSlots is the number of exec binding slots the shared exec
+	// engine loads (sandboxPolicyExecBindingSlots, 1 to
+	// SandboxPolicyExecBindingSlotsMax, default the maximum): at most that many
+	// containers per node are exec-enforced. Read at engine start, so a change
+	// needs an agent restart.
+	ExecBindingSlots int `mapstructure:"sandboxPolicyExecBindingSlots"`
 	// SharedImages is deprecated: it was a kernel BTF sha256 to product image
 	// map. It is still decoded for older configurations, but the default
 	// build ignores it (the product image is compiled in) and reports it.
@@ -545,6 +552,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")
 	viper.SetDefault("sandboxPolicySharedImageProcRoot", "")
 	viper.SetDefault("sandboxPolicySharedImageHostRoot", "")
+	viper.SetDefault("sandboxPolicyExecBindingSlots", SandboxPolicyExecBindingSlotsMax)
 	// Ignored legacy keys, still parsed so older configurations load.
 	viper.SetDefault("sandboxPolicyControlRoot", "")
 	viper.SetDefault("sandboxPolicyMaxOwners", SandboxPolicyMaxOwnersDefault)
@@ -681,6 +689,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := checkOpenEventsBufferBytesInteger(viper.Get("openEventsBufferBytes")); err != nil {
 		return Config{}, err
 	}
+	if err := checkExecBindingSlotsRaw(viper.Get("sandboxPolicyExecBindingSlots")); err != nil {
+		return Config{}, err
+	}
 
 	var config Config
 	if err := viper.Unmarshal(&config); err != nil {
@@ -717,6 +728,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		logger.L().Warning(note)
 	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := ValidateExecBindingSlots(config.SandboxPolicyEngine.ExecBindingSlots); err != nil {
 		return Config{}, err
 	}
 	if config.EnableSandboxPolicy {
@@ -1069,6 +1083,31 @@ func checkOpenEventsBufferBytesInteger(raw any) error {
 	}
 	if f != math.Trunc(f) {
 		return fmt.Errorf("openEventsBufferBytes must be an integer, got %v", raw)
+	}
+	return nil
+}
+
+// checkExecBindingSlotsRaw refuses a sandboxPolicyExecBindingSlots that the
+// decoder would silently turn into an integer: a fractional number (32.9 ->
+// 32), a boolean (true -> 1) or a string that is not plain decimal (the
+// decoder reads "010" as octal 8). Integers and decimal strings pass to
+// ValidateExecBindingSlots.
+func checkExecBindingSlotsRaw(raw any) error {
+	switch v := raw.(type) {
+	case bool:
+		return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+	case float64:
+		if v != math.Trunc(v) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case float32:
+		if float64(v) != math.Trunc(float64(v)) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case string:
+		if n, err := strconv.Atoi(v); err != nil || strconv.Itoa(n) != v {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be a decimal integer, got %q", v)
+		}
 	}
 	return nil
 }
