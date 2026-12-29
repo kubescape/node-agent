@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
@@ -62,10 +63,10 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 			", 1 being bound (may hold a slot), 1 refused adoption(s) with no live binding, at least 26 of 32 held by IG",
 		}, absent: []string{"pod-p"}},
 		{name: "node not live", notLive: true, want: []string{
-			", 1 being bound (may hold a slot), 1 refused adoption(s) with no live binding, at least 26 of 32 held by IG",
+			", 1 bound with slot unknown (may hold a slot), 1 refused adoption(s) with no live binding, at least 26 of 32 held by IG",
 		}, absent: []string{"pod-nl"}},
 		{name: "adoption report unreadable", adoptErr: errors.New("no live publisher"), want: []string{
-			"refused adoptions unknown (IG adoption report unreadable), 28 of 32 held by IG with no live node-agent binding (removed route retained or recycling, or refused adoption)",
+			"refused adoptions unknown (IG adoption report not read), 28 of 32 held by IG with no live node-agent binding (removed route retained or recycling, or refused adoption)",
 		}, absent: []string{"refused adoption(s) with no live binding"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,7 +165,7 @@ func TestSharedEngineCapacityRefusalBoundsNames(t *testing.T) {
 // The counts line fits the Ready condition bound with its prefix at 32
 // slots in the worst case: every bucket set, two-digit counts.
 func TestSlotHoldersCountsFitTheCondition(t *testing.T) {
-	h := slotHolders{here: 10, other: 10, removing: 10, pending: 10, adoptions: 10, adoptionsKnown: true, limit: 32}
+	h := slotHolders{here: 10, other: 10, removing: 10, pending: 10, unknown: 10, adoptions: 10, adoptionsKnown: true, limit: 32}
 	ready := (&sandboxpolicy.BindingRefusedError{Section: "exec", Detail: h.counts()}).Error()
 	if n := utf8.RuneCountInString(ready); n > api.MaxStatusDiagnosticLength {
 		t.Fatalf("%d runes > %d: %q", n, api.MaxStatusDiagnosticLength, ready)
@@ -172,5 +173,78 @@ func TestSlotHoldersCountsFitTheCondition(t *testing.T) {
 	h.adoptionsKnown = false
 	if n := utf8.RuneCountInString(h.counts()) + len("exec binding refused: "); n > api.MaxStatusDiagnosticLength {
 		t.Fatalf("%d runes with adoptions unknown", n)
+	}
+}
+
+// A capacity refusal never waits on another session (SUB-10935): Inspect
+// takes the session lock a publish holds under another caller's context. A
+// session whose Inspect blocks is reported with its slot unknown and the rest
+// "at least", within sharedCapacityInspectBound. While that collection is
+// still blocked, a second refusal starts none and reports every holder
+// unknown; once Inspect returns, the collection ends and the next refusal
+// collects again.
+func TestSharedEngineCapacityRefusalDoesNotWaitOnInspect(t *testing.T) {
+	f := newSharedFixture(t)
+	profile := fullruntime.SharedProductImages()[0].SharedProfile
+	f.engine.profile = &profile
+	holdSlot(f, 101, "ns", "pod-a", "bound")
+	holdSlot(f, 102, "ns", "pod-busy", "bound")
+	release := make(chan struct{})
+	busy := f.engine.cgroups[102].session.(*fakeSharedSession)
+	reserved := busy.status
+	busy.status = func(st *fullruntime.SharedBindingStatus) { <-release; reserved(st) }
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	f.node.bindErr, f.node.preAcquire = fmt.Errorf("bind: %w", fullruntime.ErrSharedBindingCapacity), true
+	f.binding.Namespace = "ns"
+	refuse := func() string {
+		t.Helper()
+		type result struct{ err error }
+		out := make(chan result, 1)
+		started := time.Now()
+		go func() {
+			_, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+			out <- result{err}
+		}()
+		select {
+		case r := <-out:
+			if took := time.Since(started); took > sharedCapacityInspectBound+time.Second {
+				t.Fatalf("refusal took %v", took)
+			}
+			var refused *sandboxpolicy.BindingRefusedError
+			if !errors.As(r.err, &refused) {
+				t.Fatalf("refusal %v", r.err)
+			}
+			return refused.Detail
+		case <-time.After(5 * time.Second):
+			t.Fatal("the capacity refusal waits on a blocked Inspect")
+			return ""
+		}
+	}
+	first := refuse()
+	if !strings.Contains(first, "1 bound in this namespace, 0 bound in other namespaces, 1 bound with slot unknown (may hold a slot), at least 30 of 32 held by IG") || strings.Contains(first, "pod-busy") {
+		t.Fatalf("first refusal %q", first)
+	}
+	second := refuse()
+	if n := f.engine.collections.Load(); n != 1 {
+		t.Fatalf("%d collections while the first is blocked, want 1", n)
+	}
+	if !strings.Contains(second, "0 bound in this namespace, 0 bound in other namespaces, 2 bound with slot unknown (may hold a slot), refused adoptions unknown (IG adoption report not read), at least 30 of 32") {
+		t.Fatalf("second refusal %q", second)
+	}
+	close(release)
+	for deadline := time.Now().Add(5 * time.Second); f.engine.collecting.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the collection never ended after Inspect returned")
+		}
+	}
+	third := refuse()
+	if n := f.engine.collections.Load(); n != 2 || !strings.Contains(third, "2 bound in this namespace") {
+		t.Fatalf("after release: %d collections, %q", n, third)
 	}
 }

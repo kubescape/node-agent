@@ -253,7 +253,14 @@ but its slot is already recycled. A report on a slot that a live binding holds
 now is not counted either. A session whose refused adoption IG already
 released holds no route slot: it is not counted or named, only logged
 (`released, holds no route slot`). While the node is not live, IG reports no
-slot for any session, so each one counts as "may hold a slot". IG does not list the other
+slot for any session, so each one counts as "bound with slot unknown (may hold a
+slot)". The refusal waits at most 200 ms (less near the caller's deadline) for
+these reads, because a session's read waits while another caller publishes on
+it. A session not read in time also counts as "slot unknown", and so does the
+adoption report ("refused adoptions unknown"). With any unknown slot the last
+count reads `at least`. At most one collection of these reads runs per node. A
+refusal made while one is still blocked reads nothing and reports every
+session as "slot unknown". IG does not list the other
 slots it holds, so these slots are counted but never named or guessed. A
 binding still being bound may not hold a slot yet. Each one is subtracted, and
 then the count reads `at least`. It is exact when no binding is being bound.
