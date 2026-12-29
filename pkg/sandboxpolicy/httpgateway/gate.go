@@ -332,9 +332,9 @@ type GateStatus struct {
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
 	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
-	// Windows are the latest fail-open windows, oldest first, at most
-	// MaxGateWindows. The last one has no ClosedAt while State is not
-	// GateRedirecting.
+	// Windows are the latest fail-open windows, oldest first: at most
+	// MaxGateWindows affected ones, and an open one that is not affected yet.
+	// The last one has no ClosedAt while State is not GateRedirecting.
 	Windows []GateWindow
 }
 
@@ -342,7 +342,18 @@ type GateStatus struct {
 // to when it published GateRedirecting again (zero while open), after the
 // recovery's kills. A kill that could not run is counted in PreAttachBypass.
 type GateWindow struct {
+	// OpenedAt is when the window first counted (Affected), not when the gate
+	// left GateRedirecting: before that no allow binding failed open in it.
+	// After a lapse, or for a window adopted at a restart, it is when
+	// node-agent found the window: allow pods may have gone direct before,
+	// from the moment the lease ran out.
 	OpenedAt, ClosedAt time.Time
+	// Affected: an allow binding failed open in the window, or the lease ran
+	// out with any binding (its posture during the lapse is not known), so a
+	// pod's traffic could go direct. A window without a lapse and with no
+	// allow binding failing open (a gateway slow to start on a new node, a
+	// node with only deny pods) let nothing through and is not reported.
+	Affected bool
 }
 
 // MaxGateWindows bounds the windows the gate keeps: as many as the status holds.
@@ -459,17 +470,46 @@ func NewHealthGate(cfg GateConfig, maps GateMaps, kill Killer, pods func() []Pod
 // Call it before the gate runs.
 func (g *HealthGate) SetRowLock(rows *sync.Mutex) { g.rows = rows }
 
+// affected marks the open window as one in which an allow pod's traffic
+// could go direct.
+// The cap applies here, so a window that never counts does not push out one
+// that does.
+func (g *HealthGate) affected() {
+	n := len(g.windows)
+	if n == 0 || !g.windows[n-1].ClosedAt.IsZero() || g.windows[n-1].Affected {
+		return
+	}
+	g.windows[n-1].Affected = true
+	g.windows[n-1].OpenedAt = g.now()
+	if n > MaxGateWindows {
+		g.windows = slices.Delete(g.windows, 0, n-MaxGateWindows)
+	}
+}
+
+// Prime renews the lease once before the gate and the reconciler start. A
+// lapse is then adopted while the rows are still the ones from the lapse: the
+// first reconcile can delete the rows of pods that ended meanwhile, and they
+// went direct. The first Observe retries a failed renewal.
+func (g *HealthGate) Prime() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renewLease()
+}
+
 // setState publishes state and records the window it opens or closes, so a
 // window shorter than a status sync is still reported.
 func (g *HealthGate) setState(state Gate) {
 	switch open := len(g.windows) > 0 && g.windows[len(g.windows)-1].ClosedAt.IsZero(); {
 	case state != GateRedirecting && !open:
+		// Not capped yet: it counts only once it is affected.
 		g.windows = append(g.windows, GateWindow{OpenedAt: g.now()})
-		if len(g.windows) > MaxGateWindows {
-			g.windows = slices.Delete(g.windows, 0, len(g.windows)-MaxGateWindows)
-		}
 	case state == GateRedirecting && open:
-		g.windows[len(g.windows)-1].ClosedAt = g.now()
+		if g.windows[len(g.windows)-1].Affected {
+			g.windows[len(g.windows)-1].ClosedAt = g.now()
+		} else {
+			// Nothing went direct: drop it, so it never pushes out a window that counts.
+			g.windows = g.windows[:len(g.windows)-1]
+		}
 	}
 	g.state = state
 	g.published.Store(uint32(state))
@@ -488,7 +528,9 @@ func (g *HealthGate) start() error {
 	}
 	for _, b := range bindings {
 		if b.Gate != GateRedirecting {
+			// Only an allow binding is ever set off redirecting.
 			g.setState(GateFailingOpen)
+			g.affected()
 			g.opened[b.ID] = true
 		}
 	}
@@ -753,7 +795,11 @@ func (g *HealthGate) renewLease() error {
 	g.healthySince = time.Time{}
 	g.setState(GateFailingOpen)
 	for _, b := range bindings {
+		// While the lease ran out, the kernel let every allow binding go direct.
+		// The posture now may not be the one during the lapse, so any binding
+		// counts.
 		g.opened[b.ID] = true
+		g.affected()
 	}
 	g.lapsed = false
 	return nil
@@ -842,6 +888,7 @@ func (g *HealthGate) setGate(gate Gate, match func(Binding) bool, publish bool) 
 		}
 		if b.Gate == GateFailingOpen {
 			g.opened[b.ID] = true
+			g.affected()
 		}
 		if !match(b) {
 			continue
@@ -854,6 +901,7 @@ func (g *HealthGate) setGate(gate Gate, match func(Binding) bool, publish bool) 
 		written[b.ID] = true
 		if gate == GateFailingOpen {
 			g.opened[b.ID] = true
+			g.affected()
 		}
 	}
 	return written, errors.Join(errs...)
@@ -903,9 +951,38 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 	}
 	live := map[string]bool{}
 	bound := map[uint32]bool{}
+	var rows map[uint64]Binding // read once, on a failed write
+	var readFailed bool
 	for _, pod := range states {
 		live[pod.Pod.UID] = true
 		if !pod.Decision.Bound {
+			// A failed write can leave rows of this binding failing open
+			// (InitialGate): they let the pod go direct. Only rows that are
+			// there count. Recovering rows redirect, so only GateFailingOpen.
+			if g.state == GateFailingOpen && pod.BindingID != 0 && pod.Decision.Posture == PostureAllow {
+				if rows == nil {
+					g.rows.Lock()
+					var err error
+					rows, err = g.maps.Bindings()
+					g.rows.Unlock()
+					if err != nil {
+						errs = append(errs, fmt.Errorf("httpgateway: read bindings: %w", err))
+						rows = map[uint64]Binding{}
+						readFailed = true
+					}
+				}
+				if readFailed {
+					// The rows are not known: a written one may fail open.
+					g.affected()
+					continue
+				}
+				for _, b := range rows {
+					if b.ID == pod.BindingID && b.Posture == PostureAllow && b.Gate == GateFailingOpen {
+						g.affected()
+						break
+					}
+				}
+			}
 			continue
 		}
 		bound[pod.BindingID] = true
@@ -913,7 +990,12 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 			continue
 		}
 		if g.state != GateRedirecting && pod.Decision.Posture == PostureAllow {
-			// The recovery kills it, after the window.
+			// Bound failing open (InitialGate), so the window counts before
+			// the status that follows the bind. A row bound while recovering
+			// redirects. The recovery kills it.
+			if g.state == GateFailingOpen {
+				g.affected()
+			}
 			g.opened[pod.BindingID] = true
 			delete(g.pendingKill, pod.BindingID)
 			continue

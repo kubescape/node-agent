@@ -26,8 +26,9 @@ import (
 //     window is open (until its direct connections are closed) and a bound pod
 //     has posture allow; failing_closed while the gateway cannot serve and the
 //     bound pods have posture deny; redirecting in every other case.
-//   - failOpenWindows: the gate's latest windows, when a bound pod has posture
-//     allow (the pods a window sends direct).
+//   - failOpenWindows: the gate's latest windows in which an allow binding
+//     failed open, when a bound pod has posture allow (the pods a window sends
+//     direct).
 func PolicyStatus(policyUID string, states []PodState, gate GateStatus) (status api.HTTPNodeStatus, truncated bool) {
 	status.Gate = api.HTTPGateNotBound
 	status.NodeControllerDegraded = gate.NodeControllerDegraded
@@ -105,13 +106,17 @@ func truncateRunes(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-// failOpenWindows converts the gate's windows for the status.
+// failOpenWindows converts the gate's affected windows for the status: a
+// window in which no allow binding failed open let nothing through.
 func failOpenWindows(windows []GateWindow) []api.HTTPFailOpenWindow {
 	if len(windows) == 0 {
 		return nil
 	}
-	out := make([]api.HTTPFailOpenWindow, 0, len(windows))
+	var out []api.HTTPFailOpenWindow
 	for _, w := range windows {
+		if !w.Affected {
+			continue
+		}
 		item := api.HTTPFailOpenWindow{OpenedAt: metav1.NewTime(w.OpenedAt)}
 		if !w.ClosedAt.IsZero() {
 			closed := metav1.NewTime(w.ClosedAt)
