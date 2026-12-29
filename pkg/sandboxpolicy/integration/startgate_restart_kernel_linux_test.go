@@ -100,8 +100,8 @@ func TestStartGateRestartE2EKernel(t *testing.T) {
 	// Cleanups run last first: the agent stops, then containerd's
 	// configuration is restored.
 	t.Cleanup(func() {
-		if e.containerd != nil {
-			e.containerd(false)
+		if e.restoreContainerd != nil {
+			e.restoreContainerd()
 		}
 	})
 	t.Cleanup(e.stopAgent)
@@ -127,6 +127,9 @@ type gateE2E struct {
 	agentDone  chan error
 	agentRun   int
 	containerd func(bool)
+	// restoreContainerd writes the original configuration back and
+	// restarts containerd once any change was attempted (cleanup).
+	restoreContainerd func()
 }
 
 // restartCase: agent up (baseline pod), agent stopped, a selected pod
@@ -268,8 +271,10 @@ func (e *gateE2E) timedPod(name string) podTiming {
 	if err != nil {
 		t.Fatalf("pod %s: %v\n%s", name, err, stderr.String())
 	}
+	// Removed on every return from here, a failed status write included
+	// (pods.sh removes a pod only while its create fails).
+	defer e.removePod(name, "lat")
 	e.writePodObject(name, "lat", uid, strings.TrimSpace(string(out)))
-	e.removePod(name, "lat")
 	m := timingLine.FindStringSubmatch(stderr.String())
 	if m == nil {
 		t.Fatalf("pod %s: no timing in %q", name, stderr.String())
@@ -323,20 +328,21 @@ func (e *gateE2E) setContainerd(required bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		applied := orig
-		e.containerd = func(required bool) {
-			want := orig
-			if required {
-				want = requiredPluginsConfig(t, orig)
-			}
-			if bytes.Equal(want, applied) {
+		info, err := os.Stat(containerdConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// applied is the file's content while known; a failed write leaves
+		// it unknown (dirty), so the next call writes again.
+		applied, dirty, attempted := orig, false, false
+		apply := func(want []byte, label string) {
+			attempted = true
+			if err := writeFileAtomic(containerdConfig, want, info); err != nil {
+				dirty = true
+				t.Errorf("write %s: %v", containerdConfig, err)
 				return
 			}
-			if err := os.WriteFile(containerdConfig, want, 0o644); err != nil {
-				t.Error(err)
-				return
-			}
-			applied = want
+			applied, dirty = want, false
 			if out, err := exec.Command("systemctl", "restart", "containerd").CombinedOutput(); err != nil {
 				t.Errorf("restart containerd: %v %s", err, out)
 			}
@@ -346,10 +352,65 @@ func (e *gateE2E) setContainerd(required bool) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			e.logf("containerd restarted, required_plugins %v", required)
+			e.logf("containerd restarted, %s", label)
+		}
+		e.containerd = func(required bool) {
+			want := orig
+			if required {
+				want = requiredPluginsConfig(t, orig)
+			}
+			if !dirty && bytes.Equal(want, applied) {
+				return
+			}
+			apply(want, fmt.Sprintf("required_plugins %v", required))
+		}
+		e.restoreContainerd = func() {
+			if attempted {
+				apply(orig, "original configuration restored")
+			}
 		}
 	}
 	e.containerd(required)
+}
+
+// writeFileAtomic replaces path with data through a temporary file in the
+// same directory (fsync, rename, directory fsync), with the mode and owner
+// of info: a failed write leaves the old file in place.
+func writeFileAtomic(path string, data []byte, info os.FileInfo) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // a no-op once renamed
+	err = func() error {
+		defer f.Close()
+		if _, err := f.Write(data); err != nil {
+			return err
+		}
+		if err := f.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			if err := f.Chown(int(st.Uid), int(st.Gid)); err != nil {
+				return err
+			}
+		}
+		return f.Sync()
+	}()
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // requiredPluginsConfig enables the default validator and lists the gate in
