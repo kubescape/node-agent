@@ -76,6 +76,7 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 				t.Fatalf("product profile binds %d, the docs say 32", profile.Bindings)
 			}
 			f.engine.profile = &profile
+			f.node.slots = 32
 			holdSlot(f, 101, "ns", "pod-a", "bound")
 			holdSlot(f, 102, "ns", "pod-b", "bound")
 			holdSlot(f, 103, "other", "pod-x", "bound")
@@ -132,7 +133,7 @@ func TestSharedEngineCapacityRefusalNamesSlotHolders(t *testing.T) {
 // line is rate-limited.
 func TestSharedEngineCapacityRefusalBoundsNames(t *testing.T) {
 	f := newSharedFixture(t)
-	f.engine.profile = nil // the limit unknown: the rest is unknown, not 0
+	f.node.slots = 0 // the limit unknown: the rest is unknown, not 0
 	for i := range 11 {
 		holdSlot(f, uint64(200+i), "ns", fmt.Sprintf("pod-%02d", i), "bound")
 	}
@@ -187,6 +188,7 @@ func TestSharedEngineCapacityRefusalDoesNotWaitOnInspect(t *testing.T) {
 	f := newSharedFixture(t)
 	profile := fullruntime.SharedProductImages()[0].SharedProfile
 	f.engine.profile = &profile
+	f.node.slots = 32
 	holdSlot(f, 101, "ns", "pod-a", "bound")
 	holdSlot(f, 102, "ns", "pod-busy", "bound")
 	release := make(chan struct{})
@@ -246,5 +248,23 @@ func TestSharedEngineCapacityRefusalDoesNotWaitOnInspect(t *testing.T) {
 	third := refuse()
 	if n := f.engine.collections.Load(); n != 2 || !strings.Contains(third, "2 bound in this namespace") {
 		t.Fatalf("after release: %d collections, %q", n, third)
+	}
+}
+
+// The remainder counts from the binding count the node loaded
+// (sandboxPolicyExecBindingSlots, NodeEnforcer.BindingSlots), not from the
+// object's 32 or the image profile: a node loaded with 12 slots reads "of 12".
+func TestSharedEngineCapacityRefusalUsesLoadedSlots(t *testing.T) {
+	f := newSharedFixture(t)
+	profile := fullruntime.SharedProductImages()[0].SharedProfile // 32 bindings
+	f.engine.profile = &profile
+	f.node.slots = 12
+	holdSlot(f, 101, "ns", "pod-a", "bound")
+	f.node.bindErr, f.node.preAcquire = fmt.Errorf("bind: %w", fullruntime.ErrSharedBindingCapacity), true
+	f.binding.Namespace = "ns"
+	_, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	var refused *sandboxpolicy.BindingRefusedError
+	if !errors.As(err, &refused) || !strings.Contains(refused.Detail, ", 11 of 12 held by IG with no live node-agent binding") {
+		t.Fatalf("refusal %v", err)
 	}
 }

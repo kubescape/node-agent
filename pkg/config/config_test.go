@@ -47,6 +47,7 @@ func TestLoadConfig(t *testing.T) {
 				InitialDelay:               2 * time.Minute,
 				SandboxPolicyMaxOwners:     SandboxPolicyMaxOwnersDefault,
 				SandboxPolicyExecHoldGrace: 5 * time.Minute,
+				SandboxPolicyEngine:        SandboxPolicyEngineConfig{ExecBindingSlots: SandboxPolicyExecBindingSlotsMax},
 				SandboxPolicyGateway: SandboxPolicyGatewayConfig{
 					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock", ActivePortFile: "/run/kubescape-sandbox-handoff/active-port",
 					ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
@@ -1083,7 +1084,7 @@ func TestSandboxPolicyEnvironmentOnlyConfig(t *testing.T) {
 	}
 	cfg, err := LoadConfigOptional(t.TempDir(), false)
 	require.NoError(t, err)
-	assert.Equal(t, SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json"}, cfg.SandboxPolicyEngine)
+	assert.Equal(t, SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json", ExecBindingSlots: SandboxPolicyExecBindingSlotsMax}, cfg.SandboxPolicyEngine)
 	assert.True(t, cfg.EnableSandboxPolicy)
 	assert.Equal(t, "enforce_exec:test", cfg.SandboxPolicyImage)
 	assert.Equal(t, "/run/containerd/containerd.sock", cfg.SandboxPolicyContainerdSocket)
@@ -1133,7 +1134,7 @@ func TestSandboxPolicyEngineSurvivesClusterDataLoad(t *testing.T) {
 	_, err = armometadata.LoadConfig(dir + "/clusterData.json")
 	require.NoError(t, err)
 	assert.Empty(t, viper.GetString("sandboxPolicyEngine"), "global viper now holds clusterData.json")
-	assert.Equal(t, SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json", SharedImageProcRoot: "/host/proc", SharedImageHostRoot: "/host"}, cfg.SandboxPolicyEngine)
+	assert.Equal(t, SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json", SharedImageProcRoot: "/host/proc", SharedImageHostRoot: "/host", ExecBindingSlots: SandboxPolicyExecBindingSlotsMax}, cfg.SandboxPolicyEngine)
 }
 
 // The NRI start gate's exemption key (exk review LOW-4): the key name and
@@ -1173,4 +1174,38 @@ func TestLoadConfig_NestedContainersEnabled(t *testing.T) {
 			assert.Equal(t, tc.want, cfg.NestedContainersEnabled)
 		})
 	}
+}
+
+// sandboxPolicyExecBindingSlots defaults to the maximum (32) and accepts 1 to
+// 32; any other value fails the configuration load, never clamped.
+func TestSandboxPolicyExecBindingSlots(t *testing.T) {
+	load := func(slots string) (Config, error) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		if slots != "" {
+			t.Setenv("SANDBOXPOLICYEXECBINDINGSLOTS", slots)
+		}
+		return LoadConfigOptional(t.TempDir(), false)
+	}
+	cfg, err := load("")
+	require.NoError(t, err)
+	assert.Equal(t, SandboxPolicyExecBindingSlotsMax, cfg.SandboxPolicyEngine.ExecBindingSlots)
+	assert.Equal(t, 32, SandboxPolicyExecBindingSlotsMax)
+	for _, n := range []int{1, 8, 32} {
+		cfg, err = load(fmt.Sprint(n))
+		require.NoError(t, err)
+		assert.Equal(t, n, cfg.SandboxPolicyEngine.ExecBindingSlots)
+		product, err := SandboxSharedProductFrom(cfg.SandboxPolicyEngine)
+		require.NoError(t, err)
+		assert.Equal(t, n, product.ExecBindingSlots)
+	}
+	for _, n := range []string{"0", "33", "-1"} {
+		_, err = load(n)
+		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots "+n+" must be between 1 and 32")
+	}
+	_, err = SandboxSharedProductFrom(SandboxPolicyEngineConfig{ExecBindingSlots: 40})
+	require.ErrorContains(t, err, "must be between 1 and 32")
+	product, err := SandboxSharedProductFrom(SandboxPolicyEngineConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, 32, product.ExecBindingSlots, "unset (not from LoadConfig) is the default")
 }

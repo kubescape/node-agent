@@ -52,7 +52,7 @@ func writeProductArchive(t *testing.T, object string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Tag(ctx, index, "ghcr.io/inspektor-gadget/gadget/enforce-exec-shared:g19pkg128"); err != nil {
+	if err := store.Tag(ctx, index, "ghcr.io/inspektor-gadget/gadget/enforce-exec-shared:g19pkg512"); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "archive.tar")

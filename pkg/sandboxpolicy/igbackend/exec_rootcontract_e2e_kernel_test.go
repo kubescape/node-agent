@@ -38,7 +38,7 @@ import (
 //
 //	IG_EXEC_E2E=1
 //	IG_EXEC_E2E_LAYOUT         OCI layout holding the product image
-//	IG_EXEC_E2E_IMAGE          image reference (enforce-exec-shared:g19pkg128)
+//	IG_EXEC_E2E_IMAGE          image reference (enforce-exec-shared:g19pkg512)
 //	IG_EXEC_E2E_DIGEST         its amd64 manifest digest
 //	IG_IMAGE_EVIDENCE_CONTAINER_ID
 //	IG_EXEC_E2E_MODE           enforce (Strict) or audit

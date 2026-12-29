@@ -222,11 +222,18 @@ its bind is then refused (`IoUringHeld`) and its old binding stays enforced but
 its rings open, until it restarts without them). An Audit binding with rings binds; the policy reports
 `Degraded=True` with reason `IoUringHeld`, and the agent logs a warning.
 
-The shared exec engine has 32 binding slots per node (IG product objects), so at
-most 32 containers per node are exec-enforced. Its maps lock about 55 MiB of
-kernel memory per node, whatever the number of bound containers. The 33rd exec
-binding is refused (IG `ErrSharedBindingCapacity`): the container runs without
-exec enforcement,
+The shared exec engine loads `sandboxPolicyExecBindingSlots` binding slots per
+node (1 to 32, default 32; see [CONFIGURATION.md](../CONFIGURATION.md#sandbox-policy-exec-binding-slots)).
+At most that many containers per node are exec-enforced. The product object
+(`g19pkg512`) is the same for every count: IG sizes its maps for the count at
+load (`ProfileWithBindings`), so they lock about 2 MiB plus 2.4 MiB per slot of
+kernel memory, about 78 MiB at 32. That memory is locked whatever the number of
+bound containers. Each binding has a TASK share of 512 (it was 128 before
+`g19pkg512`): at most 512 processes and threads of one container are tracked at
+once, and the own-limit text reads "N of 512". The count is read at engine
+start, so a change needs an agent restart, and an invalid count fails the
+start. The exec binding after the last slot is refused (IG
+`ErrSharedBindingCapacity`): the container runs without exec enforcement,
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`, with a
@@ -244,7 +251,7 @@ with no live binding, at least 13 of 32 held by IG with no live node-agent bindi
 Only bindings in the refused container's namespace are named (pod/container,
 at most 8, then `+N more`), because the status is stored in the policy's
 namespace. Bindings in other namespaces are only counted. The last count is
-`Profile.Bindings` minus every slot node-agent can attribute: its own
+the slot count the node loaded (`NodeEnforcer.BindingSlots`, "of N") minus every slot node-agent can attribute: its own
 sessions whose route slot IG reports reserved (bound, or removed with cleanup
 pending), and the refused adoptions that
 IG reports with no live binding (`AdoptionReport`), one per slot. A
@@ -597,8 +604,8 @@ be one of IG's product objects, on every kernel alike.
 
 ### Compiled-in enforcement images
 
-The agent runs one exec product image, `enforce-exec-shared:g19pkg128`
-(profile `g19pkg128`), and ships it inside the agent image's `tracers.tar`.
+The agent runs one exec product image, `enforce-exec-shared:g19pkg512`
+(profile `g19pkg512`), and ships it inside the agent image's `tracers.tar`.
 A product image is kernel-neutral (one CO-RE object per profile and
 architecture), so the same image runs on every admitted kernel. Its index has
 one manifest per architecture. No digest of it is kept in this repository or
@@ -606,14 +613,14 @@ in IG: the agent image build records the manifests of the archive it ships
 in the agent binary.
 
 - The name and the profile (`SharedProfile`) are IG's
-  `fullruntime.SharedProductImages()` entry for `g19pkg128`.
+  `fullruntime.SharedProductImages()` entry for `g19pkg512`.
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
   `cmd/productimages`, which builds the image twice and fails unless both
   builds are identical; it runs in the IG checkout because the digests
   depend on IG's own module versions), imports the layout into ig's local
-  store and exports `enforce-exec-shared:g19pkg128` into `tracers.tar` next
+  store and exports `enforce-exec-shared:g19pkg512` into `tracers.tar` next
   to the other gadgets. It needs git, docker, go and `sudo ig`.
 - `make check-product-images` first fails unless the exec product image in
   `tracers.tar` has the manifests of the archive built for the pinned IG
@@ -5204,9 +5211,9 @@ or inside the window, keeps the hold. Strict
 is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
-and its current use and share ("90 of 128" — the use may be below the share
+and its current use and share ("90 of 512" — the use may be below the share
 during the window); with several bindings at the limit, the use is labelled as
-the lead's ("ns/p/c uses 90 of 128, and N more"). When the TASK share is full and
+the lead's ("ns/p/c uses 90 of 512, and N more"). When the TASK share is full and
 some of the used slots are exited processes the container's own parent did not
 reap, the text adds "N of the used slots belong to exited processes that the
 container's own parent did not reap", or with several bindings "N used slots

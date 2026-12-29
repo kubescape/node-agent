@@ -34,7 +34,11 @@ func newFullEngine(ctx context.Context, r runtime.Runtime, _ operators.DataOpera
 	switch engine {
 	case engineShared:
 		logger.L().Info("sandbox exec engine: kernel admitted by IG's product kernel gate", helpers.String("release", kernel.Release), helpers.String("btf", kernel.BTF), helpers.String("image", compiledProductImage.Image))
-		return igbackend.NewSharedProductEngine(ctx, r, sharedProductConfig(product, store, options), report)
+		c, err := sharedProductConfig(product, store, options)
+		if err != nil {
+			return nil, err
+		}
+		return igbackend.NewSharedProductEngine(ctx, r, c, report)
 	default:
 		return igbackend.NewUnavailableSharedEngine(err, report), nil
 	}
@@ -64,8 +68,16 @@ func diagnose(report func(error), product config.SandboxSharedProduct, image str
 }
 
 // sharedProductConfig is the shared engine configuration on the compiled-in
-// image: IG's product kernel gate checks the running kernel again at engine
-// construction and at start.
-func sharedProductConfig(product config.SandboxSharedProduct, store oras.ReadOnlyTarget, options ServiceOptions) igbackend.SharedProductConfig {
-	return igbackend.SharedProductConfig{Image: compiledProductImage, Store: store, ContainerdAddress: options.ContainerdSocket, ImageProcRoot: product.ImageProcRoot, ImageHostRoot: product.ImageHostRoot}
+// image, with IG's profile for sandboxPolicyExecBindingSlots
+// (ProfileWithBindings: a count out of range is refused, never clamped): IG's
+// product kernel gate checks the running kernel again at engine construction
+// and at start.
+func sharedProductConfig(product config.SandboxSharedProduct, store oras.ReadOnlyTarget, options ServiceOptions) (igbackend.SharedProductConfig, error) {
+	image := compiledProductImage
+	profile, err := productProfileWithBindings(sharedProductProfile, product.ExecBindingSlots)
+	if err != nil {
+		return igbackend.SharedProductConfig{}, fmt.Errorf("sandboxPolicyExecBindingSlots: %w", err)
+	}
+	image.Profile = &profile
+	return igbackend.SharedProductConfig{Image: image, Store: store, ContainerdAddress: options.ContainerdSocket, ImageProcRoot: product.ImageProcRoot, ImageHostRoot: product.ImageHostRoot}, nil
 }

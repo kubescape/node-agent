@@ -550,6 +550,12 @@ Batches alerts for efficient transmission:
 
 See [ALERT_BULKING.md](ALERT_BULKING.md) for detailed documentation.
 
+### Sandbox policy exec binding slots
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sandboxPolicyExecBindingSlots` | int | `32` | Number of exec binding slots the shared exec engine loads per node, from 1 to 32. At most that many containers per node are exec-enforced; the next exec binding is refused (`ExecBindingCapacityExhausted`). Fewer slots lock less kernel memory: about 2 MiB plus 2.4 MiB per slot, about 78 MiB at 32, whatever the number of bound containers. Each slot has a TASK share of 512 processes and threads. A value outside 1 to 32 fails the configuration load; it is never clamped. Read at engine start: a change needs an agent restart. See [sandbox-policy.md](features/sandbox-policy.md). |
+
 ### Sandbox policy exec binding hold
 
 | Key | Type | Default | Description |

@@ -2384,8 +2384,8 @@ github.com/kubescape/backend v0.0.39 h1:B1QRfKCSFlzuE+jWOnk/l7EpH71/Q3n14KKq0QSn
 github.com/kubescape/backend v0.0.39/go.mod h1:cMEGP8cXUZgY89YU4GRBGIla9HZW7grZsUtlCwvZgAE=
 github.com/kubescape/go-logger v0.0.35 h1:o4zVrmRjP74ytfM0iNHhmJHnmCHjmyChwgP+aUmu2dw=
 github.com/kubescape/go-logger v0.0.35/go.mod h1:tNhDWN8Yn8Tf6h+eIIjT5s//Aqxx2kAJ/HO18souZ18=
-github.com/kubescape/inspektor-gadget v0.0.0-20261227151511-a35c76099fea h1:IcWcdXgwjw9g2y0uI2w9tcVfUKcjko7g3i664rUlzGU=
-github.com/kubescape/inspektor-gadget v0.0.0-20261227151511-a35c76099fea/go.mod h1:a0+Y4SarfeThsdk2ymO9rpgumP7aV4mAVaFmQkZnuNc=
+github.com/kubescape/inspektor-gadget v0.0.0-20261229112257-c022a753853a h1://fgkA7/0a5lpOIQjywW5gcXIUh4AgjFgZR0Yy89zwo=
+github.com/kubescape/inspektor-gadget v0.0.0-20261229112257-c022a753853a/go.mod h1:jnXmR8UBW11YdAp8DNL8MrT2AfHgX7K4BX9Xa454q2o=
 github.com/kubescape/k8s-interface v0.0.240 h1:ZsfHbEbl0iwC4jW1hcxiTN/7Lwl3LStqNSu772lRgro=
 github.com/kubescape/k8s-interface v0.0.240/go.mod h1:iwAylcurS/FD7FgzJhg0tLQtBVY3lysjEYWDmP4st8A=
 github.com/kubescape/storage v0.0.470 h1:eQmArxuZEvy+qmqqhgZsNlFTGbwPYudG6Gayj8XbWss=

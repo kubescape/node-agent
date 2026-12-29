@@ -84,7 +84,7 @@ Copy the three to the guest. Common environment:
 
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
-  IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
+  IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg512 \
   IG_EXEC_E2E_DIGEST=sha256:<manifest> \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
@@ -424,7 +424,7 @@ IG_EXEC_E2E_SOAK=10m ./igbackend.test -test.run '^TestExecSwitchSoakE2EKernel$' 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `IG_EXEC_E2E_SOAK` | (required) | duration |
-| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg128 binds 32) |
+| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg512 binds 32) |
 | `IG_EXEC_E2E_SOAK_LOOPS` | 1 | births loops per pod |
 | `IG_EXEC_E2E_SOAK_SLEEP` | 0.004 | seconds between turns |
 | `IG_EXEC_E2E_SOAK_RATE` | 400 | births/s the run must reach (90%) |

@@ -161,7 +161,7 @@ See `docs/features/inspektor-gadget-fork.md`.
 IG commit pinned in `go.mod` (target `product-images`: a git checkout under
 `PRODUCT_IMAGES_DIR`, default `~/.cache/node-agent/product-images`, built in
 IG's pinned clang container, so it needs docker) and exports the compiled-in
-one (`enforce-exec-shared:g19pkg128`, the same on every kernel) into
+one (`enforce-exec-shared:g19pkg512`, the same on every kernel) into
 `tracers.tar`. The build runs once per IG commit: its result is
 cached as `PRODUCT_IMAGES_DIR/<commit>.tar` and later runs only import it (the
 per-commit build directories are root-owned; remove them with sudo, then run

@@ -67,7 +67,7 @@ func readyCondition(t *testing.T, engine igbackend.FullEngine) metav1.Condition 
 	return status.Conditions[0]
 }
 
-// The compiled-in image is IG's g19pkg128 image, with IG's profile for it.
+// The compiled-in image is IG's g19pkg512 image, with IG's profile for it.
 // A build that recorded no manifest digests (any build but the agent
 // image's, this test binary included) has none, and both the start check and
 // the image build's archive check refuse.
@@ -431,8 +431,33 @@ func TestDefaultSharedEngineSelectedAtStart(t *testing.T) {
 // The engine configuration always carries the compiled-in image, whatever
 // sandboxPolicySharedImages says.
 func TestSharedProductConfig(t *testing.T) {
-	c := sharedProductConfig(config.SandboxSharedProduct{Images: testProductImages(), ImageProcRoot: "/host/proc", ImageHostRoot: "/host"}, nil, ServiceOptions{ContainerdSocket: "/run/containerd/containerd.sock"})
-	if c.Image.Image != compiledProductImage.Image || c.Image.ManifestDigest != compiledProductImage.ManifestDigest || c.Image.Profile != compiledProductImage.Profile || c.ContainerdAddress != "/run/containerd/containerd.sock" || c.ImageProcRoot != "/host/proc" || c.ImageHostRoot != "/host" {
-		t.Fatalf("config %+v", c)
+	c, err := sharedProductConfig(config.SandboxSharedProduct{Images: testProductImages(), ImageProcRoot: "/host/proc", ImageHostRoot: "/host", ExecBindingSlots: config.SandboxPolicyExecBindingSlotsMax}, nil, ServiceOptions{ContainerdSocket: "/run/containerd/containerd.sock"})
+	if err != nil || c.Image.Image != compiledProductImage.Image || c.Image.ManifestDigest != compiledProductImage.ManifestDigest || c.Image.Profile == nil || *c.Image.Profile != *compiledProductImage.Profile || c.ContainerdAddress != "/run/containerd/containerd.sock" || c.ImageProcRoot != "/host/proc" || c.ImageHostRoot != "/host" {
+		t.Fatalf("config %+v: %v", c, err)
+	}
+}
+
+// sandboxPolicyExecBindingSlots sizes the compiled-in profile through IG's
+// ProfileWithBindings: 8 slots load an 8-binding profile with the same
+// per-binding share, and a count IG refuses is an error, never clamped. The
+// config package's maximum is IG's.
+func TestSharedProductConfigBindingSlots(t *testing.T) {
+	if config.SandboxPolicyExecBindingSlotsMax != fullruntime.SharedProductMaxBindings {
+		t.Fatalf("config maximum %d, IG %d", config.SandboxPolicyExecBindingSlotsMax, fullruntime.SharedProductMaxBindings)
+	}
+	c, err := sharedProductConfig(config.SandboxSharedProduct{ExecBindingSlots: 8}, nil, ServiceOptions{})
+	if err != nil || c.Image.Profile.Bindings != 8 || c.Image.Profile.PerBinding != compiledProductImage.Profile.PerBinding || c.Image.Profile.Tasks != 8*compiledProductImage.Profile.PerBinding.Tasks {
+		t.Fatalf("8 slots: %+v %v", c.Image.Profile, err)
+	}
+	if compiledProductImage.Profile.Bindings != 32 || c.Image.Profile == compiledProductImage.Profile {
+		t.Fatalf("the compiled-in profile changed: %+v", compiledProductImage.Profile)
+	}
+	if compiledProductImage.Profile.PerBinding.Tasks != 512 {
+		t.Fatalf("TASK share %d, want 512 (g19pkg512)", compiledProductImage.Profile.PerBinding.Tasks)
+	}
+	for _, n := range []int{0, 33} {
+		if _, err := sharedProductConfig(config.SandboxSharedProduct{ExecBindingSlots: n}, nil, ServiceOptions{}); err == nil {
+			t.Fatalf("%d slots accepted", n)
+		}
 	}
 }

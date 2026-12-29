@@ -303,7 +303,10 @@ type fakeSharedNode struct {
 	heldErr    error
 	adoptions  []fullruntime.SharedAdoptionStatus
 	adoptErr   error
+	slots      uint64 // BindingSlots
 }
+
+func (n *fakeSharedNode) BindingSlots() uint64 { return n.slots }
 
 func (n *fakeSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
 	return n.held, n.heldErr

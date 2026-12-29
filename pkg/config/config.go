@@ -261,6 +261,12 @@ type SandboxPolicyEngineConfig struct {
 	SharedProfileFile   string `mapstructure:"sandboxPolicySharedProfileFile"`
 	SharedImageProcRoot string `mapstructure:"sandboxPolicySharedImageProcRoot"`
 	SharedImageHostRoot string `mapstructure:"sandboxPolicySharedImageHostRoot"`
+	// ExecBindingSlots is the number of exec binding slots the shared exec
+	// engine loads (sandboxPolicyExecBindingSlots, 1 to
+	// SandboxPolicyExecBindingSlotsMax, default the maximum): at most that many
+	// containers per node are exec-enforced. Read at engine start, so a change
+	// needs an agent restart.
+	ExecBindingSlots int `mapstructure:"sandboxPolicyExecBindingSlots"`
 	// SharedImages is deprecated: it was a kernel BTF sha256 to product image
 	// map. It is still decoded for older configurations, but the default
 	// build ignores it (the product image is compiled in) and reports it.
@@ -545,6 +551,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")
 	viper.SetDefault("sandboxPolicySharedImageProcRoot", "")
 	viper.SetDefault("sandboxPolicySharedImageHostRoot", "")
+	viper.SetDefault("sandboxPolicyExecBindingSlots", SandboxPolicyExecBindingSlotsMax)
 	// Ignored legacy keys, still parsed so older configurations load.
 	viper.SetDefault("sandboxPolicyControlRoot", "")
 	viper.SetDefault("sandboxPolicyMaxOwners", SandboxPolicyMaxOwnersDefault)
@@ -717,6 +724,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		logger.L().Warning(note)
 	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := ValidateExecBindingSlots(config.SandboxPolicyEngine.ExecBindingSlots); err != nil {
 		return Config{}, err
 	}
 	if config.EnableSandboxPolicy {
