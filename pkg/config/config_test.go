@@ -1203,6 +1203,12 @@ func TestSandboxPolicyExecBindingSlots(t *testing.T) {
 		_, err = load(n)
 		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots "+n+" must be between 1 and 32")
 	}
+	// A string the decoder would read in another base, or that is not an
+	// integer, is refused instead of loading a different count.
+	for _, raw := range []string{"010", "040", "08", "0x10", "4.5", "4junk", " 8"} {
+		_, err = load(raw)
+		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots must be a decimal integer", raw)
+	}
 	// From the config file: a fractional or boolean value is refused, never
 	// decoded to an integer; an integer passes.
 	file := func(raw string) (Config, error) {
@@ -1213,6 +1219,8 @@ func TestSandboxPolicyExecBindingSlots(t *testing.T) {
 		require.NoError(t, os.WriteFile(dir+"/config.json", []byte(`{"sandboxPolicyExecBindingSlots":`+raw+`}`), 0644))
 		return LoadConfigOptional(dir, false)
 	}
+	_, err = file(`"010"`)
+	require.ErrorContains(t, err, "must be a decimal integer")
 	for _, raw := range []string{"32.9", "true", "false"} {
 		_, err = file(raw)
 		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots must be an integer", raw)

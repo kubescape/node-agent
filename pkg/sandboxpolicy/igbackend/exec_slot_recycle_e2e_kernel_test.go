@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,8 +74,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			// IG_EXEC_E2E_SLOTS loads the node with that many binding slots
 			// (sandboxPolicyExecBindingSlots), through IG's ProfileWithBindings.
 			if v := os.Getenv("IG_EXEC_E2E_SLOTS"); v != "" {
-				var n int
-				_, err := fmt.Sscan(v, &n)
+				n, err := strconv.Atoi(v)
 				require.NoError(t, err, "IG_EXEC_E2E_SLOTS")
 				sized, err := pin.ProfileWithBindings(n)
 				require.NoError(t, err, "IG_EXEC_E2E_SLOTS")

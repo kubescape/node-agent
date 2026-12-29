@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1088,8 +1089,9 @@ func checkOpenEventsBufferBytesInteger(raw any) error {
 
 // checkExecBindingSlotsRaw refuses a sandboxPolicyExecBindingSlots that the
 // decoder would silently turn into an integer: a fractional number (32.9 ->
-// 32) or a boolean (true -> 1). Integers and integer strings (environment)
-// pass to ValidateExecBindingSlots.
+// 32), a boolean (true -> 1) or a string that is not plain decimal (the
+// decoder reads "010" as octal 8). Integers and decimal strings pass to
+// ValidateExecBindingSlots.
 func checkExecBindingSlotsRaw(raw any) error {
 	switch v := raw.(type) {
 	case bool:
@@ -1101,6 +1103,10 @@ func checkExecBindingSlotsRaw(raw any) error {
 	case float32:
 		if float64(v) != math.Trunc(float64(v)) {
 			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case string:
+		if n, err := strconv.Atoi(v); err != nil || strconv.Itoa(n) != v {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be a decimal integer, got %q", v)
 		}
 	}
 	return nil
