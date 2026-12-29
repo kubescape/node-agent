@@ -50,6 +50,9 @@ data:
         "sandboxPolicyContainerdSocket": {{ .containerdSocket | default "" | toJson }},
         "sandboxPolicyControlRoot": {{ .controlRoot | default "" | toJson }},
         "sandboxPolicyMaxOwners": {{ if hasKey . "maxOwners" }}{{ .maxOwners | toJson }}{{ else }}2{{ end }},
+        {{- /* sandboxPolicyExecBindingSlots: exec binding slots per node, 1 to 32
+               (an agent refuses any other value at start). */}}
+        "sandboxPolicyExecBindingSlots": {{ if hasKey . "execBindingSlots" }}{{ .execBindingSlots | toJson }}{{ else }}32{{ end }},
         {{- if hasKey . "sharedQualification" }}
         {{- fail "nodeAgent.config.sandboxPolicy.sharedQualification is no longer supported: remove it (the agent runs its compiled-in shared image)" }}
         {{- end }}

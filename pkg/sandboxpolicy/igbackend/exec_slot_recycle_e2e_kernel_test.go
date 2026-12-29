@@ -70,9 +70,20 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
 			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"))
+			// IG_EXEC_E2E_SLOTS loads the node with that many binding slots
+			// (sandboxPolicyExecBindingSlots), through IG's ProfileWithBindings.
+			if v := os.Getenv("IG_EXEC_E2E_SLOTS"); v != "" {
+				var n int
+				_, err := fmt.Sscan(v, &n)
+				require.NoError(t, err, "IG_EXEC_E2E_SLOTS")
+				sized, err := pin.ProfileWithBindings(n)
+				require.NoError(t, err, "IG_EXEC_E2E_SLOTS")
+				profile = &sized
+			}
 		}
 	}
 	require.NotNil(t, profile)
+	t.Logf("SLOT profile %s: %d binding slots, TASK share %d", os.Getenv("IG_EXEC_E2E_IMAGE"), profile.Bindings, profile.PerBinding.Tasks)
 	rt := local.New()
 	require.NoError(t, rt.Init(nil))
 	defer rt.Close()
@@ -230,6 +241,14 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			if !errors.Is(err, fullruntime.ErrSharedBindingCapacity) {
 				t.Logf("SLOT round %d %s: the extra pod was not refused for capacity: the refused pod's slot is not held", round, kind)
 				ok = false
+			}
+			// The refusal counts the slots the node loaded, not the object's.
+			var refused *sandboxpolicy.BindingRefusedError
+			if of := fmt.Sprintf(" of %d held by IG", profile.Bindings); !errors.As(err, &refused) || refused.Reason != sandboxpolicy.ExecBindingCapacityExhausted || !strings.Contains(refused.Detail, of) {
+				t.Logf("SLOT round %d %s: the capacity refusal is not ExecBindingCapacityExhausted %q: %v", round, kind, of, err)
+				ok = false
+			} else {
+				t.Logf("SLOT round %d %s CAPACITY %s", round, kind, refused.Detail)
 			}
 		} else {
 			extra, err = bindRetry(extraID, false)

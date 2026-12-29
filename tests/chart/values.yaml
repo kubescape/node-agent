@@ -105,7 +105,9 @@ nodeAgent:
     #         profile: {Version: 1, ...}    # the profile it was built with
     #     imageProcRoot: /host/proc         # optional host procfs (default)
     #     imageHostRoot: /host              # optional host root (default)
-    sandboxPolicy: {}
+    #     execBindingSlots: 32              # exec binding slots per node, 1 to 32
+    sandboxPolicy:
+      execBindingSlots: 32
 
   serviceMonitor:
     enabled: true
