@@ -1203,6 +1203,25 @@ func TestSandboxPolicyExecBindingSlots(t *testing.T) {
 		_, err = load(n)
 		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots "+n+" must be between 1 and 32")
 	}
+	// From the config file: a fractional or boolean value is refused, never
+	// decoded to an integer; an integer passes.
+	file := func(raw string) (Config, error) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		require.NoError(t, os.Unsetenv("SANDBOXPOLICYEXECBINDINGSLOTS")) // set by the cases above; t.Setenv restores it
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(dir+"/config.json", []byte(`{"sandboxPolicyExecBindingSlots":`+raw+`}`), 0644))
+		return LoadConfigOptional(dir, false)
+	}
+	for _, raw := range []string{"32.9", "true", "false"} {
+		_, err = file(raw)
+		require.ErrorContains(t, err, "sandboxPolicyExecBindingSlots must be an integer", raw)
+	}
+	cfg, err = file("8")
+	require.NoError(t, err)
+	assert.Equal(t, 8, cfg.SandboxPolicyEngine.ExecBindingSlots)
+	_, err = file("33")
+	require.ErrorContains(t, err, "must be between 1 and 32")
 	_, err = SandboxSharedProductFrom(SandboxPolicyEngineConfig{ExecBindingSlots: 40})
 	require.ErrorContains(t, err, "must be between 1 and 32")
 	product, err := SandboxSharedProductFrom(SandboxPolicyEngineConfig{})

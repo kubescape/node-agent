@@ -688,6 +688,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := checkOpenEventsBufferBytesInteger(viper.Get("openEventsBufferBytes")); err != nil {
 		return Config{}, err
 	}
+	if err := checkExecBindingSlotsRaw(viper.Get("sandboxPolicyExecBindingSlots")); err != nil {
+		return Config{}, err
+	}
 
 	var config Config
 	if err := viper.Unmarshal(&config); err != nil {
@@ -1079,6 +1082,26 @@ func checkOpenEventsBufferBytesInteger(raw any) error {
 	}
 	if f != math.Trunc(f) {
 		return fmt.Errorf("openEventsBufferBytes must be an integer, got %v", raw)
+	}
+	return nil
+}
+
+// checkExecBindingSlotsRaw refuses a sandboxPolicyExecBindingSlots that the
+// decoder would silently turn into an integer: a fractional number (32.9 ->
+// 32) or a boolean (true -> 1). Integers and integer strings (environment)
+// pass to ValidateExecBindingSlots.
+func checkExecBindingSlotsRaw(raw any) error {
+	switch v := raw.(type) {
+	case bool:
+		return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+	case float64:
+		if v != math.Trunc(v) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case float32:
+		if float64(v) != math.Trunc(float64(v)) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
 	}
 	return nil
 }
