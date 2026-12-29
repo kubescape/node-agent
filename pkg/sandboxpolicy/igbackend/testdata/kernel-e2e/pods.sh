@@ -56,6 +56,7 @@
 #                        through a symlink to its open fd ("deleted rc=N")
 #   blind       serve, Unconfined (seccomp and AppArmor), for root-blind
 #   fork        the init forks before it is bound (AdoptionIdentity)
+#   fork-serve  serve, after the init first forks a background sleep
 #   userns      serve; "race" enters a new user namespace (unshare -U)
 #   chroot      serve; "race" chroots into /w/fake
 #   userns-pre  the init enters a new user and mount namespace at once
@@ -128,6 +129,8 @@ create)
 	serve) cmd=$(serve true) ;;
 	blind) cmd=$(serve true) sec='{"profile_type":1}' extra=$unconfined ;;
 	fork) cmd='sleep 3600 & exec sleep 3600' ;;
+	fork-serve) cmd="sleep 3600 &
+$(serve true)" ;;
 	userns) cmd=$(serve 'exec unshare -U sh -c "exec sleep 3600"') sec='{"profile_type":1}' extra=$unconfined ;;
 	chroot) cmd=$(serve 'exec chroot /w/fake /bin/sleep 3600') ;;
 	userns-pre) cmd='mkdir -p /usr/bin && exec unshare -U -r -m sh -c "mount -t tmpfs none /usr/bin && exec sleep 3600"' sec='{"profile_type":1}' extra=$unconfined ;;
@@ -208,7 +211,7 @@ for p in json.load(sys.stdin).get("items") or []:
 	esac
 	;;
 *)
-	sed -n '3,75p' "$0"
+	sed -n '3,76p' "$0"
 	exit 2
 	;;
 esac

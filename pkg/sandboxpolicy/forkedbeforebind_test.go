@@ -172,6 +172,43 @@ func TestForkRefusalFollowsPolicyMoveToStrict(t *testing.T) {
 	}
 }
 
+// CodeRabbit #1456: the reverse move. A Strict refusal whose policy moves
+// to Audit during the backoff reports the Audit message, not "fail closed".
+func TestForkRefusalFollowsPolicyMoveToAudit(t *testing.T) {
+	ctx := context.Background()
+	c, b, w, client := setup(t, policy("policy", "ns"))
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, teamRed, true, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind || !strings.Contains(r.Message, "fail closed") {
+		t.Fatalf("Strict refusal: %+v", r)
+	}
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetGeneration(2)
+	if err := unstructured.SetNestedField(obj.Object, "audit", "spec", "mode"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.protectionUnconfirmed = false
+	if r := ready(); r.Reason != ExecForkedBeforeBind || strings.Contains(r.Message, "fail closed") || !strings.Contains(r.Message, "exec coverage ended") {
+		t.Fatalf("moved to Audit, between restarts: %+v", r)
+	}
+}
+
 // #1456 review (High): the binding snapshot lists pods from the API, a
 // cache can lag it. A refusal recorded in this pass is never dropped in the
 // same pass, so a PodPresent that missed the pod during the refused bind
@@ -369,9 +406,17 @@ func TestForkRefusalSelectionOnAPILabels(t *testing.T) {
 				healthy.NamespaceLabels = tc.namespaceLabels
 			}
 			_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{healthy}, nil })
-			r := w.reports["cluster"].Status.Conditions[0]
-			if kept := len(c.forkRefusals) == 1 && r.Reason == ExecForkedBeforeBind; kept != tc.kept {
-				t.Fatalf("kept %v, want %v: %+v, records %v", kept, tc.kept, r, c.forkRefusals)
+			// The record count and the reason separately: a record kept
+			// but not reported must fail a drop case too.
+			want := 0
+			if tc.kept {
+				want = 1
+			}
+			if len(c.forkRefusals) != want {
+				t.Fatalf("records %v, want %d", c.forkRefusals, want)
+			}
+			if r := w.reports["cluster"].Status.Conditions[0]; (r.Reason == ExecForkedBeforeBind) != tc.kept {
+				t.Fatalf("reason %s, want ExecForkedBeforeBind %v: %+v", r.Reason, tc.kept, r)
 			}
 		})
 	}
@@ -379,3 +424,50 @@ func TestForkRefusalSelectionOnAPILabels(t *testing.T) {
 
 // teamRed is binding()'s namespace labels.
 var teamRed = map[string]string{"team": "red"}
+
+// CodeRabbit #1456 (Major): a restarted container whose sourced policy fails
+// to prepare (no previous plan of its new binding) is not bound by that
+// pass; its refusal record is kept and reported, also once the container is
+// gone from the snapshot, never dropped as if the bind had succeeded.
+func TestForkRefusalKeptWhenPolicyFailsToPrepare(t *testing.T) {
+	ctx := context.Background()
+	p := policy("policy", "ns")
+	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c, b, w, _ := setup(t, p)
+	missing := false
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) {
+		if missing {
+			return nil, errors.New("missing profile")
+		}
+		return []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/ls"}}}}}, nil
+	})
+	c.options.PodPresent = func(context.Context, string, string, types.UID) (map[string]string, map[string]string, bool, error) {
+		return map[string]string{"app": "test"}, teamRed, true, nil
+	}
+	refused := binding()
+	b.failKeys = map[string]bool{bindingKey(refused): true}
+	b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{ForkedBeforeBind: true, Err: errors.New("adoption refused (AdoptionIdentity)")})
+	b.protectionUnconfirmed = true
+	ready := func(bindings ...Binding) metav1.Condition {
+		t.Helper()
+		_ = c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil })
+		return w.reports["policy"].Status.Conditions[0]
+	}
+	if r := ready(refused); r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("refused: %+v", r)
+	}
+	missing = true
+	restarted := refused
+	restarted.ContainerID, restarted.CgroupID = "container-2", 13
+	ready(restarted)
+	if len(c.forkRefusals) != 1 {
+		t.Fatalf("restarted, prepare failed: records %v, want the refusal kept", c.forkRefusals)
+	}
+	r := ready()
+	if len(c.forkRefusals) != 1 {
+		t.Fatalf("container gone: records %v, want the refusal kept", c.forkRefusals)
+	}
+	if r.Reason != ExecForkedBeforeBind {
+		t.Fatalf("container gone: %+v, want ExecForkedBeforeBind", r)
+	}
+}

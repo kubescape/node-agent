@@ -1415,7 +1415,7 @@ func (s *Service) startGateConn() (startgate.ConnStatus, bool) {
 // startGateWriter wraps inner with the start-gate status writer (the pods'
 // start-gate states and the gate's connection).
 func (s *Service) startGateWriter(inner sandboxpolicy.StatusWriter) startGateStatusWriter {
-	return startGateStatusWriter{inner: inner, states: s.startGateStatus, evicted: s.startGateEvicted, conn: s.startGateConn, nodeRuntime: s.nodeRuntime}
+	return startGateStatusWriter{inner: inner, states: s.startGateStatus, evicted: s.startGateEvicted, conn: s.startGateConn, nodeRuntime: s.nodeRuntime, gateOff: !startgate.Buildable() || !s.options.StartGate}
 }
 
 // startGateStatusLimit bounds the pods one condition lists.
@@ -1432,7 +1432,9 @@ const startGateStatusLimit = 20
 //
 // It also reports the gate's connection (design §12.2, applyStartGateConn):
 // StartGateUnavailable, and Strict policies Degraded, while the gate is not
-// connected. With the gate off (conn reports no plugin) nothing changes.
+// connected. With the gate off (conn reports no plugin) nothing changes,
+// except that a policy that is Strict for exec is Degraded
+// (ExecBoundAfterStartReason, gateOff).
 type startGateStatusWriter struct {
 	inner  sandboxpolicy.StatusWriter
 	states func() []startgate.PodStatus
@@ -1444,6 +1446,11 @@ type startGateStatusWriter struct {
 	// nodeRuntime is the Node's status.nodeInfo.containerRuntimeVersion
 	// (the runtime named while the gate is not connected).
 	nodeRuntime string
+	// gateOff: the gate is off on this node (not built, or
+	// sandboxPolicyStartGateEnabled unset, the default), so exec is bound
+	// after each container starts. A gate that is configured but failed to
+	// enable is not off: conn reports it Unavailable.
+	gateOff bool
 }
 
 func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxapi.SandboxPolicyNodeStatus) error {
@@ -1467,14 +1474,19 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 			evicted = w.evicted()
 		}
 	}
+	afterStart := w.gateOff && report != nil && report.Status != nil &&
+		sandboxpolicy.PolicyGateFrom(ctx) != sandboxpolicy.PolicyGateOff && sandboxpolicy.PolicyExecStrictFrom(ctx)
 	// The overflow notice goes on every policy's report, even one whose
 	// entries were all evicted (S5 review v2 N5).
-	if len(states) == 0 && evicted == 0 && !gated {
+	if len(states) == 0 && evicted == 0 && !gated && !afterStart {
 		return w.inner.WriteStatus(ctx, report)
 	}
 	out := report.DeepCopy()
 	if gated {
 		applyStartGateConn(out.Status, conn, w.nodeRuntime, sandboxpolicy.PolicyGateFrom(ctx))
+	}
+	if afterStart {
+		setExecFenceDegraded(out.Status, ExecBoundAfterStartReason, execBoundAfterStartMessage)
 	}
 	if len(states) == 0 && evicted == 0 {
 		return w.inner.WriteStatus(ctx, out)
@@ -1590,6 +1602,16 @@ func startGateEntries(states []startgate.PodStatus, budget int) []string {
 	}
 	return []string{more(len(states))}
 }
+
+// ExecBoundAfterStartReason is the Degraded reason of a policy that is
+// Strict for exec on a node with the start gate off: exec is bound after
+// each container starts, so a container that forks before its bind is
+// refused (owner decision 3 on SUB-10285). Ready is not changed.
+const ExecBoundAfterStartReason = "ExecBoundAfterStart"
+
+const execBoundAfterStartMessage = "the NRI start gate is off on this node (sandboxPolicyStartGateEnabled), so Strict exec is bound after each container starts: " +
+	"a container that forks before its bind is refused, and its execs fail closed (it may crash-loop); " +
+	"enable the start gate (containerd 2.0 or later) to bind exec before the container starts"
 
 // StartGateUnavailableReason is the condition type, and the Ready and
 // Degraded reason of a Strict policy, while the start gate is not

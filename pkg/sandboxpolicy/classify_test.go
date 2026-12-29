@@ -936,20 +936,23 @@ func TestClassifyExecStrict(t *testing.T) {
 		name               string
 		policies           []runtime.Object
 		strict, execStrict bool
+		// notExec: StrictNotExec, a gate-Strict policy that is not Strict
+		// for exec (the start gate's D1 for a pod with no section).
+		notExec bool
 	}{
-		{"audit exec", []runtime.Object{mode("e", api.ModeAudit, execSpec())}, false, false},
-		{"enforce exec", []runtime.Object{mode("e", api.ModeEnforce, execSpec())}, true, true},
-		{"audit exec, enforce exec rule", []runtime.Object{mode("e", api.ModeAudit, execRule)}, true, true},
-		{"audit exec, enforce network", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
-		{"audit exec, enforce privilege override", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("p", api.ModeAudit, priv)}, true, false},
-		{"enforce network, no exec", []runtime.Object{mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+		{"audit exec", []runtime.Object{mode("e", api.ModeAudit, execSpec())}, false, false, false},
+		{"enforce exec", []runtime.Object{mode("e", api.ModeEnforce, execSpec())}, true, true, false},
+		{"audit exec, enforce exec rule", []runtime.Object{mode("e", api.ModeAudit, execRule)}, true, true, false},
+		{"audit exec, enforce network", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false, true},
+		{"audit exec, enforce privilege override", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("p", api.ModeAudit, priv)}, true, false, true},
+		{"enforce network, no exec", []runtime.Object{mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false, true},
 		// Round 3: a sibling container's enforce exec policy is not this
 		// container's exec class.
-		{"audit exec, sibling enforce exec", []runtime.Object{mode("e", api.ModeAudit, execSpec()), sibling}, true, false},
+		{"audit exec, sibling enforce exec", []runtime.Object{mode("e", api.ModeAudit, execSpec()), sibling}, true, false, false},
 	} {
 		got := classifyContainer(t, syncedController(t, tc.policies...), pod, facts, "app")
-		if got.Class != PodSelected || got.Strict != tc.strict || got.ContainerExecStrict != tc.execStrict {
-			t.Errorf("%s: Strict %v ContainerExecStrict %v, want %v %v: %+v", tc.name, got.Strict, got.ContainerExecStrict, tc.strict, tc.execStrict, got)
+		if got.Class != PodSelected || got.Strict != tc.strict || got.ContainerExecStrict != tc.execStrict || got.StrictNotExec != tc.notExec {
+			t.Errorf("%s: Strict %v ContainerExecStrict %v StrictNotExec %v, want %v %v %v: %+v", tc.name, got.Strict, got.ContainerExecStrict, got.StrictNotExec, tc.strict, tc.execStrict, tc.notExec, got)
 		}
 	}
 }

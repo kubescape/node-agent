@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -184,7 +185,8 @@ type Controller struct {
 	withdrawals map[string]installed
 
 	// forkRefusals: the containers whose exec binding IG refused as
-	// ForkedBeforeBind, per pod, container name and policy (value: Audit).
+	// ForkedBeforeBind, per pod, container name and policy (value: the
+	// selection metadata).
 	// A crash-looping refused container has no binding between restarts;
 	// the record keeps its policy at ExecForkedBeforeBind meanwhile. It is
 	// dropped when that container binds without error, its policy is gone,
@@ -1106,7 +1108,7 @@ func (c *Controller) writeStatus(ctx context.Context, p desiredPolicy, report *a
 		}
 		c.lastExecReports[p.identity.UID] = report.DeepCopy()
 	}
-	return c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report)
+	return c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, p.hasExec()), p.execStrict()), p.gateClass()), report)
 }
 
 // errExecStatusNotReported: an exec policy whose report this controller has
@@ -1160,7 +1162,7 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 			// The census behind it is not current.
 			report.Status.Conditions = slices.DeleteFunc(report.Status.Conditions, func(c metav1.Condition) bool { return c.Type == ExecStrictEligible })
 		}
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, true), p.execStrict()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}
@@ -1286,7 +1288,7 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, p.hasExec()), p.execStrict()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}
@@ -1870,6 +1872,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// ended unknown.
 			backendErr = switchState(backendErr, state)
 		}
+		// The policies that failed before the backend (prepare, a held
+		// route): this pass says nothing about their refusal records.
+		notBound := maps.Clone(failedHere)
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
@@ -1889,7 +1894,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 			}
 		}
-		c.noteForkRefusals(binding, selected, backendErr, touched)
+		c.noteForkRefusals(binding, selected, backendErr, notBound, touched)
 		for uid := range failedHere {
 			failedBindings[uid]++
 		}
@@ -3150,21 +3155,26 @@ type forkRefusal struct {
 	policy    types.UID
 }
 
-// forkRecord is a kept refusal: the route's class at the refusal, and the
-// binding's selection metadata (pod, container, labels), against which the
-// current policy is matched again before the refusal is reported.
+// forkRecord is a kept refusal: the binding's selection metadata (pod,
+// container, labels), against which the current policy is matched again
+// before the refusal is reported.
 type forkRecord struct {
-	audit   bool
 	binding Binding
 }
 
 // noteForkRefusals records the ForkedBeforeBind refusal of binding for each
 // selected exec policy, or drops its records when the binding had no error.
-// touched collects the records this pass refreshed.
-func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, touched map[forkRefusal]bool) {
+// A policy in notBound (it failed to prepare, or its route is held) was not
+// bound by this pass: its record is neither refreshed nor dropped, and
+// keptForkRefusals rechecks it. touched collects the records this pass
+// refreshed.
+func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, notBound map[string]bool, touched map[forkRefusal]bool) {
 	var terminal *ExecBindingTerminalError
 	forked := errors.As(err, &terminal) && terminal.ForkedBeforeBind
 	for _, p := range selected {
+		if notBound[string(p.identity.UID)] {
+			continue
+		}
 		k := forkRefusal{pod: binding.PodUID, container: binding.ContainerName, policy: p.identity.UID}
 		touched[k] = true
 		switch {
@@ -3172,7 +3182,7 @@ func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy,
 			if c.forkRefusals == nil {
 				c.forkRefusals = map[forkRefusal]forkRecord{}
 			}
-			c.forkRefusals[k] = forkRecord{audit: terminal.Audit, binding: Binding{PodUID: binding.PodUID, Namespace: binding.Namespace, PodName: binding.PodName,
+			c.forkRefusals[k] = forkRecord{binding: Binding{PodUID: binding.PodUID, Namespace: binding.Namespace, PodName: binding.PodName,
 				ContainerName: binding.ContainerName, Kind: binding.Kind, PodLabels: binding.PodLabels, NamespaceLabels: binding.NamespaceLabels}}
 		case err == nil:
 			delete(c.forkRefusals, k)
@@ -3188,10 +3198,9 @@ func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy,
 func (c *Controller) keptForkRefusals(ctx context.Context, policies []desiredPolicy, touched map[forkRefusal]bool, policyErrors map[string]error) {
 	desired := map[types.UID]bool{}
 	byUID := map[types.UID]desiredPolicy{}
-	// strict: the policy is Strict for exec now. A record made under Audit
-	// reports Strict once its policy moved to Strict, before the container's
-	// next bind refreshes it (a crash-looping container binds only after
-	// its backoff).
+	// strict: the policy is Strict for exec now. A kept record reports the
+	// message of the policy's current mode, not of the mode at the refusal:
+	// a crash-looping container binds again only after its backoff.
 	strict := map[types.UID]bool{}
 	for _, p := range policies {
 		desired[p.identity.UID] = p.err == nil && p.hasExec() && p.spec.Mode != api.ModeOff
@@ -3226,7 +3235,7 @@ func (c *Controller) keptForkRefusals(ctx context.Context, policies []desiredPol
 			continue
 		}
 		uid := string(k.policy)
-		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: rec.audit && !strict[k.policy], ForkedBeforeBind: true,
+		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: !strict[k.policy], ForkedBeforeBind: true,
 			Err: fmt.Errorf("container %s of pod %s has no exec binding now (restarting or exited); IG refused its last binding (AdoptionIdentity)", k.container, k.pod)})
 	}
 }

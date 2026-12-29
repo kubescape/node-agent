@@ -2,7 +2,7 @@
 
 The exec root contract ([Workload root contract](sandbox-policy.md#workload-root-contract))
 and IG's adoption refusals are proven on real containerd CRI pods by three
-opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). The NRI start gate across a node-agent restart is proven by `TestStartGateRestartE2EKernel` (`pkg/sandboxpolicy/integration`, its own section below). The live exec mode switch (Strict -> Audit, release A) and its cleanup have five more: four in `igbackend` and one in `integration` (table below). They run as root, load BPF LSM
+opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). The NRI start gate across a node-agent restart is proven by `TestStartGateRestartE2EKernel` (`pkg/sandboxpolicy/integration`, its own section below). The live exec mode switch (Strict -> Audit, release A) and its cleanup have five more: four in `igbackend` and one in `integration` (table below). Binding before the container starts (the start gate's timing) has one more in `igbackend`. They run as root, load BPF LSM
 programs and create pods: use a throwaway VM, never a shared host.
 
 | Test | Proves |
@@ -10,6 +10,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRootContractE2EKernel` | one container through `FullBackend` + the shared product engine: commit and enforcement, or the expected refusal |
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
+| `TestExecForkAtStartE2EKernel` | SUB-10285: a container whose init forks at once (`fork-serve`) is refused adoption (`AdoptionIdentity`) when bound after it started, and bound Strict and enforced (deny verdict, rc 126) when an NRI `StartContainer` handler binds it before the task starts, as the start gate does |
 | `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
 | `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held route whose policy comes back in the other class switches in place (Strict to Audit, and Audit to Strict with no live Audit history), an expired hold withdraws with no EPERM window; and the live exec mode switch (cases `switch` and `switch-<source>`, one per source of Audit history) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
@@ -73,7 +74,7 @@ and set `CGROUP_DRIVER=systemd` for `pods.sh`.
   Unpack it on the guest: `mkdir product-layout && tar -C product-layout -xf <commit>.tar`.
 - `pkg/sandboxpolicy/igbackend/testdata/kernel-e2e/pods.sh`: creates and
   removes the pods (kinds `serve` (with the switch tests' `hold`, `fuse`,
-  `k2`, `births` and `stop` commands), `blind`, `fork`, `userns`, `chroot`,
+  `k2`, `births` and `stop` commands), `blind`, `fork`, `fork-serve`, `userns`, `chroot`,
   `userns-pre`, `chroot-pre`; see its header). `create` returns once the
   init reached its starting state (its control FIFO, or its final `sleep`),
   and removes the pod if it does not within 60 s; `remove` matches the exact
@@ -241,6 +242,27 @@ recycle rounds in both modes. Both tests failed with IG changed to free a
 refused adoption's slot at the refusal, and with IG changed to never free
 it. arm64 was not run: no arm64 guest with containerd is available (arm64
 CI runs under TCG and only loads the programs).
+
+### Fork at start (`TestExecForkAtStartE2EKernel`)
+
+```sh
+./igbackend.test -test.run '^TestExecForkAtStartE2EKernel$' -test.v -test.count=1 -test.timeout 12m
+```
+
+Strict only (`IG_EXEC_E2E_MODE` is not read). Needs containerd 2 with NRI on
+`/var/run/nri/nri.sock` and no other NRI plugin that refuses starts. Both pods
+are `fork-serve`: the init starts a background `sleep`, then serves its FIFO.
+The first pod is bound after it started (the start gate off): IG's first
+adoption pass finds the `sleep` and refuses (`AdoptionIdentity`). This bind
+also starts the shared engine, which an NRI handler has no time for
+(containerd's NRI request timeout is 2 s). The test then registers an NRI
+plugin (index 90) whose `StartContainer` handler binds the second pod while
+its task is Created (`ContainerdFullSource.SetPrestart`, the NRI init PID), as
+the start gate's `BindStarting` does, within 1.8 s; a failed bind refuses the
+start. After the start the cgroup holds two tasks, `/tmp/x/true` is refused
+(rc 126) with an enforced deny verdict and `/tmp/y/true` runs. Passed on
+6.12.113 (kt guest, containerd 2.3.7, IG `a35c76099fea`): the bind at
+`StartContainer` took 62 ms.
 
 ### Exec binding hold (`TestExecHoldControllerE2EKernel`)
 
