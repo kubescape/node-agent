@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -25,10 +27,11 @@ type OTELMetricsManager struct {
 	ebpfFailedTotal metric.Int64Counter
 
 	// Rule metrics
-	ruleProcTotal    metric.Int64Counter
-	rulePrefiltTotal metric.Int64Counter
-	alertTotal       metric.Int64Counter
-	ruleEvalDuration metric.Float64Histogram
+	ruleProcTotal      metric.Int64Counter
+	rulePrefiltTotal   metric.Int64Counter
+	alertTotal         metric.Int64Counter
+	alertWorkloadTotal metric.Int64Counter
+	ruleEvalDuration   metric.Float64Histogram
 
 	// Container lifecycle
 	containerStartTotal metric.Int64Counter
@@ -78,7 +81,8 @@ type OTELMetricsManager struct {
 	sbomReady        metric.Float64Gauge
 
 	// Alert suppression funnel
-	alertSuppressedTotal metric.Int64Counter
+	alertSuppressedTotal         metric.Int64Counter
+	alertSuppressedWorkloadTotal metric.Int64Counter
 
 	// SandboxPolicy verdict telemetry
 	sandboxExporterEventsTotal      metric.Int64Counter
@@ -106,10 +110,50 @@ type OTELMetricsManager struct {
 	dedupCache      sync.Map // eventType+"\x00"+result → MeasurementOption (event_type + result)
 	suppressedCache sync.Map // ruleID+"\x00"+reason → MeasurementOption (rule_id + reason)
 
+	// Optional workload breakdown counters (`node_agent.alert.workload.total` and
+	// `node_agent.alert.suppressed.workload.total`), registered and recorded only
+	// when `alertMetricLabels` enables `target_namespace` and/or `target_container`.
+	// Keeping these separate preserves `node_agent.alert.total` (`rule_id`) and
+	// `node_agent.alert.suppressed.total` (`rule_id`, `reason`) independently across
+	// OTEL SDK cardinality overflow, while bounded LRU caches cap wrapper option RAM.
+	alertIncludeNamespace bool
+	alertIncludeContainer bool
+	alertTargetCache      *lru.Cache[alertTargetKey, metric.MeasurementOption]
+	suppressedTargetCache *lru.Cache[alertTargetKey, metric.MeasurementOption]
+
 	// SetProjectionUndeclaredRulesDetail tracks the current rule ID set so that
 	// removed rules can be zeroed out on the next call (no Reset() in OTEL gauges).
 	undeclaredRulesMu  sync.Mutex
 	undeclaredRulesSet map[string]struct{}
+}
+
+// alertTargetCacheSize caps the pre-built MeasurementOption caches when
+// optional workload labels (target_namespace, target_container) are enabled.
+const alertTargetCacheSize = 4096
+
+type alertTargetKey struct {
+	ruleID    string
+	reason    string
+	namespace string
+	container string
+}
+
+// Option configures optional behavior on OTELMetricsManager.
+type Option func(*OTELMetricsManager)
+
+// WithAlertMetricLabels opts into attaching optional workload attributes
+// (target_namespace, target_container) to alert and alert-suppressed counters.
+func WithAlertMetricLabels(labels []string) Option {
+	return func(m *OTELMetricsManager) {
+		for _, raw := range labels {
+			switch strings.TrimSpace(raw) {
+			case metricsmanager.AlertMetricLabelTargetNamespace:
+				m.alertIncludeNamespace = true
+			case metricsmanager.AlertMetricLabelTargetContainer:
+				m.alertIncludeContainer = true
+			}
+		}
+	}
 }
 
 // NewOTELMetricsManager constructs a fully-initialised OTELMetricsManager.
@@ -134,10 +178,20 @@ type OTELMetricsManager struct {
 // resolveCgroupMemoryPathsUnder's doc comment for the full reasoning. When
 // hostCgroupMounted is false, a resolution failure simply falls back to
 // /proc-based resolution and reports 0 if that also fails.
-func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted bool) *OTELMetricsManager {
+func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted bool, opts ...Option) *OTELMetricsManager {
 	meter := otelsetup.Meter()
 	m := &OTELMetricsManager{
 		undeclaredRulesSet: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	if m.alertIncludeNamespace || m.alertIncludeContainer {
+		// lru.New only fails when size <= 0.
+		m.alertTargetCache, _ = lru.New[alertTargetKey, metric.MeasurementOption](alertTargetCacheSize)
+		m.suppressedTargetCache, _ = lru.New[alertTargetKey, metric.MeasurementOption](alertTargetCacheSize)
 	}
 
 	mustCounter := func(name, desc string) metric.Int64Counter {
@@ -184,6 +238,10 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		"Total rule evaluations skipped by pre-filter")
 	m.alertTotal = mustCounter("node_agent.alert.total",
 		"Total security alerts fired, labeled by rule_id")
+	if m.alertIncludeNamespace || m.alertIncludeContainer {
+		m.alertWorkloadTotal = mustCounter("node_agent.alert.workload.total",
+			"Total security alerts fired per workload, labeled by rule_id and enabled alertMetricLabels")
+	}
 	m.ruleEvalDuration = mustHistogram("node_agent.rule.evaluation.duration",
 		"Rule evaluation latency by rule_id and event_type", "s", evalBuckets)
 
@@ -268,6 +326,10 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 
 	m.alertSuppressedTotal = mustCounter("node_agent.alert.suppressed.total",
 		"Total alerts suppressed before delivery, labeled by rule_id and reason")
+	if m.alertIncludeNamespace || m.alertIncludeContainer {
+		m.alertSuppressedWorkloadTotal = mustCounter("node_agent.alert.suppressed.workload.total",
+			"Total alerts suppressed before delivery per workload, labeled by rule_id, reason, and enabled alertMetricLabels")
+	}
 
 	m.sandboxExporterEventsTotal = mustCounter("node_agent.sandbox_policy.exporter.events.total",
 		"SandboxPolicy verdict exporter events by result (enqueued/delivered/dropped/receiver_error/enrichment_error)")
@@ -377,8 +439,48 @@ func (m *OTELMetricsManager) ReportRulePrefiltered(ruleID string) {
 	m.rulePrefiltTotal.Add(context.Background(), 1, m.ruleIDOption(ruleID))
 }
 
-func (m *OTELMetricsManager) ReportRuleAlert(ruleID string) {
+func (m *OTELMetricsManager) targetCacheKey(ruleID, reason string, labels metricsmanager.AlertLabels) alertTargetKey {
+	key := alertTargetKey{ruleID: ruleID, reason: reason}
+	if m.alertIncludeNamespace {
+		key.namespace = labels.Namespace
+	}
+	if m.alertIncludeContainer {
+		key.container = labels.Container
+	}
+	return key
+}
+
+func (m *OTELMetricsManager) cachedTargetOption(
+	cache *lru.Cache[alertTargetKey, metric.MeasurementOption],
+	ruleID, reason string,
+	hasReason bool,
+	labels metricsmanager.AlertLabels,
+) metric.MeasurementOption {
+	key := m.targetCacheKey(ruleID, reason, labels)
+	if v, ok := cache.Get(key); ok {
+		return v
+	}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	attrs = append(attrs, attribute.String("rule_id", ruleID))
+	if hasReason {
+		attrs = append(attrs, attribute.String("reason", reason))
+	}
+	if m.alertIncludeNamespace {
+		attrs = append(attrs, attribute.String(metricsmanager.AlertMetricLabelTargetNamespace, labels.Namespace))
+	}
+	if m.alertIncludeContainer {
+		attrs = append(attrs, attribute.String(metricsmanager.AlertMetricLabelTargetContainer, labels.Container))
+	}
+	opt := metric.WithAttributeSet(attribute.NewSet(attrs...))
+	cache.Add(key, opt)
+	return opt
+}
+
+func (m *OTELMetricsManager) ReportRuleAlert(ruleID string, labels metricsmanager.AlertLabels) {
 	m.alertTotal.Add(context.Background(), 1, m.ruleIDOption(ruleID))
+	if m.alertIncludeNamespace || m.alertIncludeContainer {
+		m.alertWorkloadTotal.Add(context.Background(), 1, m.cachedTargetOption(m.alertTargetCache, ruleID, "", false, labels))
+	}
 }
 
 func (m *OTELMetricsManager) ReportRuleEvaluationTime(ctx context.Context, ruleID string, eventType utils.EventType, duration time.Duration) {
@@ -620,8 +722,11 @@ func (m *OTELMetricsManager) suppressedOption(ruleID, reason string) metric.Meas
 	return opt
 }
 
-func (m *OTELMetricsManager) ReportAlertSuppressed(ruleID, reason string) {
+func (m *OTELMetricsManager) ReportAlertSuppressed(ruleID, reason string, labels metricsmanager.AlertLabels) {
 	m.alertSuppressedTotal.Add(context.Background(), 1, m.suppressedOption(ruleID, reason))
+	if m.alertIncludeNamespace || m.alertIncludeContainer {
+		m.alertSuppressedWorkloadTotal.Add(context.Background(), 1, m.cachedTargetOption(m.suppressedTargetCache, ruleID, reason, true, labels))
+	}
 }
 
 // sandboxDelta converts a lifetime-counter delta for an Int64Counter.

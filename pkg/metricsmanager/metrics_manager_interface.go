@@ -17,6 +17,61 @@ const (
 	ScanPathSidecar = "sidecar"
 )
 
+// Optional workload label keys attached to alert counters when enabled via
+// alertMetricLabels configuration. Closed set.
+const (
+	AlertMetricLabelTargetNamespace = "target_namespace"
+	AlertMetricLabelTargetContainer = "target_container"
+)
+
+// AlertLabels carries optional workload identity labels attached to alert
+// metrics when enabled via alertMetricLabels.
+type AlertLabels struct {
+	Namespace string
+	Container string
+}
+
+// AlertLabelsFromEvent extracts workload identity labels from a trigger event,
+// falling back to ECS container metadata when Kubernetes container name is empty.
+func AlertLabelsFromEvent(event utils.K8sEvent) AlertLabels {
+	if event == nil {
+		return AlertLabels{}
+	}
+	var container string
+	if enrichable, ok := event.(utils.EnrichEvent); ok {
+		container = enrichable.GetContainer()
+		if container == "" {
+			container = enrichable.GetEcsContainerName()
+		}
+	}
+	return AlertLabels{
+		Namespace: event.GetNamespace(),
+		Container: container,
+	}
+}
+
+// AlertLabelsFromDetails builds AlertLabels from Kubernetes/workload metadata,
+// falling back to podNamespace and optional trigger event metadata (including ECS
+// container name) when K8s fields are empty.
+func AlertLabelsFromDetails(namespace, podNamespace, containerName string, trigger utils.K8sEvent) AlertLabels {
+	if namespace == "" {
+		namespace = podNamespace
+	}
+	if trigger != nil {
+		evLabels := AlertLabelsFromEvent(trigger)
+		if namespace == "" {
+			namespace = evLabels.Namespace
+		}
+		if containerName == "" {
+			containerName = evLabels.Container
+		}
+	}
+	return AlertLabels{
+		Namespace: namespace,
+		Container: containerName,
+	}
+}
+
 // MetricsManager is an interface for reporting metrics
 type MetricsManager interface {
 	Start()
@@ -25,7 +80,7 @@ type MetricsManager interface {
 	ReportFailedEvent()
 	ReportRuleProcessed(ruleID string)
 	ReportRulePrefiltered(ruleName string)
-	ReportRuleAlert(ruleID string)
+	ReportRuleAlert(ruleID string, labels AlertLabels)
 	ReportRuleEvaluationTime(ctx context.Context, ruleID string, eventType utils.EventType, duration time.Duration)
 	//ReportEbpfStats(stats *top.Event[toptypes.Stats])
 	ReportContainerStart()
@@ -85,7 +140,7 @@ type MetricsManager interface {
 	SetSBOMScannerReady(ready bool)
 
 	// Alert suppression funnel — counts how many alerts were dropped and why.
-	ReportAlertSuppressed(ruleID, reason string)
+	ReportAlertSuppressed(ruleID, reason string, labels AlertLabels)
 
 	// SandboxPolicy verdict telemetry (observability only; enforcement never
 	// reads it). Deltas of the service's lifetime counters.

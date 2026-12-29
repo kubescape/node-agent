@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
@@ -41,6 +42,12 @@ const (
 const NodeNameEnvVar = "NODE_NAME"
 const PodNameEnvVar = "POD_NAME"
 const NamespaceEnvVar = "NAMESPACE_NAME"
+
+// Supported optional workload label names for alertMetricLabels.
+const (
+	AlertMetricLabelTargetNamespace = metricsmanager.AlertMetricLabelTargetNamespace
+	AlertMetricLabelTargetContainer = metricsmanager.AlertMetricLabelTargetContainer
+)
 
 // DefaultSyscallPollInterval is SyscallPollInterval's default, matching the pre-PR-#591
 // RuleManager alerting cadence (see pkg/containerwatcher/v2/tracers/syscall.go). Exported so
@@ -159,6 +166,7 @@ type Config struct {
 	SeccompProfileBackend          string                               `mapstructure:"seccompProfileBackend"`
 	EventBatchSize                 int                                  `mapstructure:"eventBatchSize"`
 	AlertDeduplication             AlertDeduplicationConfig             `mapstructure:"alertDeduplication"`
+	AlertMetricLabels              []string                             `mapstructure:"alertMetricLabels"`
 	DNSRuleForwarding              DNSRuleForwardingConfig              `mapstructure:"dnsRuleForwarding"`
 	EventDedup                     EventDedupConfig                     `mapstructure:"eventDedup"`
 	ExcludeJsonPaths               []string                             `mapstructure:"excludeJsonPaths"`
@@ -653,6 +661,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("hostSensorEnabled", false)
 	viper.SetDefault("hostSensorInterval", 5*time.Minute)
 	viper.SetDefault("hostSensorExcludedSensors", []string{})
+	// Alert metrics defaults (disabled by default to avoid unwanted label cardinality)
+	viper.SetDefault("alertMetricLabels", []string{})
 
 	viper.AutomaticEnv()
 	for _, key := range envOnlyKeys {
@@ -758,6 +768,12 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 			config.EventDedup.SlotsExponent)
 	}
 
+	normalizedAlertLabels, err := NormalizeAndValidateAlertMetricLabels(config.AlertMetricLabels)
+	if err != nil {
+		return Config{}, err
+	}
+	config.AlertMetricLabels = normalizedAlertLabels
+
 	if err := config.InitializeNamespaceFilter(); err != nil {
 		return Config{}, err
 	}
@@ -785,6 +801,28 @@ func (c *Config) normalizeLists() {
 			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
 		}
 	}
+}
+
+// NormalizeAndValidateAlertMetricLabels trims whitespace, deduplicates valid
+// entries preserving order, and rejects empty or unsupported label names.
+func NormalizeAndValidateAlertMetricLabels(labels []string) ([]string, error) {
+	if len(labels) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, 0, len(labels))
+	for _, raw := range labels {
+		label := strings.TrimSpace(raw)
+		switch label {
+		case AlertMetricLabelTargetNamespace, AlertMetricLabelTargetContainer:
+			if !slices.Contains(out, label) {
+				out = append(out, label)
+			}
+		default:
+			return nil, fmt.Errorf("invalid alertMetricLabels entry %q (valid values: %q, %q)",
+				raw, AlertMetricLabelTargetNamespace, AlertMetricLabelTargetContainer)
+		}
+	}
+	return out, nil
 }
 
 // restoreExcludeLabelKeys puts the label keys of excludeLabels back as written

@@ -70,6 +70,7 @@ func TestLoadConfig(t *testing.T) {
 				ProfilesCacheRefreshRate:       1 * time.Minute,
 				ProcfsPidScanInterval:          5 * time.Second,
 				EnableMetricsExporter:          false,
+				AlertMetricLabels:              []string{},
 				EnableRuntimeDetection:         false,
 				EnableSeccomp:                  false,
 				SeccompProfileBackend:          "storage",

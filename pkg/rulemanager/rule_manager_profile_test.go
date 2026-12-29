@@ -88,7 +88,7 @@ type profileGateMetrics struct {
 	suppressed []string
 }
 
-func (m *profileGateMetrics) ReportAlertSuppressed(ruleID, reason string) {
+func (m *profileGateMetrics) ReportAlertSuppressed(ruleID, reason string, _ metricsmanager.AlertLabels) {
 	m.suppressed = append(m.suppressed, ruleID+":"+reason)
 }
 
