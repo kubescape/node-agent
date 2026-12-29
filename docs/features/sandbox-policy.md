@@ -4103,6 +4103,15 @@ every 0.5 s, as the kubelet retries it.
   modes. `crictl runp` had a median of 90 to 104 ms in every mode. No
   latency from the gate was measurable at this resolution on this VM.
 
+After #1457 (exec-only Strict gating, pending and settle) was merged, all
+three cases were run again at the same IG pin, with the same results:
+40 refusals, the gate registered 6.1 s after the agent started (after the
+same "no classification snapshot yet" retry), and the first exec was
+refused (rc 126, enforced). Without `required_plugins` the pod started
+during the outage in 0.5 s and the denied path ran. Latency, create plus
+start median / p95: 61 / 115 ms with no agent, 65 / 106 ms with the gate
+off, 63 / 123 ms with the gate on.
+
 Not covered by this run: EKS nodes (kubelet, the node-agent DaemonSet and
 chart), arm64, and pods that a Strict policy selects whose entrypoint forks
 during the outage.
