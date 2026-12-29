@@ -2,7 +2,7 @@
 
 The exec root contract ([Workload root contract](sandbox-policy.md#workload-root-contract))
 and IG's adoption refusals are proven on real containerd CRI pods by three
-opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). The live exec mode switch (Strict -> Audit, release A) and its cleanup have five more: four in `igbackend` and one in `integration` (table below). Binding before the container starts (the start gate's timing) has one more in `igbackend`. They run as root, load BPF LSM
+opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). The NRI start gate across a node-agent restart is proven by `TestStartGateRestartE2EKernel` (`pkg/sandboxpolicy/integration`, its own section below). The live exec mode switch (Strict -> Audit, release A) and its cleanup have five more: four in `igbackend` and one in `integration` (table below). Binding before the container starts (the start gate's timing) has one more in `igbackend`. They run as root, load BPF LSM
 programs and create pods: use a throwaway VM, never a shared host.
 
 | Test | Proves |
@@ -21,6 +21,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestSourcePlaceholderE2EKernel` | SUB-10908, SUB-10917: execs whose target path is unknown (a path over 255 bytes, a deleted file). A sources-only policy with no resolved exec rule (the placeholder) decides them without the path: they run, Strict and Audit, and are reported as allows with reason `section_default` and the route's exec class (2 Strict, 1 Audit). The control, a default-allow exec section with a path deny rule, is UNKNOWN without the path: on its Strict route they are blocked (rc 126) and reported as enforced denies with reason `operational_error`. The policy stays Ready. Passed on 6.12.113 (IG `a35c76099fea`); fails on IG `e1681ad3a136`, where the sources-only policy was blocked under Strict and reported `uncertain_facts` under Audit |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
+| `TestStartGateRestartE2EKernel` (package `integration`) | SUB-10192: the NRI start gate on real containerd across a node-agent restart. With `required_plugins` naming the gate, a selected pod's container create is refused while the agent is down and starts once it is back, and its first exec of the denied path is refused (rc 126) with an enforced deny verdict. Without it the pod starts ungated (the documented gap). The create and start time of unselected pods with the gate on and off |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -514,9 +515,62 @@ path that never existed.
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4),
 IG `b795ff0e`.
 
+### NRI start gate across a node-agent restart (`TestStartGateRestartE2EKernel`)
+
+In `pkg/sandboxpolicy/integration` (build tag `fence_retirement_helper`).
+The guest needs containerd 2.2 or later with NRI enabled (the default
+`[plugins.'io.containerd.nri.v1.nri']` section, `disable = false`), and its
+`/etc/containerd/config.toml` must hold the default validator block as
+`containerd config default` writes it (`enable = false`,
+`required_plugins = []`). The test rewrites that block (`enable = true`,
+`required_plugins = ['10-kubescape-start-gate']`), restarts containerd, and
+restores the file when it ends. It also removes every CRI pod in the
+namespaces `rc` and `lat` before it starts.
+
+The agent is the test binary itself, run as a separate process
+(`TestStartGateKernelAgent`), so that stopping it (SIGTERM, then SIGKILL
+after 60 s) and starting it again is a node-agent restart. It runs the real
+`Service`: IG's container collection (containerd), the shared exec engine,
+the privilege section, the active exec restart fence (`EXEC_RESTART_FENCE=enabled`,
+`/usr/bin/fence-provision`) and `EnableNRIStartGate`, in its own mount
+namespace with the host root at `/host` (rslave, as the chart's
+HostToContainer mount). The Kubernetes clients are fakes: the node, the
+namespaces `rc` and `lat`, one enforce policy in `rc` (exec: default allow,
+`/tmp/x/true` denied; privilege: default allow, because a Strict policy with
+only an exec section is refused at the gate), and the pods, which the
+orchestrator writes as files before it creates each CRI pod (and again with
+a kubelet's Running status once the container runs). The pods are `pods.sh`
+`serve` pods under a kubelet pod cgroup (`POD_UID`).
+
+```sh
+make gadgets   # tracers.tar with the product image and enforce_privilege
+flags=$(go run ./cmd/check-product-images -ldflags tracers.tar)
+CGO_ENABLED=0 go test -c -tags fence_retirement_helper -ldflags "$flags" -o integration.test ./pkg/sandboxpolicy/integration/
+go build -tags fence_retirement_helper,fence_retirement_provisioner -o fence-provision \
+  github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision
+# on the guest, as root; DIR outside /tmp, holding tracers.tar:
+install -m 755 fence-provision /usr/bin/fence-provision
+NODE_AGENT_STARTGATE_KERNEL_TEST=1 STARTGATE_E2E_CASE=required STARTGATE_E2E_DIR=$DIR IG_EXEC_E2E_PODS=$PWD/pods.sh \
+  ./integration.test -test.run '^TestStartGateRestartE2EKernel$' -test.v -test.count=1
+```
+
+| `STARTGATE_E2E_CASE` | Expected |
+| --- | --- |
+| `required` | `required_plugins` names the gate. The agent connects; a pod created then runs `/tmp/x/true` with rc 126 and an enforced deny verdict (baseline). The agent is stopped; `slot-sg2` is created with `CREATE_RETRY`: its sandbox is Ready, and each container create is refused (`validator "00-default-validator" rejected container adjustment ... required plugin "10-kubescape-start-gate" not present`). The agent is started again; once it connects, the retried create starts the container, and its first exec of `/tmp/x/true` fails with rc 126, with an enforced deny verdict (rule `deny-x`); `/tmp/y/true` runs |
+| `gap` | containerd's defaults (nothing required). After the same baseline and stop, `slot-sg2` starts with the agent down, and `/tmp/x/true` runs (rc 0, no verdict). The test then starts the agent again and logs what the same exec does 15 s after it connects (not asserted) |
+| `latency` | `STARTGATE_E2E_RUNS` (default 30) pods in namespace `lat`, which no policy selects, after one warm-up pod per mode: with no agent (`none`), the agent with the gate off (`off`, nothing required) and on (`on`, `required_plugins`). `pods.sh` `TIMING=1` times `crictl runp`, `create` and `start` (not the readiness wait); `LATENCY` lines give the median and p95, `$DIR/latency.json` every sample |
+
+Each agent's log is `$DIR/agent-<n>.log`, its exec verdicts
+`$DIR/verdicts-<n>.jsonl`, and its gate connection and policy status
+`$DIR/state.json`.
+
+Measured on AL2023 6.12.113 (x86, containerd 2.3.7, runc 1.4.3, 4 vCPU),
+IG `a35c76099fea`: `required` and `gap` passed, results in
+[sandbox-policy.md](sandbox-policy.md#real-runtime-run-a-restart-with-required_plugins).
+
 ## Reading the logs
 
-Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH`, `EXEC`, `HOLD`, `DRAIN`, `K2`, `SOAK`, `SWITCH` and `RETRY` carry the
+Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH`, `EXEC`, `HOLD`, `DRAIN`, `K2`, `SOAK`, `SWITCH`, `RETRY` and `LATENCY` carry the
 outcome; `engine report` lines are IG's own reports. Clean up with
 `crictl pods -q | xargs -r -n1 crictl stopp` and `... crictl rmp`, or discard
 the VM.

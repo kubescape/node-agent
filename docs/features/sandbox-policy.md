@@ -3177,7 +3177,11 @@ Not covered:
 
 - A pod that starts while node-agent is down is not enforced until node-agent
   is back and binds it. A restarted container of an existing pod is covered
-  through the pinned pod cgroup bindings.
+  through the pinned pod cgroup bindings. With the start gate enabled and
+  the runtime's `required_plugins` naming it (containerd 2.2 or later), the
+  runtime refuses container creates until the gate registers, so such a
+  pod's containers start only once the gate can judge them (see
+  [Real-runtime run](#real-runtime-run-a-restart-with-required_plugins)).
 - Another loader of the same gadget on the node (a surge pod, `ig run`) shares
   the pinned state. This assumes one node-agent per node at a time, as a
   DaemonSet runs it.
@@ -3650,6 +3654,17 @@ in the gate's last error: after a refused `Configure` or `Synchronize`, the
 connection close that follows (for example "ttrpc: server closed") does not
 replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
+Observed example (the real-runtime run below, before its harness reported
+pod status): after a node-agent restart, a Strict pod that was already
+running, with privilege and exec sections, and whose API status was not
+Running yet, was not bound by the restarted agent's refresh ("not yet
+correlated with a running node pod"). Every `Synchronize` then failed on it
+with "privilege pod rc/slot-sg1: the pod cgroup's entry does not protect it
+as its plan asks, and a pending mark never replaces it", and the gate did
+not register for the 90 s the run waited. That pod holds registration, and
+with `required_plugins` every container create on the node, until the
+kubelet reports it Running and a refresh binds it.
+
 **A refused pod with no container does not block registration (FU-N4-1).**
 containerd's `required_plugins` check guards container creates only, not pod
 sandboxes. While the plugin is away (a node-agent restart, for example),
@@ -4079,6 +4094,68 @@ that nothing untaints.
 |---|---|---|
 | `node_agent.sandbox_policy.start_gate.state` | `state`: `Connected`, `Connecting`, `Unavailable` | 1 for the current state, 0 for the others |
 | `node_agent.sandbox_policy.start_gate.disconnects.total` | none | Registered NRI connections the gate lost |
+
+### Real-runtime run: a restart with `required_plugins`
+
+`TestStartGateRestartE2EKernel` (see
+[sandbox-policy-kernel-e2e.md](sandbox-policy-kernel-e2e.md#nri-start-gate-across-a-node-agent-restart-teststartgaterestarte2ekernel))
+runs the gate on real containerd with NRI. It ran on an AL2023 VM
+(6.12.113, x86, 4 vCPU, containerd 2.3.7, runc 1.4.3, IG `a35c76099fea`).
+The agent was the real `Service` (shared exec engine, privilege section,
+active exec restart fence, the gate) with fake Kubernetes clients, so it is
+not the full node-agent. The policy was enforce: exec default allow with
+`/tmp/x/true` denied, plus a privilege section, without which a Strict exec
+policy is refused (D1). The pods were CRI pods under a kubelet pod cgroup,
+created with crictl (`pods.sh`), which retried a refused container create
+every 0.5 s, as the kubelet retries it.
+
+- **With `required_plugins` naming the gate** (the default validator
+  enabled, `required_plugins = ['10-kubescape-start-gate']`): the agent was
+  stopped (SIGTERM). A selected pod's sandbox was then created (Ready), and
+  each container create was refused with `validator "00-default-validator"
+  rejected container adjustment, reason: validation error: required plugin
+  "10-kubescape-start-gate" not present`: 40 refusals in the 21 s before
+  the gate registered. The restarted agent's first `Synchronize` failed (no
+  classification snapshot yet) and the gate registered on the retry 1 s
+  later, 6.1 s after the agent started. The next retried create went
+  through, and the container ran 0.4 s after the registration. The container's first exec of the denied path
+  failed with rc 126 and an enforced deny verdict (rule `deny-x`,
+  `matching_rule`); the allowed path ran. A pod created while the gate was
+  connected gave the same result.
+- **Without `required_plugins`** (containerd's default): with the agent
+  stopped, the pod started in 0.5 s and the denied path ran (rc 0, no
+  verdict). That is the gap stated above. In this run the restarted agent
+  then bound the running container (its init had no live child), and the
+  same exec was denied 15 s after the gate registered. A container whose
+  entrypoint had forked by then is refused adoption instead
+  (`ExecForkedBeforeBind`, see the gaps of a node without the gate).
+- **Latency for pods that no policy selects**: `crictl create` plus `start`
+  of a pod in a namespace with no policy, 30 runs per mode after one warm-up
+  pod, the readiness wait not counted. Two runs, median / p95 in ms:
+
+  | Mode | Run 1 | Run 2 |
+  |---|---|---|
+  | no agent | 74 / 145 | 66 / 129 |
+  | agent, gate off | 98 / 165 | 67 / 124 |
+  | agent, gate on, `required_plugins` | 83 / 131 | 66 / 124 |
+
+  The create step alone had a median of 15 to 16 ms in every mode; the
+  spread is in the start step and varies between runs more than between
+  modes. `crictl runp` had a median of 90 to 104 ms in every mode. No
+  latency from the gate was measurable at this resolution on this VM.
+
+After #1457 (exec-only Strict gating, pending and settle) was merged, all
+three cases were run again at the same IG pin, with the same results:
+40 refusals, the gate registered 6.1 s after the agent started (after the
+same "no classification snapshot yet" retry), and the first exec was
+refused (rc 126, enforced). Without `required_plugins` the pod started
+during the outage in 0.5 s and the denied path ran. Latency, create plus
+start median / p95: 61 / 115 ms with no agent, 65 / 106 ms with the gate
+off, 63 / 123 ms with the gate on.
+
+Not covered by this run: EKS nodes (kubelet, the node-agent DaemonSet and
+chart), arm64, and pods that a Strict policy selects whose entrypoint forks
+during the outage.
 
 ## Node-local fence provisioning (active fence)
 

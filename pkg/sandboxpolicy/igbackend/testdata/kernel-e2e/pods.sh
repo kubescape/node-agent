@@ -68,6 +68,12 @@
 # uses the kubelet's slice names; stop the kubelet first, it removes pods it
 # does not know. SECCOMP overrides the seccomp
 # profile of the other kinds (CRI JSON, default RuntimeDefault).
+# POD_NS sets the pod namespace (default rc; remove matches it too).
+# CREATE_RETRY=<s> retries a refused container create every 0.5 s for up to
+# <s> seconds, as the kubelet does, and logs each refusal to stderr
+# ("create refused at <epoch ms>: <error>"); the start gate tests use it
+# while the gate is away. TIMING=1 prints "timing runp_ms=N create_ms=N
+# start_ms=N" to stderr (the crictl calls only, not the readiness wait).
 set -uo pipefail
 IMG=${IMG:-docker.io/library/busybox:1.36}
 
@@ -152,14 +158,24 @@ $(serve true)" ;;
 	fi
 	[ -n "$parent" ] && parent=",\"cgroup_parent\":\"$parent\""
 	cat > "$dir/pod.json" <<J
-{"metadata":{"name":"slot-$name","namespace":"rc","uid":"$uid","attempt":0},"log_directory":"/tmp/rc-logs/$name","linux":{"security_context":{"namespace_options":{$ns}}$parent}}
+{"metadata":{"name":"slot-$name","namespace":"${POD_NS:-rc}","uid":"$uid","attempt":0},"log_directory":"/tmp/rc-logs/$name","linux":{"security_context":{"namespace_options":{$ns}}$parent}}
 J
 	cat > "$dir/ctr.json" <<J
 {"metadata":{"name":"c"},"image":{"image":"$IMG"},"command":["sh","-c",$(printf '%s' "$cmd" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')],"log_path":"c.log","linux":{"security_context":{"namespace_options":{$ns},"seccomp":$sec$extra}}}
 J
+	ms() { echo $(($(date +%s%N) / 1000000)); }
+	t0=$(ms)
 	pod=$(crictl runp "$dir/pod.json") || exit 1
-	cid=$(crictl create "$pod" "$dir/ctr.json" "$dir/pod.json") || exit 1
+	t1=$(ms)
+	until cid=$(crictl create "$pod" "$dir/ctr.json" "$dir/pod.json" 2>"$dir/create.err"); do
+		echo "create refused at $(ms): $(tr '\n' ' ' < "$dir/create.err")" >&2
+		[ -n "${CREATE_RETRY:-}" ] && [ $(($(ms) - t1)) -lt $((CREATE_RETRY * 1000)) ] || exit 1
+		sleep 0.5
+	done
+	t2=$(ms)
 	crictl start "$cid" >/dev/null || exit 1
+	t3=$(ms)
+	[ -n "${TIMING:-}" ] && echo "timing runp_ms=$((t1 - t0)) create_ms=$((t2 - t1)) start_ms=$((t3 - t2))" >&2
 	ready "$cid" "$kind" || exit 1
 	pod="" # keep the running pod
 	echo "$cid"
@@ -183,19 +199,19 @@ remove | remove-pod)
 	# --name is a regular expression: keep exact name and namespace matches.
 	exact='import json,sys
 for p in json.load(sys.stdin).get("items") or []:
-    if p["metadata"]["name"] == sys.argv[1] and p["metadata"]["namespace"] == "rc":
+    if p["metadata"]["name"] == sys.argv[1] and p["metadata"]["namespace"] == sys.argv[2]:
         print(p["id"])'
-	ids=$(crictl pods --name "$podname" -o json | python3 -c "$exact" "$podname") || { echo "lookup of pod $podname failed" >&2; exit 1; }
+	ids=$(crictl pods --name "$podname" -o json | python3 -c "$exact" "$podname" "${POD_NS:-rc}") || { echo "lookup of pod $podname failed" >&2; exit 1; }
 	n=$(printf '%s' "$ids" | grep -c .)
 	case "$n" in
 	0) echo "absent $podname" ;;
 	1) { crictl stopp "$ids" >/dev/null && crictl rmp "$ids" >/dev/null; } || { echo "removing pod $podname $ids failed" >&2; exit 1; }
 		echo "removed $podname $ids" ;;
-	*) echo "$n pods named $podname in namespace rc: $(echo "$ids" | tr "\n" " ")" >&2; exit 1 ;;
+	*) echo "$n pods named $podname in namespace ${POD_NS:-rc}: $(echo "$ids" | tr "\n" " ")" >&2; exit 1 ;;
 	esac
 	;;
 *)
-	sed -n '3,70p' "$0"
+	sed -n '3,76p' "$0"
 	exit 2
 	;;
 esac
