@@ -224,6 +224,12 @@ func (cw *ContainerWatcher) reconcileBindings(repair *rulebindingmanager.RuleBin
 	if !ok {
 		return false
 	}
+	if len(events) == 0 {
+		// No pod event will install the guards for subsequent EOL decisions.
+		cw.bindingMu.Lock()
+		cw.initializeBindingsLocked(repair)
+		cw.bindingMu.Unlock()
+	}
 	for i := range events {
 		n := &events[i]
 		cw.addRunningContainers(n)

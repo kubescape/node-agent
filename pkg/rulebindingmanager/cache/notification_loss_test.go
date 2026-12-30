@@ -3,6 +3,7 @@ package cache
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -123,4 +124,44 @@ func TestConcurrentBindingSnapshots(t *testing.T) {
 		default:
 		}
 	}
+}
+
+func TestTimeoutRepairWaitsForBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type notice = rulebindingmanager.RuleBindingNotify
+		slow := make(chan notice, 4)
+		for range cap(slow) {
+			slow <- notice{}
+		}
+		pace := make(chan notice)
+		c := &RBCache{notificationQueue: make(chan pendingNotification, 50)}
+		defer close(c.notificationQueue)
+		send := func(ch *chan notice, action rulebindingmanager.Actions) {
+			event := rulebindingmanager.NewRuleBindingNotifierImpl(action, *testPod("web", "current", "app"))
+			c.notificationQueue <- pendingNotification{notifiers: []*chan notice{ch}, events: []notice{event}}
+		}
+		send(&slow, rulebindingmanager.Added)
+		// Hold a backlog across two retry ticks without timing out the other reader.
+		for range 40 {
+			send(&pace, rulebindingmanager.Added)
+		}
+		send(&slow, rulebindingmanager.Added)
+		send(&slow, rulebindingmanager.Removed)
+		go c.processNotifications()
+		time.Sleep(110 * time.Millisecond)
+		for range cap(slow) {
+			<-slow
+		}
+		for range 40 {
+			time.Sleep(50 * time.Millisecond)
+			<-pace
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Len(t, slow, 1, "only a repair should reach the subscriber, without stale events after it")
+		repair := <-slow
+		require.NotNil(t, repair.Reconcile)
+		require.NotNil(t, repair.HasBinding)
+		require.NotNil(t, repair.RemoveIfUnbound)
+	})
 }

@@ -249,6 +249,16 @@ func (cw *ContainerWatcher) startRunningContainers() {
 	}
 }
 
+func (cw *ContainerWatcher) initializeBindingsLocked(notf *rulebindingmanager.RuleBindingNotify) {
+	cw.ruleBindingsInitialized = true
+	if notf.RemoveIfUnbound != nil {
+		cw.removeIfUnbound = notf.RemoveIfUnbound
+	}
+	if notf.HasBinding != nil {
+		cw.hasBinding = notf.HasBinding
+	}
+}
+
 // addRunningContainers handles rule binding notifications
 func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) {
 	pod := notf.GetPod()
@@ -258,13 +268,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 
 	// Mark that we've received at least one rule binding notification
 	cw.bindingMu.Lock()
-	cw.ruleBindingsInitialized = true
-	if notf.RemoveIfUnbound != nil {
-		cw.removeIfUnbound = notf.RemoveIfUnbound
-	}
-	if notf.HasBinding != nil {
-		cw.hasBinding = notf.HasBinding
-	}
+	cw.initializeBindingsLocked(notf)
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.

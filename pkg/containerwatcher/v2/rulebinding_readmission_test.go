@@ -213,3 +213,28 @@ func TestReconcileAfterHistoryEviction(t *testing.T) {
 		return cw.containerCollection.GetContainer("current") != nil && !cw.ruleManagedPods.Contains("default/deleted")
 	}, 3*time.Second, time.Millisecond)
 }
+
+func TestEmptyBindingReconciliation(t *testing.T) {
+	cw, _ := newRebindWatcher(t)
+	container := makeTestContainer("current", "default", "web", "app", 1)
+	cw.containerCollection.AddContainer(container)
+	ready := false
+	guarded := false
+	repair := rulebindingmanager.RuleBindingNotify{
+		Reconcile:  func([]string) ([]rulebindingmanager.RuleBindingNotify, bool) { return nil, ready },
+		HasBinding: func(string) bool { return false },
+		RemoveIfUnbound: func(_ string, remove func()) bool {
+			guarded = true
+			remove()
+			return true
+		},
+	}
+	require.False(t, cw.reconcileBindings(&repair, nil))
+	require.False(t, cw.ruleBindingsInitialized)
+	ready = true
+	require.True(t, cw.reconcileBindings(&repair, nil))
+	cw.unregisterContainer(container)
+	require.Nil(t, cw.containerCollection.GetContainer("current"), "an empty snapshot must allow unbound containers to finish profiling")
+	require.NotNil(t, cw.hasBinding)
+	require.True(t, guarded, "EOL must still check for a concurrent rebind")
+}

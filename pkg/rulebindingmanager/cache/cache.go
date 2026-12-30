@@ -141,7 +141,8 @@ func (c *RBCache) reconcile(known []string) ([]rulebindingmanager.RuleBindingNot
 
 func (c *RBCache) processNotifications() {
 	// Keep only one retry per subscriber, even if it stops reading entirely.
-	retry := make(map[*chan rulebindingmanager.RuleBindingNotify]bool)
+	retry := make(map[*chan rulebindingmanager.RuleBindingNotify]uint64)
+	var dequeued uint64
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var backlog int
@@ -163,13 +164,18 @@ func (c *RBCache) processNotifications() {
 			}
 			if backlog == 0 {
 				for _, n := range affected {
-					retry[n] = true
+					if _, pending := retry[n]; !pending {
+						retry[n] = 0
+					}
 				}
 				affected = nil
 			}
-			for n := range retry {
+			for n, after := range retry {
+				if backlog > 0 || dequeued < after {
+					continue
+				}
 				select {
-				case *n <- rulebindingmanager.RuleBindingNotify{Reconcile: c.reconcile}:
+				case *n <- c.prepareNotification(rulebindingmanager.RuleBindingNotify{Reconcile: c.reconcile}):
 					delete(retry, n)
 				default:
 				}
@@ -180,6 +186,7 @@ func (c *RBCache) processNotifications() {
 				return
 			}
 			pn = batch
+			dequeued++
 			if backlog > 0 {
 				backlog--
 			}
@@ -187,7 +194,7 @@ func (c *RBCache) processNotifications() {
 		for _, n := range pn.notifiers {
 			// A pending snapshot covers all intervening commits. Don't spend
 			// another timeout per event on an already stalled subscriber.
-			if retry[n] {
+			if _, pending := retry[n]; pending {
 				continue
 			}
 		events:
@@ -201,7 +208,9 @@ func (c *RBCache) processNotifications() {
 					case *n <- event:
 						timer.Stop()
 					case <-timer.C:
-						retry[n] = true
+						// Skip this subscriber's already queued events before
+						// sending the snapshot. Later batches cannot delay it.
+						retry[n] = dequeued + uint64(len(c.notificationQueue))
 						logger.L().Error("RBCache - notifier is slow or blocked, dropping notification", helpers.Interface("event", event))
 						break events
 					}
