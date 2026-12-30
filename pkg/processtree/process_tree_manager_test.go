@@ -135,6 +135,8 @@ func TestManager_GetContainerProcessTree_CarriesStartTime(t *testing.T) {
 
 	// The boot-relative identity for the same process, from the side map.
 	assert.Equal(t, uint64(2_220_000_000), mgr.GetProcessBootTimeNs(self))
+	assert.Equal(t, containerID, mgr.GetContainerIDForPid(self))
+	assert.Equal(t, containerID, mgr.GetContainerIDForPid(shim))
 
 	impl := mgr.(*ProcessTreeManagerImpl)
 	key := treeCacheKey{containerID: containerID, pid: self, startTimeNs: 2_220_000_000}

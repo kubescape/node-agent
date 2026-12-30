@@ -2,6 +2,7 @@ package containerprocesstree
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -15,12 +16,14 @@ import (
 
 type containerProcessTreeImpl struct {
 	containerIdToShimPid map[string]uint32
+	containerIdToInitPid map[string]uint32
 	mutex                sync.RWMutex
 }
 
 func NewContainerProcessTree() ContainerProcessTree {
 	return &containerProcessTreeImpl{
 		containerIdToShimPid: make(map[string]uint32),
+		containerIdToInitPid: make(map[string]uint32),
 	}
 }
 
@@ -44,8 +47,9 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 			shimPID := process.PPID
 			c.mutex.Lock()
 			c.containerIdToShimPid[containerID] = shimPID
+			c.containerIdToInitPid[containerID] = containerPID
 			c.mutex.Unlock()
-			logger.L().Info("ContainerProcessTree.ContainerCallback - added container", helpers.String("containerID", containerID), helpers.Interface("shimPID", shimPID))
+			logger.L().Info("ContainerProcessTree.ContainerCallback - added container", helpers.String("containerID", containerID), helpers.Interface("shimPID", shimPID), helpers.Interface("initPID", containerPID))
 		} else {
 			logger.L().Warning("ContainerProcessTree.ContainerCallback - failed to get container process info",
 				helpers.String("containerID", containerID),
@@ -54,6 +58,7 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 	case containercollection.EventTypeRemoveContainer:
 		c.mutex.Lock()
 		delete(c.containerIdToShimPid, containerID)
+		delete(c.containerIdToInitPid, containerID)
 		c.mutex.Unlock()
 		logger.L().Info("ContainerProcessTree.ContainerCallback - removed container", helpers.String("containerID", containerID))
 	}
@@ -133,25 +138,56 @@ func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *ma
 		return ""
 	}
 
+	type containerOwner struct {
+		id      string
+		shimPID uint32
+		initPID uint32
+	}
+
 	c.mutex.RLock()
-	containers := make(map[string]uint32, len(c.containerIdToShimPid))
+	owners := make([]containerOwner, 0, len(c.containerIdToShimPid))
 	for containerID, shimPID := range c.containerIdToShimPid {
-		containers[containerID] = shimPID
+		owners = append(owners, containerOwner{
+			id:      containerID,
+			shimPID: shimPID,
+			initPID: c.containerIdToInitPid[containerID],
+		})
 	}
 	c.mutex.RUnlock()
 
+	// A shim can host more than one container. Resolve against each container's
+	// init subtree first, in a stable order, and use the shared shim only as a
+	// fallback for processes not below any known init.
+	sort.Slice(owners, func(i, j int) bool { return owners[i].id < owners[j].id })
+
 	var hostID string
-	for containerID, shimPID := range containers {
-		if utils.IsHost(containerID) {
-			hostID = containerID
+	for _, owner := range owners {
+		if utils.IsHost(owner.id) {
+			hostID = owner.id
 			continue
 		}
-		shimNode, ok := fullTree.Load(shimPID)
+		if owner.initPID == 0 {
+			continue
+		}
+		initNode, ok := fullTree.Load(owner.initPID)
+		if !ok {
+			continue
+		}
+		if c.isProcessInSubtree(targetNode, initNode, fullTree) {
+			return owner.id
+		}
+	}
+
+	for _, owner := range owners {
+		if utils.IsHost(owner.id) {
+			continue
+		}
+		shimNode, ok := fullTree.Load(owner.shimPID)
 		if !ok {
 			continue
 		}
 		if c.isProcessInSubtree(targetNode, shimNode, fullTree) {
-			return containerID
+			return owner.id
 		}
 	}
 

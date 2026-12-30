@@ -484,6 +484,25 @@ func TestGetPidBranch(t *testing.T) {
 	mockContainerTree.AssertExpectations(t)
 }
 
+func TestGetContainerIDForPid(t *testing.T) {
+	mockContainerTree := &MockContainerProcessTree{}
+	creator := NewProcessTreeCreator(mockContainerTree, createTestConfig(false))
+	impl := creator.(*processTreeCreatorImpl)
+
+	mockContainerTree.On("GetContainerIDForPid", uint32(1234), mock.Anything).
+		Run(func(mock.Arguments) {
+			if impl.mutex.TryLock() {
+				impl.mutex.Unlock()
+				t.Error("GetContainerIDForPid must hold the creator lock while walking the process tree")
+			}
+		}).
+		Return("container-123")
+
+	assert.Equal(t, "container-123", impl.GetContainerIDForPid(mockContainerTree, 1234))
+	assert.Empty(t, impl.GetContainerIDForPid(struct{}{}, 1234))
+	mockContainerTree.AssertExpectations(t)
+}
+
 func TestUpdatePPID(t *testing.T) {
 	mockContainerTree := &MockContainerProcessTree{}
 	creator := NewProcessTreeCreator(mockContainerTree, createTestConfig(true))

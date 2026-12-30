@@ -58,6 +58,40 @@ func (cb *containerBulk) shouldFlush() bool {
 	return false
 }
 
+// wouldConflict reports whether merging processTree would put two incarnations
+// of one PID in the output tree. armotypes.Process keys children by PID alone,
+// so such a chain cannot share one bulk with the existing chains.
+func (cb *containerBulk) wouldConflict(processTree armotypes.ProcessTree) bool {
+	cb.Lock()
+	defer cb.Unlock()
+
+	if len(cb.processMap) == 0 || processTree.ProcessTree.PID == 0 {
+		return false
+	}
+
+	processTree.ProcessTree.MigrateToMap()
+	for _, node := range utils.FlattenChainToList(&processTree.ProcessTree) {
+		if node == nil || node.PID == 0 {
+			continue
+		}
+
+		var startTimeNs uint64
+		if cb.processTreeManager != nil {
+			startTimeNs = cb.processTreeManager.GetProcessBootTimeNs(node.PID)
+		}
+		for existingKey := range cb.processMap {
+			if existingKey.pid != node.PID {
+				continue
+			}
+			if startTimeNs != 0 && existingKey == (processIdentityKey{pid: node.PID, startTimeNs: startTimeNs}) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // addAlert adds an alert to the bulk and merges its process chain
 // Optimized for chain-structured process trees (container init -> parent -> ... -> offending process)
 func (cb *containerBulk) addAlert(alert armotypes.RuntimeAlert, processTree armotypes.ProcessTree, cloudServices []string) {
@@ -365,8 +399,16 @@ func (abm *AlertBulkManager) AddAlert(alert armotypes.RuntimeAlert, processTree 
 	}
 
 	abm.Lock()
-	// Get or create bulk for this container
+	// Get or create bulk for this container. A PID reused with a different
+	// incarnation cannot share a PID-keyed output tree, so flush the existing
+	// bulk first and deliver the new alert in a fresh one.
 	bulk, exists := abm.bulks[containerID]
+	var bulksToFlush []*containerBulk
+	if exists && bulk.wouldConflict(processTree) {
+		bulksToFlush = append(bulksToFlush, bulk)
+		delete(abm.bulks, containerID)
+		exists = false
+	}
 	if !exists {
 		bulk = &containerBulk{
 			containerID:        containerID,
@@ -385,15 +427,14 @@ func (abm *AlertBulkManager) AddAlert(alert armotypes.RuntimeAlert, processTree 
 
 	// Check if bulk should be flushed immediately (size limit reached)
 	// If so, remove it from the map atomically while we have the lock
-	var bulkToFlush *containerBulk
 	if bulk.shouldFlush() {
-		bulkToFlush = bulk
+		bulksToFlush = append(bulksToFlush, bulk)
 		delete(abm.bulks, containerID)
 	}
 	abm.Unlock()
 
 	// Flush outside the lock to avoid holding lock during enqueue
-	if bulkToFlush != nil {
+	for _, bulkToFlush := range bulksToFlush {
 		abm.sendBulk(containerID, bulkToFlush)
 	}
 }

@@ -208,8 +208,11 @@ Limits that remain:
   entry overwritten, the lookup returns the newer start time; an alert built for
   the previous incarnation can therefore be associated with the newer one.
 - Alert bulk trees are serialized as `armotypes.Process` with PID-keyed
-  `ChildrenMap` entries, so two incarnations of one PID cannot both appear in
-  the same merged output tree even though their cached metadata stays separate.
+  `ChildrenMap` entries, so two incarnations of one PID cannot appear in the
+  same merged output tree. When a later alert chain contains a PID already in
+  the bulk under a different incarnation key, the existing bulk is flushed
+  before the new alert is added, delivering the incarnations in separate
+  bulks.
 - Procfs-feeder synthetic exits resolve their container ID from the process tree
   so per-container cleanup receives them. A process outside every known
   container still produces an exit with an empty container ID.

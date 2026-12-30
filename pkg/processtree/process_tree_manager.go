@@ -137,5 +137,5 @@ func (ptm *ProcessTreeManagerImpl) GetPidList() []uint32 {
 func (ptm *ProcessTreeManagerImpl) GetContainerIDForPid(pid uint32) string {
 	ptm.mutex.RLock()
 	defer ptm.mutex.RUnlock()
-	return ptm.containerTree.GetContainerIDForPid(pid, ptm.creator.GetProcessMap())
+	return ptm.creator.GetContainerIDForPid(ptm.containerTree, pid)
 }

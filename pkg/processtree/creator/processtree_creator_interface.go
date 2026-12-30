@@ -21,6 +21,8 @@ type ProcessTreeCreator interface {
 	GetProcessBootTimeNs(pid uint32) uint64
 	// GetPidBranch returns the container branch for a pid under the creator's lock
 	GetPidBranch(containerTree any, containerID string, targetPID uint32) (armotypes.Process, error)
+	// GetContainerIDForPid returns the container that owns pid under the creator's lock
+	GetContainerIDForPid(containerTree any, pid uint32) string
 	// Start the process tree creator and begin background tasks
 	Start()
 	// Stop the process tree creator and cleanup resources
