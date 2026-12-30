@@ -194,7 +194,9 @@ func (pt *processTreeCreatorImpl) GetContainerIDForPid(containerTree any, pid ui
 		return ""
 	}
 
-	return ct.GetContainerIDForPid(pid, &pt.processMap)
+	return ct.GetContainerIDForPid(pid, &pt.processMap, func(pid uint32) uint64 {
+		return pt.pidStartTimeNs[pid]
+	})
 }
 
 // UpdatePPID handles PPID updates using the new reparenting strategy

@@ -56,8 +56,8 @@ func (m *MockContainerProcessTree) GetShimPIDForProcess(pid uint32, fullTree *ma
 	return args.Get(0).(uint32), args.Bool(1)
 }
 
-func (m *MockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) string {
-	args := m.Called(pid, fullTree)
+func (m *MockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process], processStartTimeNs func(uint32) uint64) string {
+	args := m.Called(pid, fullTree, processStartTimeNs)
 	return args.String(0)
 }
 
@@ -489,15 +489,24 @@ func TestGetContainerIDForPid(t *testing.T) {
 	creator := NewProcessTreeCreator(mockContainerTree, createTestConfig(false))
 	impl := creator.(*processTreeCreatorImpl)
 
-	mockContainerTree.On("GetContainerIDForPid", uint32(1234), mock.Anything).
-		Run(func(mock.Arguments) {
+	mockContainerTree.On("GetContainerIDForPid", uint32(1234), mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
 			if impl.mutex.TryLock() {
 				impl.mutex.Unlock()
 				t.Error("GetContainerIDForPid must hold the creator lock while walking the process tree")
 			}
+			lookup, ok := args.Get(2).(func(uint32) uint64)
+			if !ok || lookup == nil {
+				t.Error("GetContainerIDForPid must pass the start-time lookup")
+				return
+			}
+			if got := lookup(1234); got != 4_242_000_000 {
+				t.Errorf("start-time lookup returned %d, want 4242000000", got)
+			}
 		}).
 		Return("container-123")
 
+	impl.pidStartTimeNs[1234] = 4_242_000_000
 	assert.Equal(t, "container-123", impl.GetContainerIDForPid(mockContainerTree, 1234))
 	assert.Empty(t, impl.GetContainerIDForPid(struct{}{}, 1234))
 	mockContainerTree.AssertExpectations(t)

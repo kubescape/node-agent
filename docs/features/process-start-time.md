@@ -191,7 +191,13 @@ the kernel. They include `GetProcessBootTimeNs(pid)` in their key:
   `(hostPath, startTimeNs)` for the PID that appears in `hostPath`.
 - **Alert bulk process map** (`pkg/exporters/alert_bulk_manager.go`) uses
   `(pid, startTimeNs)`. Nodes within one alert chain still link to each other
-  when their start times are unknown.
+  when their start times are unknown. Each alert's identities are resolved once
+  and reused for conflict detection, chain merging and external-parent lookup.
+- **Container init ownership** (`pkg/processtree/container/container_processtree.go`)
+  records the init process's boot-relative start time when the container is
+  registered and compares it with the creator's side map before accepting that
+  init's subtree, so a recycled init PID is not attributed to the previous
+  container.
 
 A zero start time means unknown. It never matches another incarnation: the tree
 and hash caches bypass lookup and storage for it, and the alert bulk map assigns
@@ -215,7 +221,12 @@ Limits that remain:
   bulks.
 - Procfs-feeder synthetic exits resolve their container ID from the process tree
   so per-container cleanup receives them. A process outside every known
-  container still produces an exit with an empty container ID.
+  container still produces an exit with an empty container ID. So does a process
+  directly below a shim shared by several containers when it is below none of
+  their inits: the owner is ambiguous, so no container is guessed and the host
+  fallback is skipped. The enricher still reports the process-tree event for
+  cleanup but builds no container process branch when the container ID is empty,
+  and the event handler counts the event as `missing_container_id`.
 
 ## A note on the wire
 
@@ -235,9 +246,9 @@ docker run --rm -v "$PWD":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -w /src \
   -e GOFLAGS=-mod=mod golang:1.27 go test ./pkg/processtree/... ./pkg/utils/...
 ```
 
-The tick conversion is defined once per package (feeder and creator). Both are
-pinned in tests against an independently read field 22 times a literal `10^7`,
-so if the two ever drift, a test fails deterministically. Weaker forms of that
-check are not enough: `ns % 10^7 == 0` only catches a 10× error when
+The tick conversion is defined once per package (feeder, creator and container).
+Each is pinned in tests against an independently read field 22 times a literal
+`10^7`, so if the three ever drift, a test fails deterministically. Weaker forms
+of that check are not enough: `ns % 10^7 == 0` only catches a 10× error when
 `ticks % 10 != 0`, and comparing the wall-clock value against "now" loses
 sensitivity on a freshly booted machine.

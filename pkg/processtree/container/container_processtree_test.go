@@ -10,6 +10,7 @@ import (
 	"github.com/goradd/maps"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/prometheus/procfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -121,11 +122,21 @@ func TestContainerProcessTreeImpl_ContainerCallback_StoresInitPID(t *testing.T) 
 	cpt.mutex.RLock()
 	shimPID, hasShim := cpt.containerIdToShimPid[containerID]
 	initPID, hasInit := cpt.containerIdToInitPid[containerID]
+	initStartTimeNs, hasInitStartTime := cpt.containerIdToInitStartTimeNs[containerID]
 	cpt.mutex.RUnlock()
 	require.True(t, hasShim, "callback must record the shim pid")
 	require.True(t, hasInit, "callback must record the container init pid")
+	require.True(t, hasInitStartTime, "callback must record the init process identity")
 	assert.Equal(t, parent, shimPID)
 	assert.Equal(t, self, initPID)
+
+	proc, err := procfs.NewProc(os.Getpid())
+	require.NoError(t, err)
+	stat, err := proc.Stat()
+	require.NoError(t, err)
+	require.NotZero(t, stat.Starttime)
+	assert.Equal(t, stat.Starttime*10_000_000, initStartTimeNs,
+		"init identity must be /proc field 22 ticks converted to boot-relative nanoseconds")
 }
 
 func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T) {
@@ -136,6 +147,7 @@ func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T
 	containerPID := uint32(100)
 	cpt.containerIdToShimPid[containerID] = containerPID
 	cpt.containerIdToInitPid[containerID] = 200
+	cpt.containerIdToInitStartTimeNs[containerID] = 2_000_000_000
 
 	// Create container remove event
 	event := containercollection.PubSubEvent{
@@ -156,6 +168,8 @@ func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T
 	_, exists := cpt.containerIdToShimPid[containerID]
 	assert.False(t, exists)
 	_, exists = cpt.containerIdToInitPid[containerID]
+	assert.False(t, exists)
+	_, exists = cpt.containerIdToInitStartTimeNs[containerID]
 	assert.False(t, exists)
 }
 
@@ -976,25 +990,40 @@ func TestContainerProcessTreeImpl_GetContainerIDForPid(t *testing.T) {
 		300: {PID: 300, PPID: 1, Comm: "unrelated"},
 	})
 
-	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree))
-	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree))
-	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(101, fullTree))
-	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(200, fullTree))
-	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(201, fullTree))
-	assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree))
-	assert.Empty(t, cpt.GetContainerIDForPid(999, fullTree))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(101, fullTree, nil))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(200, fullTree, nil))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(201, fullTree, nil))
+	assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree, nil))
+	assert.Empty(t, cpt.GetContainerIDForPid(999, fullTree, nil))
 }
 
 func TestContainerProcessTreeImpl_GetContainerIDForPid_SharedShim(t *testing.T) {
 	cpt := &containerProcessTreeImpl{
 		containerIdToShimPid: map[string]uint32{
-			"container-a": 50,
-			"container-b": 50,
+			armotypes.HostContainerID: 0,
+			"container-a":             50,
+			"container-b":             50,
 		},
 		containerIdToInitPid: map[string]uint32{
 			"container-a": 100,
 			"container-b": 200,
 		},
+		containerIdToInitStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+			"container-b": 2_000_000_000,
+		},
+	}
+	startTimeNs := func(pid uint32) uint64 {
+		switch pid {
+		case 100:
+			return 1_000_000_000
+		case 200:
+			return 2_000_000_000
+		default:
+			return 0
+		}
 	}
 
 	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
@@ -1004,14 +1033,56 @@ func TestContainerProcessTreeImpl_GetContainerIDForPid_SharedShim(t *testing.T) 
 		101: {PID: 101, PPID: 100, Comm: "child-a"},
 		200: {PID: 200, PPID: 50, Comm: "init-b"},
 		201: {PID: 201, PPID: 200, Comm: "child-b"},
+		300: {PID: 300, PPID: 50, Comm: "shim-direct"},
 	})
 
 	for range 20 {
-		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(100, fullTree))
-		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(101, fullTree))
-		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(200, fullTree))
-		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(201, fullTree))
+		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(100, fullTree, startTimeNs))
+		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(101, fullTree, startTimeNs))
+		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(200, fullTree, startTimeNs))
+		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(201, fullTree, startTimeNs))
+		assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree, startTimeNs),
+			"a shim-direct process under a shared shim has no unique owner and must not fall back to the host")
 	}
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_RejectsReusedInitPID(t *testing.T) {
+	cpt := &containerProcessTreeImpl{
+		containerIdToShimPid: map[string]uint32{
+			"container-a": 50,
+			"container-b": 60,
+		},
+		containerIdToInitPid: map[string]uint32{
+			"container-a": 100,
+			"container-b": 200,
+		},
+		containerIdToInitStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+			"container-b": 2_000_000_000,
+		},
+	}
+	startTimeNs := func(pid uint32) uint64 {
+		switch pid {
+		case 100:
+			return 3_000_000_000
+		case 200:
+			return 2_000_000_000
+		default:
+			return 0
+		}
+	}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "init"},
+		50:  {PID: 50, PPID: 1, Comm: "old-shim"},
+		60:  {PID: 60, PPID: 1, Comm: "shim-b"},
+		200: {PID: 200, PPID: 60, Comm: "init-b"},
+		100: {PID: 100, PPID: 200, Comm: "reused-init"},
+	})
+
+	assert.Equal(t, "container-b", cpt.GetContainerIDForPid(100, fullTree, startTimeNs),
+		"a reused init PID must not be accepted as container-a's init")
+	assert.Equal(t, "container-b", cpt.GetContainerIDForPid(200, fullTree, startTimeNs))
 }
 
 func TestContainerProcessTreeImpl_GetContainerIDForPid_PrefersContainerOverHost(t *testing.T) {
@@ -1027,8 +1098,8 @@ func TestContainerProcessTreeImpl_GetContainerIDForPid_PrefersContainerOverHost(
 		100: {PID: 100, PPID: 50, Comm: "nginx"},
 	})
 
-	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree))
-	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree))
-	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(2, fullTree))
-	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(1, fullTree))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree, nil))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(2, fullTree, nil))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(1, fullTree, nil))
 }

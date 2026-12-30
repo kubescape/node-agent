@@ -174,7 +174,7 @@ func (branchStubContainerTree) GetPidByContainerID(string) (uint32, error) {
 func (branchStubContainerTree) GetShimPIDForProcess(uint32, *maps.SafeMap[uint32, *armotypes.Process]) (uint32, bool) {
 	return 0, false
 }
-func (branchStubContainerTree) GetContainerIDForPid(uint32, *maps.SafeMap[uint32, *armotypes.Process]) string {
+func (branchStubContainerTree) GetContainerIDForPid(uint32, *maps.SafeMap[uint32, *armotypes.Process], func(uint32) uint64) string {
 	return ""
 }
 

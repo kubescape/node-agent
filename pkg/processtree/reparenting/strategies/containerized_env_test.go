@@ -30,7 +30,7 @@ func (m *MockContainerProcessTree) GetPidByContainerID(containerID string) (uint
 	return m.shimPID, nil
 }
 
-func (m *MockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) string {
+func (m *MockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process], processStartTimeNs func(uint32) uint64) string {
 	return ""
 }
 

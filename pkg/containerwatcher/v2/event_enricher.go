@@ -31,15 +31,18 @@ func (ee *EventEnricher) EnrichEvents(entry EventEntry) *ebpfevents.EnrichedEven
 	eventType := entry.EventType
 	event := entry.Event
 
-	if isProcessTreeEvent(eventType) {
+	processTreeEvent := isProcessTreeEvent(eventType)
+	if processTreeEvent {
 		if err := ee.processTreeManager.ReportEvent(eventType, event); err != nil {
 			logger.L().Error("Failed to report event to process tree", helpers.Error(err),
 				helpers.String("eventType", string(eventType)),
 				helpers.String("pid", fmt.Sprintf("%d", entry.ProcessID)))
 		}
-		processTree, _ = ee.processTreeManager.GetContainerProcessTree(entry.ContainerID, entry.ProcessID, false)
-	} else {
-		processTree, _ = ee.processTreeManager.GetContainerProcessTree(entry.ContainerID, entry.ProcessID, true)
+	}
+	// A process-tree event whose owner is unknown or ambiguous still reaches
+	// ReportEvent above for cleanup; there is no container branch to build.
+	if entry.ContainerID != "" {
+		processTree, _ = ee.processTreeManager.GetContainerProcessTree(entry.ContainerID, entry.ProcessID, !processTreeEvent)
 	}
 
 	enrichedEvent := &ebpfevents.EnrichedEvent{

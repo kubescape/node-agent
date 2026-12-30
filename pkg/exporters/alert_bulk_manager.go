@@ -24,6 +24,35 @@ type processIdentityKey struct {
 
 var syntheticRootKey = processIdentityKey{pid: syntheticRootPID, unknownID: ^uint64(0)}
 
+// processIdentitySnapshot holds the start times of every PID touched by one
+// alert's process tree, including parents outside the chain. Taking it once
+// keeps the conflict check, chain merge and external-parent lookup on the same
+// process incarnations even if the creator updates a PID's identity mid-flight.
+type processIdentitySnapshot map[uint32]uint64
+
+func takeProcessIdentitySnapshot(processTreeManager processtree.ProcessTreeManager, processTree armotypes.ProcessTree) processIdentitySnapshot {
+	snapshot := make(processIdentitySnapshot)
+	if processTreeManager == nil || processTree.ProcessTree.PID == 0 {
+		return snapshot
+	}
+
+	processTree.ProcessTree.MigrateToMap()
+	for _, node := range utils.FlattenChainToList(&processTree.ProcessTree) {
+		if node == nil {
+			continue
+		}
+		for _, pid := range []uint32{node.PID, node.PPID} {
+			if pid == 0 {
+				continue
+			}
+			if _, seen := snapshot[pid]; !seen {
+				snapshot[pid] = processTreeManager.GetProcessBootTimeNs(pid)
+			}
+		}
+	}
+	return snapshot
+}
+
 // containerBulk holds alerts for a single container
 type containerBulk struct {
 	sync.Mutex
@@ -62,6 +91,10 @@ func (cb *containerBulk) shouldFlush() bool {
 // of one PID in the output tree. armotypes.Process keys children by PID alone,
 // so such a chain cannot share one bulk with the existing chains.
 func (cb *containerBulk) wouldConflict(processTree armotypes.ProcessTree) bool {
+	return cb.wouldConflictWithSnapshot(processTree, takeProcessIdentitySnapshot(cb.processTreeManager, processTree))
+}
+
+func (cb *containerBulk) wouldConflictWithSnapshot(processTree armotypes.ProcessTree, snapshot processIdentitySnapshot) bool {
 	cb.Lock()
 	defer cb.Unlock()
 
@@ -75,10 +108,7 @@ func (cb *containerBulk) wouldConflict(processTree armotypes.ProcessTree) bool {
 			continue
 		}
 
-		var startTimeNs uint64
-		if cb.processTreeManager != nil {
-			startTimeNs = cb.processTreeManager.GetProcessBootTimeNs(node.PID)
-		}
+		startTimeNs := snapshot[node.PID]
 		for existingKey := range cb.processMap {
 			if existingKey.pid != node.PID {
 				continue
@@ -95,6 +125,10 @@ func (cb *containerBulk) wouldConflict(processTree armotypes.ProcessTree) bool {
 // addAlert adds an alert to the bulk and merges its process chain
 // Optimized for chain-structured process trees (container init -> parent -> ... -> offending process)
 func (cb *containerBulk) addAlert(alert armotypes.RuntimeAlert, processTree armotypes.ProcessTree, cloudServices []string) {
+	cb.addAlertWithSnapshot(alert, processTree, cloudServices, takeProcessIdentitySnapshot(cb.processTreeManager, processTree))
+}
+
+func (cb *containerBulk) addAlertWithSnapshot(alert armotypes.RuntimeAlert, processTree armotypes.ProcessTree, cloudServices []string, snapshot processIdentitySnapshot) {
 	cb.Lock()
 	defer cb.Unlock()
 
@@ -108,7 +142,7 @@ func (cb *containerBulk) addAlert(alert armotypes.RuntimeAlert, processTree armo
 
 	// Merge process chain (ProcessTree struct wraps Process in .ProcessTree field)
 	if processTree.ProcessTree.PID != 0 {
-		cb.mergeProcessChain(&processTree.ProcessTree)
+		cb.mergeProcessChain(&processTree.ProcessTree, snapshot)
 	}
 
 	// Merge cloud services
@@ -118,21 +152,16 @@ func (cb *containerBulk) addAlert(alert armotypes.RuntimeAlert, processTree armo
 // processIdentity returns the key for one process incarnation. A known start
 // time identifies the incarnation; an unknown one gets a fresh identity so it
 // never matches an earlier or later process that held the same pid.
-func (cb *containerBulk) processIdentity(pid uint32) processIdentityKey {
-	if cb.processTreeManager != nil {
-		if startTimeNs := cb.processTreeManager.GetProcessBootTimeNs(pid); startTimeNs != 0 {
-			return processIdentityKey{pid: pid, startTimeNs: startTimeNs}
-		}
+func (cb *containerBulk) processIdentity(pid uint32, snapshot processIdentitySnapshot) processIdentityKey {
+	if startTimeNs := snapshot[pid]; startTimeNs != 0 {
+		return processIdentityKey{pid: pid, startTimeNs: startTimeNs}
 	}
 	cb.nextUnknownID++
 	return processIdentityKey{pid: pid, unknownID: cb.nextUnknownID}
 }
 
-func (cb *containerBulk) existingProcessKey(pid uint32) (processIdentityKey, bool) {
-	if cb.processTreeManager == nil {
-		return processIdentityKey{}, false
-	}
-	startTimeNs := cb.processTreeManager.GetProcessBootTimeNs(pid)
+func (cb *containerBulk) existingProcessKey(pid uint32, snapshot processIdentitySnapshot) (processIdentityKey, bool) {
+	startTimeNs := snapshot[pid]
 	if startTimeNs == 0 {
 		return processIdentityKey{}, false
 	}
@@ -151,7 +180,7 @@ func linkProcessChild(parent, child *armotypes.Process) {
 // mergeProcessChain merges a chain-structured process tree into the accumulated tree
 // This is optimized for chains: ContainerInit -> Parent1 -> ... -> OffendingProcess
 // Complexity: O(k) where k is chain length, vs O(n) for full tree merge
-func (cb *containerBulk) mergeProcessChain(chain *armotypes.Process) {
+func (cb *containerBulk) mergeProcessChain(chain *armotypes.Process, snapshot processIdentitySnapshot) {
 	if chain == nil || chain.PID == 0 {
 		return
 	}
@@ -179,7 +208,7 @@ func (cb *containerBulk) mergeProcessChain(chain *armotypes.Process) {
 
 		key, seen := chainKeys[sourceNode.PID]
 		if !seen {
-			key = cb.processIdentity(sourceNode.PID)
+			key = cb.processIdentity(sourceNode.PID, snapshot)
 			chainKeys[sourceNode.PID] = key
 		}
 
@@ -203,7 +232,7 @@ func (cb *containerBulk) mergeProcessChain(chain *armotypes.Process) {
 		if newNode.PPID != 0 {
 			parentKey, ok := chainKeys[newNode.PPID]
 			if !ok {
-				parentKey, ok = cb.existingProcessKey(newNode.PPID)
+				parentKey, ok = cb.existingProcessKey(newNode.PPID, snapshot)
 			}
 			if ok {
 				if parent, found := cb.processMap[parentKey]; found {
@@ -399,12 +428,13 @@ func (abm *AlertBulkManager) AddAlert(alert armotypes.RuntimeAlert, processTree 
 	}
 
 	abm.Lock()
+	identitySnapshot := takeProcessIdentitySnapshot(abm.processTreeManager, processTree)
 	// Get or create bulk for this container. A PID reused with a different
 	// incarnation cannot share a PID-keyed output tree, so flush the existing
 	// bulk first and deliver the new alert in a fresh one.
 	bulk, exists := abm.bulks[containerID]
 	var bulksToFlush []*containerBulk
-	if exists && bulk.wouldConflict(processTree) {
+	if exists && bulk.wouldConflictWithSnapshot(processTree, identitySnapshot) {
 		bulksToFlush = append(bulksToFlush, bulk)
 		delete(abm.bulks, containerID)
 		exists = false
@@ -423,7 +453,7 @@ func (abm *AlertBulkManager) AddAlert(alert armotypes.RuntimeAlert, processTree 
 	}
 
 	// Add alert to bulk (while holding lock)
-	bulk.addAlert(alert, processTree, cloudServices)
+	bulk.addAlertWithSnapshot(alert, processTree, cloudServices, identitySnapshot)
 
 	// Check if bulk should be flushed immediately (size limit reached)
 	// If so, remove it from the map atomically while we have the lock
