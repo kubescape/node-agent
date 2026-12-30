@@ -568,7 +568,8 @@ the same port; the gateway must listen there too.
 
 The programs attach at the pods cgroup, which node-agent learns from a running
 pod container, or else from a pod cgroup of any pod of the node on the host
-(see above); until it knows it, the start is retried. Only the redirect start
+(see above); until it knows it, the start is retried. The retry error names a failed
+pod listing (for example `Forbidden`), apart from a node with no matching pod cgroup yet. Only the redirect start
 creates the pin directory that the gateway pod mounts, so until then the
 gateway pod waits. Links that an earlier
 version pinned at another cgroup (the cgroup root) are replaced: the new link

@@ -68,13 +68,14 @@ func learnPodCgroupLayout(cgroupPath string, uid types.UID) (podCgroupLayout, bo
 const podCgroupSearchDepth = 4
 
 // learnHostPodCgroupLayout finds the layout from the pod cgroup of any pod of the node, and keeps it.
-func (s *Service) learnHostPodCgroupLayout(ctx context.Context) (podCgroupLayout, bool) {
+// The error is only a failed pod listing; no match is false without an error.
+func (s *Service) learnHostPodCgroupLayout(ctx context.Context) (podCgroupLayout, bool, error) {
 	if l := s.hostPodLayout.Load(); l != nil {
-		return *l, true
+		return *l, true, nil
 	}
 	list, err := s.options.Kubernetes.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", s.options.NodeName).String(), ResourceVersion: "0"})
 	if err != nil {
-		return podCgroupLayout{}, false
+		return podCgroupLayout{}, false, fmt.Errorf("list node pods: %w", err)
 	}
 	uids := make(map[types.UID]bool, len(list.Items))
 	for i := range list.Items {
@@ -86,7 +87,7 @@ func (s *Service) learnHostPodCgroupLayout(ctx context.Context) (podCgroupLayout
 	if ok {
 		s.hostPodLayout.Store(&layout)
 	}
-	return layout, ok
+	return layout, ok, nil
 }
 
 // findPodCgroupLayout searches the cgroup v2 tree at root, a few levels deep, for the pod cgroup
