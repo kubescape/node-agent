@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
@@ -113,6 +115,59 @@ func TestResolveSbomFailureReportReceiverURL(t *testing.T) {
 			assert.Equal(t, tt.wantLoadCalls, loadCalls)
 			assert.Equal(t, tt.wantAPIURL, gotAPIURL)
 		})
+	}
+}
+
+// The signal path cancels health without waiting for active HTTP requests to
+// drain; the deferred finish waits for the server to stop. A held connection
+// makes that channel stay open, so finish must block until it is released.
+func TestStartHealthShutdownStopsWithoutWaitingForDrain(t *testing.T) {
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	start := func(ctx context.Context) <-chan struct{} {
+		started <- ctx
+		go func() {
+			<-ctx.Done()
+			<-release
+			close(stopped)
+		}()
+		return stopped
+	}
+	stopHealth, finishHealth := startHealthShutdown(context.Background(), start)
+	healthCtx := <-started
+
+	stopReturned := make(chan struct{})
+	go func() {
+		stopHealth()
+		close(stopReturned)
+	}()
+	select {
+	case <-stopReturned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopHealth waited for the health server to drain")
+	}
+	select {
+	case <-healthCtx.Done():
+	default:
+		t.Fatal("stopHealth did not cancel the health server context")
+	}
+
+	joined := make(chan struct{})
+	go func() {
+		finishHealth()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("finishHealth returned before the health server stopped")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("finishHealth did not return after the health server stopped")
 	}
 }
 
