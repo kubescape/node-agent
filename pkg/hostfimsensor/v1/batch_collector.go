@@ -82,12 +82,17 @@ func (bc *batchCollector) drainInFlightSends() {
 			return
 		}
 		drained := bc.sendsDrained
-		sends, events := bc.inFlightSends, bc.inFlightEvents
 		bc.mu.Unlock()
 
 		select {
 		case <-drained:
 		case <-timer.C:
+			bc.mu.Lock()
+			sends, events := bc.inFlightSends, bc.inFlightEvents
+			bc.mu.Unlock()
+			if sends == 0 {
+				return
+			}
 			logger.L().Warning("FIM batch send drain timed out; abandoning in-flight exports",
 				helpers.Int("in_flight_sends", sends),
 				helpers.Int("in_flight_events", events),
