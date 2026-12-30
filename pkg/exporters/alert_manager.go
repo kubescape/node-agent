@@ -32,9 +32,10 @@ import (
 // TODO: Add missing fields.
 
 type AlertManagerExporter struct {
-	Host     string
-	NodeName string
-	client   *client.AlertmanagerAPI
+	Host           string
+	NodeName       string
+	client         *client.AlertmanagerAPI
+	requestTimeout time.Duration
 }
 
 func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
@@ -51,9 +52,10 @@ func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 	}
 
 	return &AlertManagerExporter{
-		client:   amClient,
-		Host:     hostName,
-		NodeName: os.Getenv("NODE_NAME"),
+		client:         amClient,
+		Host:           hostName,
+		NodeName:       os.Getenv("NODE_NAME"),
+		requestTimeout: defaultTimeout,
 	}
 }
 
@@ -178,7 +180,7 @@ func (ame *AlertManagerExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	}
 
 	// Send the alert
-	params := alert.NewPostAlertsParams().WithContext(context.Background()).WithAlerts(models.PostableAlerts{&myAlert})
+	params := alert.NewPostAlertsParams().WithTimeout(ame.requestTimeout).WithContext(context.Background()).WithAlerts(models.PostableAlerts{&myAlert})
 	isOK, err := ame.client.Alert.PostAlerts(params)
 	if err != nil {
 		logger.L().Ctx(context.Background()).Warning("AlertManagerExporter.SendRuleAlert - error sending alert", helpers.Error(err))
@@ -225,7 +227,7 @@ func (ame *AlertManagerExporter) SendMalwareAlert(malwareResult malwaremanager.M
 	}
 
 	// Send the alert
-	params := alert.NewPostAlertsParams().WithContext(context.Background()).WithAlerts(models.PostableAlerts{&myAlert})
+	params := alert.NewPostAlertsParams().WithTimeout(ame.requestTimeout).WithContext(context.Background()).WithAlerts(models.PostableAlerts{&myAlert})
 	isOK, err := ame.client.Alert.PostAlerts(params)
 	if err != nil {
 		logger.L().Ctx(context.Background()).Warning("AlertManagerExporter.SendMalwareAlert - error sending alert", helpers.Error(err))
@@ -296,7 +298,7 @@ func (ame *AlertManagerExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEven
 		return
 	}
 
-	params := alert.NewPostAlertsParams().WithContext(context.Background()).WithAlerts(alerts)
+	params := alert.NewPostAlertsParams().WithTimeout(ame.requestTimeout).WithContext(context.Background()).WithAlerts(alerts)
 	isOK, err := ame.client.Alert.PostAlerts(params)
 	if err != nil {
 		logger.L().Ctx(context.Background()).Warning("AlertManagerExporter.SendFimAlerts - error sending alert", helpers.Error(err))
