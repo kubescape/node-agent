@@ -286,6 +286,8 @@ type Service struct {
 	adoptedWithoutPolicy map[string]int
 	// gateway is the gateway redirect (nil: off, or it did not start yet).
 	gateway atomic.Pointer[httpgateway.Manager]
+	// hostPodLayout is the pods cgroup layout found on the host (nil: not found yet).
+	hostPodLayout atomic.Pointer[podCgroupLayout]
 	// gatewayMeshPods is the watch of the node's pods, for the mesh marks (nil: not started).
 	gatewayMeshPods atomic.Pointer[meshPods]
 	// gatewayWG tracks the gateway startup retries.
@@ -1985,6 +1987,11 @@ func (s *Service) podCgroupLayout() (podCgroupLayout, bool, map[uint64]bool, map
 			layout, found = learnPodCgroupLayout(c.CgroupV2, types.UID(c.K8s.PodUID))
 		}
 	})
+	if !found {
+		if l := s.hostPodLayout.Load(); l != nil {
+			layout, found = *l, true
+		}
+	}
 	return layout, found, cgroups, started, paths
 }
 

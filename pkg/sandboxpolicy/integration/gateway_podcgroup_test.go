@@ -56,6 +56,47 @@ var podCgroupTestLayouts = map[string]struct {
 	},
 }
 
+func TestFindPodCgroupLayout(t *testing.T) {
+	for name, tc := range podCgroupTestLayouts {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			fakeCgroupFS(t, root, tc.dirs...)
+			got, ok := findPodCgroupLayout(root, map[types.UID]bool{"other": true, podCgroupTestUID: true})
+			if !ok || got != tc.want {
+				t.Fatalf("findPodCgroupLayout = %+v, %v; want %+v", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestFindPodCgroupLayoutRefuses(t *testing.T) {
+	uids := map[types.UID]bool{podCgroupTestUID: true}
+	for name, tc := range map[string]struct {
+		dirs []string
+		v1   bool
+		uids map[types.UID]bool
+	}{
+		"no node pods":  {dirs: []string{"kubepods/pod" + string(podCgroupTestUID)}},
+		"other pod":     {dirs: []string{"kubepods/podffffffff-6a1d-4c0e-9f3b-2d6c7e8f9a10"}, uids: uids},
+		"cgroup v1":     {dirs: []string{"memory/kubepods/pod" + string(podCgroupTestUID)}, v1: true, uids: uids},
+		"too deep":      {dirs: []string{"a/b/c/d/kubepods/pod" + string(podCgroupTestUID)}, uids: uids},
+		"not a kubelet": {dirs: []string{"pod" + string(podCgroupTestUID)}, uids: uids},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			fakeCgroupFS(t, root, tc.dirs...)
+			if tc.v1 {
+				if err := os.Remove(filepath.Join(root, "cgroup.controllers")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, ok := findPodCgroupLayout(root, tc.uids); ok {
+				t.Fatalf("findPodCgroupLayout = %+v, want none", got)
+			}
+		})
+	}
+}
+
 // A fresh node runs only pods of excluded namespaces, so the container
 // collection is empty; the gateway must still learn the kubelet's pods cgroup.
 func TestTryStartGatewayLearnsPodCgroupFromHost(t *testing.T) {
