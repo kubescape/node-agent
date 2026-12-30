@@ -50,6 +50,10 @@ var podCgroupTestLayouts = map[string]struct {
 		dirs: []string{"kubepods/besteffort/pod0b6c1f4e-6a1d-4c0e-9f3b-2d6c7e8f9a10/abc"},
 		want: podCgroupLayout{root: "/kubepods"},
 	},
+	"custom root": {
+		dirs: []string{"pods/kubepods/burstable/pod0b6c1f4e-6a1d-4c0e-9f3b-2d6c7e8f9a10"},
+		want: podCgroupLayout{root: "/pods/kubepods"},
+	},
 	"kind": {
 		dirs: []string{"init.scope", "kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod0b6c1f4e_6a1d_4c0e_9f3b_2d6c7e8f9a10.slice"},
 		want: podCgroupLayout{root: "/kubelet.slice/kubelet-kubepods.slice", systemd: true},

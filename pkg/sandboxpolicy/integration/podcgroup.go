@@ -123,16 +123,31 @@ func findPodCgroupLayout(root string, uids map[types.UID]bool) (podCgroupLayout,
 }
 
 // podCgroupUID returns the pod UID a pod cgroup name holds: pod<uid> (cgroupfs) or
-// <parent>-pod<uid_>.slice (systemd).
+// <parent>-pod<uid_>.slice (systemd). A name without a well-formed UID (such as "pods") is no pod cgroup.
 func podCgroupUID(name string) (types.UID, bool) {
-	if uid, ok := strings.CutPrefix(name, "pod"); ok && uid != "" {
+	if uid, ok := strings.CutPrefix(name, "pod"); ok && wellFormedUID(uid) {
 		return types.UID(uid), true
 	}
 	slice, ok := strings.CutSuffix(name, ".slice")
-	if i := strings.LastIndex(slice, "-pod"); ok && i >= 0 && i+4 < len(slice) {
-		return types.UID(strings.ReplaceAll(slice[i+4:], "_", "-")), true
+	if i := strings.LastIndex(slice, "-pod"); ok && i >= 0 {
+		if uid := strings.ReplaceAll(slice[i+4:], "_", "-"); wellFormedUID(uid) {
+			return types.UID(uid), true
+		}
 	}
 	return "", false
+}
+
+// wellFormedUID reports whether s looks like a pod UID: a UUID, or the 32 hex digits of a static pod's hash.
+func wellFormedUID(s string) bool {
+	if len(s) != 32 && len(s) != 36 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // path returns the pod cgroup path of a pod, or "" when the QoS class is not known.
