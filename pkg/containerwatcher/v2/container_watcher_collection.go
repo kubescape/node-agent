@@ -202,6 +202,7 @@ func (cw *ContainerWatcher) startRunningContainers() {
 	}
 	var queue workqueue.TypedRateLimitingInterface[boundPod]
 	var resync <-chan time.Time
+	var repair *rulebindingmanager.RuleBindingNotify
 	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
 		queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
 		ctx, cancel := context.WithCancel(lifecycleCtx)
@@ -225,14 +226,25 @@ func (cw *ContainerWatcher) startRunningContainers() {
 			return
 		case <-resync:
 			cw.queueLostBindings(queue)
+			if repair == nil {
+				continue
+			}
 		case n, ok := <-*cw.ruleBindingPodNotify:
 			if !ok {
 				return
 			}
-			cw.addRunningContainers(&n)
-			if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
-				queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+			if n.Reconcile != nil {
+				repair = &n
+			} else {
+				cw.addRunningContainers(&n)
+				if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
+					queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+				}
+				continue
 			}
+		}
+		if queue != nil && cw.reconcileBindings(repair, queue) {
+			repair = nil
 		}
 	}
 }

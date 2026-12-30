@@ -10,6 +10,7 @@ import (
 	runtimeclient "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/runtime-client"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -214,4 +215,21 @@ func (cw *ContainerWatcher) restoreBoundPod(ctx context.Context, key *boundPod) 
 		}
 	}
 	return err
+}
+
+// A lost Added may have outlived removedAfterEOL. Queue the current UID
+// directly; restoreBoundPod checks the live pod and runtime off this loop.
+func (cw *ContainerWatcher) reconcileBindings(repair *rulebindingmanager.RuleBindingNotify, queue workqueue.TypedRateLimitingInterface[boundPod]) bool {
+	events, ok := repair.Reconcile(cw.ruleManagedPods.ToSlice())
+	if !ok {
+		return false
+	}
+	for i := range events {
+		n := &events[i]
+		cw.addRunningContainers(n)
+		if n.Action == rulebindingmanager.Added && !cw.cfg.IgnoreContainer(n.Pod.Namespace, n.Pod.Name, n.Pod.Labels) {
+			queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+		}
+	}
+	return true
 }
