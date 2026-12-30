@@ -2,7 +2,10 @@ package seccompmanager
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -291,5 +294,106 @@ func Test_ProfilesDir(t *testing.T) {
 			}
 			assert.Equalf(t, tt.want, got, "ProfilesDir()")
 		})
+	}
+}
+
+type hookFs struct {
+	afero.Fs
+	onOpenFile func(name string, flag int)
+	failWrite  bool
+}
+
+func (h *hookFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	f, err := h.Fs.OpenFile(name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if h.onOpenFile != nil {
+		h.onOpenFile(name, flag)
+	}
+	if h.failWrite && (flag&(os.O_WRONLY|os.O_RDWR)) != 0 {
+		return &failingWriteFile{File: f}, nil
+	}
+	return f, nil
+}
+
+type failingWriteFile struct {
+	afero.File
+}
+
+func (f *failingWriteFile) Write(p []byte) (int, error) {
+	return 0, errors.New("simulated write failure")
+}
+
+func TestSeccompManager_AddSeccompProfile_NoTruncatedReadDuringUpdate(t *testing.T) {
+	baseFs := afero.NewMemMapFs()
+	relPath := "default/replicaset-nginx-77b4fdf86c-nginx.json"
+	initial := seccompProfile("default", relPath)
+	updated := seccompProfile("default", relPath)
+	updated.Spec.Containers[0].Spec.DefaultAction = "SCMP_ACT_ERRNO"
+
+	var s *SeccompManager
+	var observedErr error
+	var observedActions []string
+	hfs := &hookFs{
+		Fs: baseFs,
+		onOpenFile: func(name string, flag int) {
+			if s == nil || (flag&os.O_WRONLY) == 0 && (flag&os.O_RDWR) == 0 {
+				return
+			}
+			// Simulate a concurrent reader loading the profile mid-write
+			// (immediately after OpenFile(O_TRUNC) or temp-file creation).
+			got, err := s.GetSeccompProfile(initial.Name, &relPath)
+			if err != nil {
+				observedErr = err
+				return
+			}
+			observedActions = append(observedActions, string(got.Spec.DefaultAction))
+		},
+	}
+
+	// Seed the existing valid profile before enabling the reader hook.
+	seedMgr := &SeccompManager{appFs: baseFs, seccompProfilesDir: testProfilesDir}
+	require.NoError(t, seedMgr.AddSeccompProfile(initial))
+
+	s = &SeccompManager{appFs: hfs, seccompProfilesDir: testProfilesDir}
+	require.NoError(t, s.AddSeccompProfile(updated))
+
+	require.NoError(t, observedErr, "concurrent reader must not observe a truncated or invalid profile during update")
+	require.NotEmpty(t, observedActions)
+	for _, act := range observedActions {
+		assert.Equal(t, "SCMP_ACT_ALLOW", act, "reader during update must see the complete prior profile")
+	}
+
+	finalProfile, err := s.GetSeccompProfile(updated.Name, &relPath)
+	require.NoError(t, err)
+	assert.Equal(t, "SCMP_ACT_ERRNO", string(finalProfile.Spec.DefaultAction))
+}
+
+func TestSeccompManager_AddSeccompProfile_FailedWritePreservesPriorAndCleansTemp(t *testing.T) {
+	baseFs := afero.NewMemMapFs()
+	relPath := "default/replicaset-nginx-77b4fdf86c-nginx.json"
+	initial := seccompProfile("default", relPath)
+	updated := seccompProfile("default", relPath)
+	updated.Spec.Containers[0].Spec.DefaultAction = "SCMP_ACT_ERRNO"
+
+	seedMgr := &SeccompManager{appFs: baseFs, seccompProfilesDir: testProfilesDir}
+	require.NoError(t, seedMgr.AddSeccompProfile(initial))
+
+	hfs := &hookFs{Fs: baseFs, failWrite: true}
+	s := &SeccompManager{appFs: hfs, seccompProfilesDir: testProfilesDir}
+	err := s.AddSeccompProfile(updated)
+	require.Error(t, err, "simulated write failure must propagate")
+
+	// Prior profile must remain intact and parseable.
+	got, err := seedMgr.GetSeccompProfile(initial.Name, &relPath)
+	require.NoError(t, err, "failed write must preserve the existing profile")
+	assert.Equal(t, "SCMP_ACT_ALLOW", string(got.Spec.DefaultAction))
+
+	// No leftover temporary files in the namespace directory.
+	entries, err := afero.ReadDir(baseFs, filepath.Join(testProfilesDir, "default"))
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.Falsef(t, strings.HasPrefix(e.Name(), ".seccomp-"), "leftover temp file %q must be removed on error", e.Name())
 	}
 }
