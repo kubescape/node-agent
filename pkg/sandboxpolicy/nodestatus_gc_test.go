@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -123,12 +124,12 @@ func TestCollectNodeStatusesKeepsReportOnNodeLookupError(t *testing.T) {
 func TestCollectNodeStatusesRestartsOnExpiredContinue(t *testing.T) {
 	client := gcClient(gcNode("live", "live-uid"), gcReport("ns", "report", "gone", "gone-uid"))
 	calls := 0
-	// An empty first page with a token, an expired token, then the full list from the start.
+	// A first page that deletes the report, an expired token, then the list again from the start.
 	client.PrependReactor("list", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
 		calls++
 		switch calls {
 		case 1:
-			page := &unstructured.UnstructuredList{}
+			page := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*gcReport("ns", "report", "gone", "gone-uid")}}
 			page.SetContinue("token")
 			return true, page, nil
 		case 2:
@@ -176,5 +177,80 @@ func TestNodeStatusGCRunStopsWithoutLeaseAccess(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run kept going without Lease access")
+	}
+}
+
+func TestCollectNodeStatusesCountsOnlySuccessfulDeletes(t *testing.T) {
+	for name, failure := range map[string]error{
+		"conflict":  apierrors.NewConflict(schema.GroupResource{Group: "kubescape.io", Resource: "sandboxpolicynodestatuses"}, "report", nil),
+		"not found": apierrors.NewNotFound(schema.GroupResource{Group: "kubescape.io", Resource: "sandboxpolicynodestatuses"}, "report"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := gcClient(gcNode("live", "live-uid"), gcReport("ns", "report", "gone", "gone-uid"))
+			client.PrependReactor("delete", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, failure
+			})
+			if deleted, err := CollectNodeStatuses(context.Background(), client); err != nil || deleted != 0 {
+				t.Fatalf("deleted %d, err %v; want 0, nil", deleted, err)
+			}
+		})
+	}
+}
+
+func TestCollectNodeStatusesStopsRestartingWithoutProgress(t *testing.T) {
+	client := gcClient(gcNode("live", "live-uid"), gcReport("ns", "report", "gone", "gone-uid"))
+	client.PrependReactor("delete", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kubescape.io", Resource: "sandboxpolicynodestatuses"}, "report", nil)
+	})
+	// Every first page holds the report and a token; every continue expires.
+	lists := 0
+	client.PrependReactor("list", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if lists > 10 {
+			t.Fatal("the pass kept restarting without progress")
+		}
+		if lists%2 == 0 {
+			return true, nil, apierrors.NewResourceExpired("continue token expired")
+		}
+		page := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*gcReport("ns", "report", "gone", "gone-uid")}}
+		page.SetContinue("token")
+		return true, page, nil
+	})
+	deleted, err := CollectNodeStatuses(context.Background(), client)
+	if !apierrors.IsResourceExpired(err) || deleted != 0 || lists != 2 {
+		t.Fatalf("deleted %d, err %v, lists %d; want 0, an expired error, 2", deleted, err, lists)
+	}
+}
+
+func TestNodeStatusGCRunStopsWhenLeaseWriteForbidden(t *testing.T) {
+	for _, verb := range []string{"create", "update"} {
+		t.Run(verb, func(t *testing.T) {
+			clientset := k8sfake.NewSimpleClientset()
+			if verb == "update" {
+				// An existing Lease that this agent holds makes the elector update it at once.
+				holder, past := "node-a", metav1.NewMicroTime(time.Now().Add(-time.Hour))
+				duration := int32(60)
+				_, err := clientset.CoordinationV1().Leases("kubescape").Create(context.Background(), &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{Name: NodeStatusGCLease, Namespace: "kubescape"},
+					Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, AcquireTime: &past, RenewTime: &past},
+				}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			clientset.PrependReactor(verb, "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, NodeStatusGCLease, nil)
+			})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				NodeStatusGC{Client: gcClient(), Leases: clientset.CoordinationV1(), Namespace: "kubescape", Identity: "node-a"}.Run(context.Background())
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("Run kept retrying with a forbidden Lease %s", verb)
+			}
+		})
 	}
 }

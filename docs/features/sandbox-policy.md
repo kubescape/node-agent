@@ -146,7 +146,7 @@ Install the four CRDs from storage's SandboxPolicy API first. The agent needs:
   removed nodes (below).
 - `coordination.k8s.io`: create, and get/update the
   `kubescape-sandbox-nodestatus-gc` Lease in the agent namespace.
-- Core API: get the node UID; list pods on the node and namespaces for selectors.
+- Core API: get the node UID; list Nodes for the cleanup of removed nodes; list pods on the node and namespaces for selectors.
 - Storage API: get referenced ContainerProfiles read-only.
 - Restart survival: get its own pod, and get/list/watch DaemonSets (`apps`) in
   the agent namespace, to tell an uninstall from a restart at shutdown.
@@ -181,9 +181,12 @@ the elected agent:
 The cleanup uses its own API client (5 QPS, burst 10), so a large first pass
 does not slow the agent's other requests. A first pass over 20,000 reports of
 removed nodes takes more than an hour. When the list continue token expires
-during a pass, the pass lists again from the start. Two agents can both lead for
-a moment; the deletes are idempotent. Without access to the Lease (an older
-chart), the agent logs one warning and runs no cleanup.
+during a pass, the pass lists again from the start, but only after it deleted a
+report since the last start. Otherwise the pass stops with the error and the
+next pass runs at its scheduled time. Two agents can both lead for
+a moment; the deletes are idempotent. When it cannot read or write the
+Lease (an older chart, or partial RBAC), the agent logs one warning and runs no
+cleanup.
 
 To remove the reports of removed nodes before an agent with this cleanup runs,
 use the commands below. Do not run them when the Node list is empty. A report of
@@ -197,7 +200,7 @@ test -s /tmp/live-node-uids && kubectl get sandboxpolicynodestatuses -A -o json 
       | .items[] | (.spec.nodeRef.uid // "") as $n
       | select($n != "" and ($n | IN($u[]) | not))
       | "\(.metadata.namespace) \(.metadata.name)"' \
-  | xargs -n 2 -P 8 sh -c 'kubectl -n "$0" delete sandboxpolicynodestatus "$1" --wait=false'
+  | xargs -r -n 2 -P 8 sh -c 'kubectl -n "$0" delete sandboxpolicynodestatus "$1" --wait=false'
 ```
 
 Each report carries `appliedGeneration`, the oldest policy generation still

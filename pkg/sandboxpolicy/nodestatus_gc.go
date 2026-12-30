@@ -3,10 +3,12 @@ package sandboxpolicy
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,8 +38,9 @@ var nodeGVR = schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
 func CollectNodeStatuses(ctx context.Context, client dynamic.Interface) (int, error) {
 	// alive caches each node UID's verdict for this pass.
 	alive := map[types.UID]bool{}
-	if err := eachPage(ctx, client.Resource(nodeGVR), func(node *unstructured.Unstructured) {
+	if err := eachPage(ctx, client.Resource(nodeGVR), func(node *unstructured.Unstructured) bool {
 		alive[node.GetUID()] = true
+		return false
 	}); err != nil {
 		return 0, fmt.Errorf("list Nodes: %w", err)
 	}
@@ -46,12 +49,12 @@ func CollectNodeStatuses(ctx context.Context, client dynamic.Interface) (int, er
 		return 0, nil
 	}
 	deleted := 0
-	err := eachPage(ctx, client.Resource(NodeStatusGVR), func(report *unstructured.Unstructured) {
+	err := eachPage(ctx, client.Resource(NodeStatusGVR), func(report *unstructured.Unstructured) bool {
 		name, _, _ := unstructured.NestedString(report.Object, "spec", "nodeRef", "name")
 		uid, _, _ := unstructured.NestedString(report.Object, "spec", "nodeRef", "uid")
 		nodeUID := types.UID(uid)
 		if name == "" || nodeUID == "" {
-			return
+			return false
 		}
 		live, seen := alive[nodeUID]
 		if !seen {
@@ -64,14 +67,17 @@ func CollectNodeStatuses(ctx context.Context, client dynamic.Interface) (int, er
 			alive[nodeUID] = live
 		}
 		if live {
-			return
+			return false
 		}
-		if err := deleteReport(ctx, client, report); err != nil {
+		removed, err := deleteReport(ctx, client, report)
+		if err != nil {
 			logger.L().Warning("node status cleanup: delete failed", helpers.String("namespace", report.GetNamespace()),
 				helpers.String("name", report.GetName()), helpers.Error(err))
-			return
 		}
-		deleted++
+		if removed {
+			deleted++
+		}
+		return removed
 	})
 	if err != nil {
 		return deleted, fmt.Errorf("list node statuses: %w", err)
@@ -79,23 +85,27 @@ func CollectNodeStatuses(ctx context.Context, client dynamic.Interface) (int, er
 	return deleted, nil
 }
 
-// eachPage calls fn on every object, one page at a time. It lists again from the start when the continue token expires.
-func eachPage(ctx context.Context, client dynamic.NamespaceableResourceInterface, fn func(*unstructured.Unstructured)) error {
+// eachPage calls fn on every object, one page at a time. fn returns true when it made progress.
+// An expired continue token restarts the list only after progress; otherwise eachPage returns the error.
+func eachPage(ctx context.Context, client dynamic.NamespaceableResourceInterface, fn func(*unstructured.Unstructured) bool) error {
 	options := metav1.ListOptions{Limit: nodeStatusGCPage}
+	progress := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		page, err := client.List(ctx, options)
-		if apierrors.IsResourceExpired(err) && options.Continue != "" {
-			options.Continue = ""
+		if apierrors.IsResourceExpired(err) && options.Continue != "" && progress {
+			options.Continue, progress = "", false
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		for i := range page.Items {
-			fn(&page.Items[i])
+			if fn(&page.Items[i]) {
+				progress = true
+			}
 		}
 		options.Continue = page.GetContinue()
 		if options.Continue == "" {
@@ -116,18 +126,19 @@ func nodeGone(ctx context.Context, client dynamic.Interface, name string, uid ty
 	return node.GetUID() != uid, nil
 }
 
-func deleteReport(ctx context.Context, client dynamic.Interface, report *unstructured.Unstructured) error {
+// deleteReport is true only when this call deleted the report; NotFound and Conflict are not errors.
+func deleteReport(ctx context.Context, client dynamic.Interface, report *unstructured.Unstructured) (bool, error) {
 	uid, version := report.GetUID(), report.GetResourceVersion()
 	// Never issue an unconditional delete.
 	if uid == "" || version == "" {
-		return fmt.Errorf("missing UID or resourceVersion")
+		return false, fmt.Errorf("missing UID or resourceVersion")
 	}
 	err := client.Resource(NodeStatusGVR).Namespace(report.GetNamespace()).Delete(ctx, report.GetName(),
 		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}})
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-		return nil
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 // NodeStatusGC runs CollectNodeStatuses on the one agent that holds NodeStatusGCLease.
@@ -161,11 +172,14 @@ func (g NodeStatusGC) Run(ctx context.Context) {
 		logger.L().Warning("node status cleanup disabled: no access to its Lease", helpers.Error(err))
 		return
 	}
-	for ctx.Err() == nil {
+	electionCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	leases := &forbiddenLeases{LeasesGetter: g.Leases, stop: stop}
+	for electionCtx.Err() == nil {
 		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 			Lock: &resourcelock.LeaseLock{
 				LeaseMeta:  metav1.ObjectMeta{Name: NodeStatusGCLease, Namespace: g.Namespace},
-				Client:     g.Leases,
+				Client:     leases,
 				LockConfig: resourcelock.ResourceLockConfig{Identity: g.Identity},
 			},
 			// A slow election is enough for a 10-minute job, and it keeps Lease traffic low on large clusters.
@@ -177,12 +191,46 @@ func (g NodeStatusGC) Run(ctx context.Context) {
 			logger.L().Warning("node status cleanup disabled", helpers.Error(err))
 			return
 		}
-		elector.Run(ctx)
+		elector.Run(electionCtx)
 		select {
-		case <-ctx.Done():
+		case <-electionCtx.Done():
 		case <-time.After(2 * time.Second):
 		}
 	}
+	if err := leases.err.Load(); err != nil {
+		logger.L().Warning("node status cleanup disabled: no access to its Lease", helpers.Error(*err))
+	}
+}
+
+// forbiddenLeases stops the election on a forbidden Lease write, so partial RBAC warns once instead of every retry.
+type forbiddenLeases struct {
+	coordination.LeasesGetter
+	stop context.CancelFunc
+	err  atomic.Pointer[error]
+}
+
+func (f *forbiddenLeases) Leases(namespace string) coordination.LeaseInterface {
+	return forbiddenLeaseWriter{LeaseInterface: f.LeasesGetter.Leases(namespace), owner: f}
+}
+
+type forbiddenLeaseWriter struct {
+	coordination.LeaseInterface
+	owner *forbiddenLeases
+}
+
+func (w forbiddenLeaseWriter) Create(ctx context.Context, lease *coordinationv1.Lease, options metav1.CreateOptions) (*coordinationv1.Lease, error) {
+	return w.check(w.LeaseInterface.Create(ctx, lease, options))
+}
+
+func (w forbiddenLeaseWriter) Update(ctx context.Context, lease *coordinationv1.Lease, options metav1.UpdateOptions) (*coordinationv1.Lease, error) {
+	return w.check(w.LeaseInterface.Update(ctx, lease, options))
+}
+
+func (w forbiddenLeaseWriter) check(lease *coordinationv1.Lease, err error) (*coordinationv1.Lease, error) {
+	if apierrors.IsForbidden(err) && w.owner.err.CompareAndSwap(nil, &err) {
+		w.owner.stop()
+	}
+	return lease, err
 }
 
 func (g NodeStatusGC) collectLoop(ctx context.Context) {
