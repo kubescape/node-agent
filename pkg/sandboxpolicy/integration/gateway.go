@@ -314,6 +314,10 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	// The programs attach at the kubelet's pods cgroup, learned from a running pod container.
 	layout, known, _, _, _ := s.podCgroupLayout()
 	if !known {
+		// The collection drops excluded namespaces' containers: a fresh node may run only those.
+		layout, known = s.learnHostPodCgroupLayout(ctx)
+	}
+	if !known {
 		return fmt.Errorf("the kubelet's pods cgroup is not known yet")
 	}
 	o := s.options.Gateway
