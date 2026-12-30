@@ -99,39 +99,6 @@ func TestBatchCollectorStopWaitsForInFlightSend(t *testing.T) {
 	require.Len(t, exporter.sentBatches(), 1)
 }
 
-func TestBatchCollectorStopBoundsDrainOfStuckSend(t *testing.T) {
-	exporter := &blockingExporter{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	release := releaseOnce(exporter.release)
-	defer release()
-
-	collector := newBatchCollector(exporter, 1, time.Hour)
-	collector.shutdownDrainTimeout = 50 * time.Millisecond
-	collector.start()
-	collector.addEvent(&fimtypes.FimEventImpl{Path: "/etc/passwd", EventType: fimtypes.FimEventTypeChange})
-
-	select {
-	case <-exporter.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("exporter was not called")
-	}
-
-	stopped := make(chan struct{})
-	go func() {
-		collector.stop()
-		close(stopped)
-	}()
-	waitForStopWaitingForSends(t, collector)
-
-	select {
-	case <-stopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stop did not return after the shutdown drain timeout")
-	}
-}
-
 func TestBatchCollectorStopFlushesPendingBatchAndDropsEventsAfterStop(t *testing.T) {
 	exporter := &blockingExporter{
 		started: make(chan struct{}),

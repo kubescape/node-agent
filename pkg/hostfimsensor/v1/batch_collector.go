@@ -10,10 +10,6 @@ import (
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
 )
 
-// fimShutdownDrainTimeout bounds how long stop waits for in-flight FIM sends,
-// leaving time for the remaining shutdown work before the pod is terminated.
-const fimShutdownDrainTimeout = 5 * time.Second
-
 // batchCollector handles batching of FIM events
 type batchCollector struct {
 	mu                    sync.Mutex
@@ -27,9 +23,7 @@ type batchCollector struct {
 	stopped               bool
 	wg                    sync.WaitGroup
 	inFlightSends         int
-	inFlightEvents        int
 	sendsDrained          chan struct{}
-	shutdownDrainTimeout  time.Duration
 	stopWaitingForSends   chan struct{} // closed after the loop exits, before draining sends
 	stopWaitingSignalOnce sync.Once
 }
@@ -37,13 +31,12 @@ type batchCollector struct {
 // newBatchCollector creates a new batch collector
 func newBatchCollector(exporter exporters.Exporter, maxBatchSize int, batchTimeout time.Duration) *batchCollector {
 	return &batchCollector{
-		currentBatch:         make([]fimtypes.FimEvent, 0, maxBatchSize),
-		exporter:             exporter,
-		maxBatchSize:         maxBatchSize,
-		batchTimeout:         batchTimeout,
-		stopChan:             make(chan struct{}),
-		shutdownDrainTimeout: fimShutdownDrainTimeout,
-		stopWaitingForSends:  make(chan struct{}),
+		currentBatch:        make([]fimtypes.FimEvent, 0, maxBatchSize),
+		exporter:            exporter,
+		maxBatchSize:        maxBatchSize,
+		batchTimeout:        batchTimeout,
+		stopChan:            make(chan struct{}),
+		stopWaitingForSends: make(chan struct{}),
 	}
 }
 
@@ -53,8 +46,8 @@ func (bc *batchCollector) start() {
 	go bc.run()
 }
 
-// stop stops the batch collector, waits for the loop to exit and drains
-// in-flight exporter calls up to shutdownDrainTimeout
+// stop stops the batch collector, waits for the loop to exit and waits until
+// every exporter call it started has completed.
 func (bc *batchCollector) stop() {
 	bc.stopOnce.Do(func() {
 		bc.mu.Lock()
@@ -68,37 +61,11 @@ func (bc *batchCollector) stop() {
 }
 
 func (bc *batchCollector) drainInFlightSends() {
-	timeout := bc.shutdownDrainTimeout
-	if timeout <= 0 {
-		timeout = fimShutdownDrainTimeout
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	for {
-		bc.mu.Lock()
-		if bc.inFlightSends == 0 {
-			bc.mu.Unlock()
-			return
-		}
-		drained := bc.sendsDrained
-		bc.mu.Unlock()
-
-		select {
-		case <-drained:
-		case <-timer.C:
-			bc.mu.Lock()
-			sends, events := bc.inFlightSends, bc.inFlightEvents
-			bc.mu.Unlock()
-			if sends == 0 {
-				return
-			}
-			logger.L().Warning("FIM batch send drain timed out; abandoning in-flight exports",
-				helpers.Int("in_flight_sends", sends),
-				helpers.Int("in_flight_events", events),
-				helpers.String("timeout", timeout.String()))
-			return
-		}
+	bc.mu.Lock()
+	drained := bc.sendsDrained
+	bc.mu.Unlock()
+	if drained != nil {
+		<-drained
 	}
 }
 
@@ -163,20 +130,18 @@ func (bc *batchCollector) sendBatchLocked() {
 		bc.sendsDrained = make(chan struct{})
 	}
 	bc.inFlightSends++
-	bc.inFlightEvents += len(batch)
 
 	// Send the batch in a goroutine to avoid blocking
 	go func() {
-		defer bc.finishSend(len(batch))
+		defer bc.finishSend()
 		bc.exporter.SendFimAlerts(batch)
 		logger.L().Debug("FIM batch sent", helpers.Int("events", len(batch)))
 	}()
 }
 
-func (bc *batchCollector) finishSend(events int) {
+func (bc *batchCollector) finishSend() {
 	bc.mu.Lock()
 	bc.inFlightSends--
-	bc.inFlightEvents -= events
 	if bc.inFlightSends == 0 {
 		close(bc.sendsDrained)
 	}
