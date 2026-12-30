@@ -171,8 +171,8 @@ file.
 ### Before the upgrade
 
 1. Inspect the rendered environment of the node-agent DaemonSet, including `envFrom` sources and
-   the Helm/operator values that render `nodeAgent.env`. List direct environment entries without
-   printing unrelated literal values, while showing the critical values used to verify `DEXEC`:
+   the Helm/operator values that render `nodeAgent.env`. List every affected variable with its
+   literal value, while hiding unrelated literal values:
 
    ```bash
    kubectl get daemonset -n kubescape node-agent -o json \
@@ -180,7 +180,7 @@ file.
        | {env: [.env[]? | {
             name,
             valueFrom,
-            value: (if (.name | test("^(DEXEC|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES)$"))
+            value: (if (.name | test("^(APPLICATIONPROFILESERVICEENABLED|RUNTIMEDETECTIONENABLED|MALWAREDETECTIONENABLED|NETWORKSERVICEENABLED|NODEPROFILESERVICEENABLED|SBOMGENERATIONENABLED|SECCOMPSERVICEENABLED|HTTPDETECTIONENABLED|PROMETHEUSEXPORTERENABLED|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES|STORAGERPCBUDGET|D(?:BPF|CAPSYS|DNS|EXEC|EXIT|FORK|HARDLINK|HTTP|IOURING|KMOD|NETWORK|OPEN|PTRACE|RANDOMX|SECCOMP|SSH|SYMLINK|TOP|UNSHARE))$"))
                     then .value else null end
           }],
           envFrom: [.envFrom[]? | {prefix, configMapRef, secretRef}]}'
@@ -236,16 +236,26 @@ file.
 
    ```bash
    kubectl rollout status daemonset/node-agent -n kubescape
-   kubectl logs -n kubescape -l app.kubernetes.io/name=node-agent -c node-agent \
-     --prefix=true --tail=-1 \
-     | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|error starting tracer|Started tracer'
+   for pod in $(kubectl get pods -n kubescape -l app.kubernetes.io/name=node-agent -o name); do
+     name=${pod#pod/}
+     echo "== $name =="
+     if ! output=$(kubectl logs -n kubescape "$name" -c node-agent --prefix=true --tail=-1 2>&1); then
+       echo "$name: logs unavailable; check this pod separately" >&2
+       continue
+     fi
+     printf '%s\n' "$output" \
+       | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|error starting tracer|Started tracer' \
+       || echo "$name: no matching log lines"
+   done
    ```
 
-2. Check tracer activation. Each enabled tracer logs `Started tracer` with its `tracer` field; the
-   exec tracer is `trace_exec`. Inspect the output for every pod and look for
-   `error starting tracer` as well as missing `Started tracer` lines. If the exec tracer is missing
-   while exec-dependent profiles or rules are expected, look for `DEXEC` in the environment or
-   `dExec` in the effective configuration.
+2. Check tracer activation. Each enabled tracer logs `Started tracer` with its `tracer` field at
+   info level; the exec tracer is `trace_exec`. `Started tracer` is not emitted when
+   `KS_LOGGER_LEVEL` is `warning` or `error`; verify the configured log level and restart with
+   `KS_LOGGER_LEVEL=info` before treating a missing line as evidence that the tracer did not start.
+   Inspect the output for every pod and look for `error starting tracer` as well as missing
+   `Started tracer` lines. If the exec tracer is missing while exec-dependent profiles or rules are
+   expected, look for `DEXEC` in the environment or `dExec` in the effective configuration.
 
 3. Check namespace scope. Confirm the rendered namespace variables or live filter file match the
    namespaces you expect to monitor. Profiles and alerts for a workload in an included namespace
