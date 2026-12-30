@@ -171,14 +171,44 @@ file.
 ### Before the upgrade
 
 1. Inspect the rendered environment of the node-agent DaemonSet, including `envFrom` sources and
-   the Helm/operator values that render `nodeAgent.env`:
+   the Helm/operator values that render `nodeAgent.env`. List direct environment entries without
+   printing unrelated literal values, while showing the critical values used to verify `DEXEC`:
 
    ```bash
    kubectl get daemonset -n kubescape node-agent -o json \
-     | jq '.spec.template.spec.containers[] | {name, env, envFrom}'
+     | jq '.spec.template.spec.containers[] | select(.name == "node-agent")
+       | {env: [.env[]? | {
+            name,
+            valueFrom,
+            value: (if (.name | test("^(DEXEC|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES)$"))
+                    then .value else null end
+          }],
+          envFrom: [.envFrom[]? | {prefix, configMapRef, secretRef}]}'
    ```
 
-   Note any variable whose name matches one of the affected keys above, especially `DEXEC`,
+   For each referenced `envFrom` ConfigMap or Secret, inspect the keys and add the entry's
+   `prefix` before comparing them with the affected keys above:
+
+   ```bash
+   kubectl get configmap -n kubescape <configmap> -o json \
+     | jq -r --arg prefix '<prefix>' '.data | keys[] | ($prefix + .)'
+   kubectl get secret -n kubescape <secret> -o json \
+     | jq -r --arg prefix '<prefix>' '.data | keys[] | ($prefix + .)'
+   ```
+
+   A prefixed key can resolve to an affected variable: prefix `D` with key `EXEC` sets `DEXEC`.
+   Read only the matching key value, without printing unrelated secret entries:
+
+   ```bash
+   kubectl get configmap -n kubescape <configmap> -o json \
+     | jq --arg key '<key-without-prefix>' '.data[$key]'
+   kubectl get secret -n kubescape <secret> -o json \
+     | jq -r --arg key '<key-without-prefix>' '.data[$key]' | base64 -d
+   ```
+
+   Resolve direct `valueFrom.configMapKeyRef` and `valueFrom.secretKeyRef` entries the same way
+   using their referenced name and key (direct references have no `envFrom` prefix). Note any
+   variable whose resolved name matches one of the affected keys above, especially `DEXEC`,
    `EXCLUDEJSONPATHS`, `EXCLUDENAMESPACES` and `INCLUDENAMESPACES`.
 
 2. Read the live `config.json` and compare it with those variables (environment wins over the file):
@@ -201,17 +231,21 @@ file.
 
 ### After the upgrade
 
-1. Confirm the rollout and check startup logs for configuration errors and warnings:
+1. Confirm the rollout and check startup logs from every node-agent pod. A tracer can fail on one
+   node while startup continues and another pod still logs `Started tracer`:
 
    ```bash
    kubectl rollout status daemonset/node-agent -n kubescape
-   kubectl logs -n kubescape daemonset/node-agent -c node-agent \
-     | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|Started tracer'
+   kubectl logs -n kubescape -l app.kubernetes.io/name=node-agent -c node-agent \
+     --prefix=true --tail=-1 \
+     | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|error starting tracer|Started tracer'
    ```
 
 2. Check tracer activation. Each enabled tracer logs `Started tracer` with its `tracer` field; the
-   exec tracer is `trace_exec`. If it is missing while exec-dependent profiles or rules are expected,
-   look for `DEXEC` in the environment or `dExec` in the effective configuration.
+   exec tracer is `trace_exec`. Inspect the output for every pod and look for
+   `error starting tracer` as well as missing `Started tracer` lines. If the exec tracer is missing
+   while exec-dependent profiles or rules are expected, look for `DEXEC` in the environment or
+   `dExec` in the effective configuration.
 
 3. Check namespace scope. Confirm the rendered namespace variables or live filter file match the
    namespaces you expect to monitor. Profiles and alerts for a workload in an included namespace
@@ -239,9 +273,12 @@ helm rollback <release> <previous-revision> -n kubescape
 kubectl rollout undo daemonset/node-agent -n kubescape
 ```
 
-A rollback makes the agent ignore the affected variables again. Profiles already written under a
-temporary identity stay in the cluster; remove them only after confirming no workload still uses
-them. Restoring the old identity makes the older profiles active again if they still exist.
+A rollback restores the earlier loader, which ignores an affected variable only when its key is
+absent from `config.json`. If the file contains the corresponding key, for example `dExec`, the
+older loader also reads `DEXEC` and gives it precedence. A rollback therefore does not make such a
+variable ineffective; remove or correct it when it must not take effect. Profiles already written
+under a temporary identity stay in the cluster; remove them only after confirming no workload still
+uses them. Restoring the old identity makes the older profiles active again if they still exist.
 
 ---
 
