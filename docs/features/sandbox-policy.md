@@ -141,9 +141,12 @@ only in an explicitly selected test workload before production use.
 Install the four CRDs from storage's SandboxPolicy API first. The agent needs:
 
 - `kubescape.io`: get/list/watch SandboxPolicy, ClusterSandboxPolicy and
-  SandboxPolicyClasses; get/create SandboxPolicyNodeStatus and update its
-  `status` subresource.
-- Core API: get the node UID; list pods on the node and namespaces for selectors.
+  SandboxPolicyClasses; get/create/list/delete SandboxPolicyNodeStatus and
+  update its `status` subresource. List and delete are for the cleanup of
+  removed nodes (below).
+- `coordination.k8s.io`: create, and get/update the
+  `kubescape-sandbox-nodestatus-gc` Lease in the agent namespace.
+- Core API: get the node UID; list Nodes for the cleanup of removed nodes; list pods on the node and namespaces for selectors.
 - Storage API: get referenced ContainerProfiles read-only.
 - Restart survival: get its own pod, and get/list/watch DaemonSets (`apps`) in
   the agent namespace, to tell an uninstall from a restart at shutdown.
@@ -153,6 +156,52 @@ Install the four CRDs from storage's SandboxPolicy API first. The agent needs:
 This change does not grant chart RBAC, change a chart version or store policy in
 SQLite/files. Kubernetes owns the CRD objects. Per-policy/node status resources
 are output; the agent does not write parent aggregate status.
+
+### Reports of removed nodes
+
+Each report is named from the policy UID and the node UID. Its only
+ownerReference is the policy, so Kubernetes deletes the report when the policy
+goes. Kubernetes keeps an object while any of its owners exists. Thus a Node
+ownerReference next to the policy one cannot remove the report of a removed
+node. Without a cleanup, every removed node (for example, a node that an
+autoscaler removed) leaves one report per policy.
+
+One agent removes these reports. The agents elect it with the
+`kubescape-sandbox-nodestatus-gc` Lease in the agent namespace. Every 10 minutes
+the elected agent:
+
+1. Lists the Nodes. It stops when the list is empty.
+2. Lists the reports in pages of 500.
+3. Keeps a report whose `spec.nodeRef.uid` is a listed Node, or that has no node
+   reference.
+4. Gets the Node by `spec.nodeRef.name`, once for each node UID. It keeps the
+   report when that Node exists with the same UID, or when the lookup fails.
+5. Deletes the report with UID and resourceVersion preconditions.
+
+The cleanup uses its own API client (5 QPS, burst 10), so a large first pass
+does not slow the agent's other requests. A first pass over 20,000 reports of
+removed nodes takes more than an hour. When the list continue token expires
+during a pass, the pass lists again from the start, but only after it deleted a
+report since the last start. Otherwise the pass stops with the error and the
+next pass runs at its scheduled time. Two agents can both lead for
+a moment; the deletes are idempotent. When it cannot read or write the
+Lease (an older chart, or partial RBAC), the agent logs one warning and runs no
+cleanup.
+
+To remove the reports of removed nodes before an agent with this cleanup runs,
+use the commands below. Do not run them when the Node list is empty. A report of
+a node that joins while they run can be deleted; its agent writes it again
+within the 5-minute heartbeat.
+
+```sh
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' > /tmp/live-node-uids
+test -s /tmp/live-node-uids && kubectl get sandboxpolicynodestatuses -A -o json \
+  | jq -r --rawfile live /tmp/live-node-uids '($live | split("\n") | map(select(. != ""))) as $u
+      | .items[] | (.spec.nodeRef.uid // "") as $n
+      | select($n != "" and ($n | IN($u[]) | not))
+      | "\(.metadata.namespace) \(.metadata.name)"' \
+  | xargs -r -n 2 -P 8 sh -c 'kubectl -n "$0" delete sandboxpolicynodestatus "$1" --wait=false'
+```
 
 Each report carries `appliedGeneration`, the oldest policy generation still
 installed on the node, counting container bindings and privilege pod cgroup
