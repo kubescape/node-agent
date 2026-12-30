@@ -6,6 +6,9 @@ Issue #1014 migrated all remaining production `expirable.NewLRU` call sites to t
 `internal/ttlcache` adapter, so production caches no longer start Hashicorp's never-exiting
 expiration goroutines. The historical latency-gate failures below were not re-run by this
 migration and remain a known performance limitation; no passing gate result is claimed.
+The full comparative microbenchmark matrix, including active versus passive eviction
+allocations, and the node-agent performance benchmark suite remain deferred follow-up work
+tracked in issue #1014.
 
 The original evaluation adapter in PR #1018 used ttlcache v3.4.1 without `Start`, callbacks, or
 loaders. For the bounded-write follow-up and measurements, see [Fixed-TTL expiration](ttlcache-expiration.md).
@@ -136,9 +139,10 @@ without a passing latency gate; that gate remains unresolved.
 
 Production process-tree caching was restored to the upstream Hashicorp cache.
 The passive adapter remains available for evaluation and now backs production
-call sites after the #1014 lifecycle migration; its synchronous full-batch purge
-is unchanged and has not passed the migration gate. At the time of this review
-the production dependency graph contained neither ttlcache nor goleak.
+call sites after the #1014 lifecycle migration. Its `Set` path removes at most
+one expired entry per write, while `Len` still reclaims every expired entry; it
+has not passed the migration gate. At the time of this review the production
+dependency graph contained neither ttlcache nor goleak.
 
 Parallel latency sampling now retains up to 16,384 samples per worker while
 keeping the runner's 10,000-sample minimum and sampling every 64 operations.
