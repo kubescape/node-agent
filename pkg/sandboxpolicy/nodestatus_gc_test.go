@@ -254,3 +254,56 @@ func TestNodeStatusGCRunStopsWhenLeaseWriteForbidden(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeStatusGCRunStopsWhenLaterLeaseGetForbidden(t *testing.T) {
+	clientset := k8sfake.NewSimpleClientset()
+	gets := 0
+	// The first Get works; the election's Gets are forbidden.
+	clientset.PrependReactor("get", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets == 1 {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, NodeStatusGCLease, nil)
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		NodeStatusGC{Client: gcClient(), Leases: clientset.CoordinationV1(), Namespace: "kubescape", Identity: "node-a"}.Run(context.Background())
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run kept retrying with a forbidden Lease get")
+	}
+}
+
+func TestCollectNodeStatusesSkipsReportsBeingDeleted(t *testing.T) {
+	report := gcReport("ns", "report", "gone", "gone-uid")
+	now := metav1.Now()
+	report.SetDeletionTimestamp(&now)
+	client := gcClient(gcNode("live", "live-uid"), report)
+	deletes := 0
+	client.PrependReactor("delete", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+		deletes++
+		return true, nil, nil
+	})
+	// A page with only that report and a token, then an expired token: no progress, so no restart.
+	lists := 0
+	client.PrependReactor("list", "sandboxpolicynodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if lists > 2 {
+			t.Fatal("a report that is being deleted counted as progress")
+		}
+		if lists == 2 {
+			return true, nil, apierrors.NewResourceExpired("continue token expired")
+		}
+		page := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*report.DeepCopy()}}
+		page.SetContinue("token")
+		return true, page, nil
+	})
+	deleted, err := CollectNodeStatuses(context.Background(), client)
+	if !apierrors.IsResourceExpired(err) || deleted != 0 || deletes != 0 {
+		t.Fatalf("deleted %d, deletes %d, err %v; want 0, 0, an expired error", deleted, deletes, err)
+	}
+}

@@ -173,7 +173,8 @@ the elected agent:
 1. Lists the Nodes. It stops when the list is empty.
 2. Lists the reports in pages of 500.
 3. Keeps a report whose `spec.nodeRef.uid` is a listed Node, or that has no node
-   reference.
+   reference. It skips a report that is already being deleted (it has a
+   `deletionTimestamp`); such a report does not count as progress.
 4. Gets the Node by `spec.nodeRef.name`, once for each node UID. It keeps the
    report when that Node exists with the same UID, or when the lookup fails.
 5. Deletes the report with UID and resourceVersion preconditions.
@@ -184,9 +185,9 @@ removed nodes takes more than an hour. When the list continue token expires
 during a pass, the pass lists again from the start, but only after it deleted a
 report since the last start. Otherwise the pass stops with the error and the
 next pass runs at its scheduled time. Two agents can both lead for
-a moment; the deletes are idempotent. When it cannot read or write the
-Lease (an older chart, or partial RBAC), the agent logs one warning and runs no
-cleanup.
+a moment; the deletes are idempotent. When any Lease get, create or
+update is forbidden (an older chart, or partial RBAC), the agent logs one
+warning and stops the cleanup until it restarts.
 
 To remove the reports of removed nodes before an agent with this cleanup runs,
 use the commands below. Do not run them when the Node list is empty. A report of
