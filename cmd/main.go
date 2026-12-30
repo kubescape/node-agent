@@ -614,6 +614,11 @@ func main() {
 		}
 	}
 	if cfg.EnableSandboxPolicy {
+		if gc, err := sandboxpolicy.NewNodeStatusGC(k8sClient.K8SConfig, cfg.NamespaceName, cfg.NodeName); err != nil {
+			logger.L().Ctx(ctx).Warning("sandbox node status cleanup disabled", helpers.Error(err))
+		} else {
+			go gc.Run(ctx)
+		}
 		sandboxStarted = mainHandler.OnCollectionReady(func() {
 			var service *sandboxintegration.Service
 			defer func() {
