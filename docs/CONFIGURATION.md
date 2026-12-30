@@ -147,10 +147,12 @@ The affected keys (the options without a default) are:
 `dOpen`, `dPtrace`, `dRandomx`, `dSeccomp`, `dSsh`, `dSymlink`, `dTop`, `dUnshare`.
 
 A variable is the option name in upper case: `DEXEC` sets `dExec`, `EXCLUDEJSONPATHS` sets
-`excludeJsonPaths`, `EXCLUDENAMESPACES` sets `excludeNamespaces`, and so on. Environment variables
-take precedence over the config file, so setting the key in `config.json` does not neutralize a
-variable; remove or correct the variable. An invalid value for a now-bound variable (for example
-`RUNTIMEDETECTIONENABLED=yes`) fails startup with `load config error` instead of being ignored.
+`excludeJsonPaths`, `EXCLUDENAMESPACES` sets `excludeNamespaces`, and so on. Non-empty environment
+variables take precedence over the config file, so setting the key in `config.json` does not
+neutralize a non-empty variable; remove or correct the variable. A set-but-empty environment
+variable is ignored and leaves the `config.json` value or default in effect. An invalid non-empty
+value for a now-bound variable (for example `RUNTIMEDETECTIONENABLED=yes`) fails startup with
+`load config error` instead of being ignored.
 
 Two settings need extra care during an upgrade:
 
@@ -172,19 +174,28 @@ file.
 
 1. Inspect the rendered environment of the node-agent DaemonSet, including `envFrom` sources and
    the Helm/operator values that render `nodeAgent.env`. List every affected variable with its
-   literal value, while hiding unrelated literal values:
+   literal value, plus any environment variables referenced by those values as `$(NAME)`, while
+   hiding unrelated literal values:
 
    ```bash
    kubectl get daemonset -n kubescape node-agent -o json \
-     | jq '.spec.template.spec.containers[] | select(.name == "node-agent")
-       | {env: [.env[]? | {
-            name,
-            valueFrom,
-            value: (if (.name | test("^(APPLICATIONPROFILESERVICEENABLED|RUNTIMEDETECTIONENABLED|MALWAREDETECTIONENABLED|NETWORKSERVICEENABLED|NODEPROFILESERVICEENABLED|SBOMGENERATIONENABLED|SECCOMPSERVICEENABLED|HTTPDETECTIONENABLED|PROMETHEUSEXPORTERENABLED|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES|STORAGERPCBUDGET|D(?:BPF|CAPSYS|DNS|EXEC|EXIT|FORK|HARDLINK|HTTP|IOURING|KMOD|NETWORK|OPEN|PTRACE|RANDOMX|SECCOMP|SSH|SYMLINK|TOP|UNSHARE))$"))
-                    then .value else null end)
-          }],
-          envFrom: [.envFrom[]? | {prefix, configMapRef, secretRef}]}'
+     | jq --arg re '^(APPLICATIONPROFILESERVICEENABLED|RUNTIMEDETECTIONENABLED|MALWAREDETECTIONENABLED|NETWORKSERVICEENABLED|NODEPROFILESERVICEENABLED|SBOMGENERATIONENABLED|SECCOMPSERVICEENABLED|HTTPDETECTIONENABLED|PROMETHEUSEXPORTERENABLED|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES|STORAGERPCBUDGET|D(?:BPF|CAPSYS|DNS|EXEC|EXIT|FORK|HARDLINK|HTTP|IOURING|KMOD|NETWORK|OPEN|PTRACE|RANDOMX|SECCOMP|SSH|SYMLINK|TOP|UNSHARE))$' '
+       .spec.template.spec.containers[] | select(.name == "node-agent")
+       | .env as $env
+       | ([$env[]? | select(.name | test($re)) | .value? // ""
+           | scan("\\$\\(([A-Za-z_][A-Za-z0-9_]*)\\)") | .[0]]) as $refs
+       | {
+           env: [$env[]?
+             | select((.name | test($re)) or (.name as $name | $refs | index($name)))
+             | {name, valueFrom, value: (.value // null)}],
+           envFrom: [.envFrom[]? | {prefix, configMapRef, secretRef}]
+         }'
    ```
+
+   Kubernetes expands `$(NAME)` references in an environment value using entries defined earlier
+   in the same container. The filter above surfaces an `env` entry that an affected value
+   references; if a referenced `NAME` comes from an `envFrom` ConfigMap or Secret instead, check
+   that source for `NAME` using the prefix and key commands below.
 
    For each referenced `envFrom` ConfigMap or Secret, inspect the keys and add the entry's
    `prefix` before comparing them with the affected keys above:
@@ -211,12 +222,29 @@ file.
    variable whose resolved name matches one of the affected keys above, especially `DEXEC`,
    `EXCLUDEJSONPATHS`, `EXCLUDENAMESPACES` and `INCLUDENAMESPACES`.
 
-2. Read the live `config.json` and compare it with those variables (environment wins over the file):
+2. Read the live `config.json` and compare it with those variables (a non-empty environment
+   variable wins over the file). The DaemonSet may mount a ConfigMap other than `node-agent`, and
+   `CONFIG_DIR` may change the config directory from the default `/etc/config`. Find the ConfigMap
+   mounted under that directory, then read its `config.json` key:
 
    ```bash
-   kubectl get configmap -n kubescape node-agent \
+   configmap=$(kubectl get daemonset -n kubescape node-agent -o json \
+     | jq -r '
+       .spec.template.spec as $pod
+       | (([$pod.containers[] | select(.name == "node-agent") | .env[]?
+            | select(.name == "CONFIG_DIR") | .value] | first) // "/etc/config") as $dir
+       | $pod.containers[] | select(.name == "node-agent") | .volumeMounts[]?
+       | select(.mountPath == $dir or (.mountPath | startswith($dir + "/")))
+       | .name as $mount
+       | $pod.volumes[]? | select(.name == $mount) | .configMap.name // empty' \
+     | head -n 1)
+   kubectl get configmap -n kubescape "$configmap" \
      -o jsonpath='{.data.config\.json}' | jq .
    ```
+
+   If `CONFIG_DIR` comes from `valueFrom`, resolve it first and compare its value with each
+   volume mount's `mountPath`. If the volume maps a key other than `config.json`, read that key or
+   inspect the mounted file directly instead.
 
 3. Assess profile identity before rolling out. List the profiles and their instance IDs for the
    workloads that use excluded JSON paths:
@@ -235,7 +263,8 @@ file.
    node while startup continues and another pod still logs `Started tracer`:
 
    ```bash
-   kubectl rollout status daemonset/node-agent -n kubescape
+   kubectl rollout status daemonset/node-agent -n kubescape --timeout=5m \
+     || echo "rollout did not complete within 5m; collecting pod logs anyway" >&2
    for pod in $(kubectl get pods -n kubescape -l app.kubernetes.io/name=node-agent -o name); do
      name=${pod#pod/}
      echo "== $name =="
@@ -271,9 +300,9 @@ file.
 ### Rollback
 
 To stop a variable from taking effect without downgrading, remove it from the DaemonSet/Helm values
-(or correct it) and restart the node-agent pods. Editing `config.json` alone is not enough while the
-variable remains set. For namespace scope with a live `namespaceFilterFile`, update the mounted
-file; the agent reloads it and logs `Namespace filter updated`.
+(or correct it) and restart the node-agent pods. Editing `config.json` alone is not enough while a
+non-empty variable remains set. For namespace scope with a live `namespaceFilterFile`, update the
+mounted file; the agent reloads it and logs `Namespace filter updated`.
 
 To return to the previous behavior, roll back the node-agent DaemonSet/Helm release:
 
