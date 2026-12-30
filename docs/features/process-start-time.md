@@ -193,11 +193,12 @@ the kernel. They include `GetProcessBootTimeNs(pid)` in their key:
   `(pid, startTimeNs)`. Nodes within one alert chain still link to each other
   when their start times are unknown. Each alert's identities are resolved once
   and reused for conflict detection, chain merging and external-parent lookup.
-- **Container init ownership** (`pkg/processtree/container/container_processtree.go`)
-  records the init process's boot-relative start time when the container is
-  registered and compares it with the creator's side map before accepting that
-  init's subtree, so a recycled init PID is not attributed to the previous
-  container.
+- **Container init and shim ownership**
+  (`pkg/processtree/container/container_processtree.go`) records the init and
+  shim processes' boot-relative start times when the container is registered
+  and compares known values with the creator's side map before accepting an
+  init subtree or shim fallback, so a recycled init or shim PID is not
+  attributed to the previous container.
 
 A zero start time means unknown. It never matches another incarnation: the tree
 and hash caches bypass lookup and storage for it, and the alert bulk map assigns
@@ -219,6 +220,10 @@ Limits that remain:
   the bulk under a different incarnation key, the existing bulk is flushed
   before the new alert is added, delivering the incarnations in separate
   bulks.
+- The container shim check rejects only a known, nonzero mismatch against the
+  creator's side map. Host shims in Kubernetes mode normally have no recorded
+  creator-side start time, so the unique-owner shim fallback remains
+  unprotected for them until the container-removal callback clears the entry.
 - Procfs-feeder synthetic exits resolve their container ID from the process tree
   so per-container cleanup receives them. A process outside every known
   container still produces an exit with an empty container ID. So does a process

@@ -22,6 +22,7 @@ const nsPerTick = uint64(10_000_000)
 
 type containerProcessTreeImpl struct {
 	containerIdToShimPid         map[string]uint32
+	containerIdToShimStartTimeNs map[string]uint64
 	containerIdToInitPid         map[string]uint32
 	containerIdToInitStartTimeNs map[string]uint64
 	mutex                        sync.RWMutex
@@ -30,6 +31,7 @@ type containerProcessTreeImpl struct {
 func NewContainerProcessTree() ContainerProcessTree {
 	return &containerProcessTreeImpl{
 		containerIdToShimPid:         make(map[string]uint32),
+		containerIdToShimStartTimeNs: make(map[string]uint64),
 		containerIdToInitPid:         make(map[string]uint32),
 		containerIdToInitStartTimeNs: make(map[string]uint64),
 	}
@@ -53,8 +55,13 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 		containerPID := notif.Container.ContainerPid()
 		if process, initStartTimeNs, err := c.getProcessFromProc(int(containerPID)); err == nil {
 			shimPID := process.PPID
+			shimStartTimeNs := uint64(0)
+			if _, startTimeNs, shimErr := c.getProcessFromProc(int(shimPID)); shimErr == nil {
+				shimStartTimeNs = startTimeNs
+			}
 			c.mutex.Lock()
 			c.containerIdToShimPid[containerID] = shimPID
+			c.containerIdToShimStartTimeNs[containerID] = shimStartTimeNs
 			c.containerIdToInitPid[containerID] = containerPID
 			c.containerIdToInitStartTimeNs[containerID] = initStartTimeNs
 			c.mutex.Unlock()
@@ -67,6 +74,7 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 	case containercollection.EventTypeRemoveContainer:
 		c.mutex.Lock()
 		delete(c.containerIdToShimPid, containerID)
+		delete(c.containerIdToShimStartTimeNs, containerID)
 		delete(c.containerIdToInitPid, containerID)
 		delete(c.containerIdToInitStartTimeNs, containerID)
 		c.mutex.Unlock()
@@ -151,6 +159,7 @@ func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *ma
 	type containerOwner struct {
 		id              string
 		shimPID         uint32
+		shimStartTimeNs uint64
 		initPID         uint32
 		initStartTimeNs uint64
 	}
@@ -161,6 +170,7 @@ func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *ma
 		owners = append(owners, containerOwner{
 			id:              containerID,
 			shimPID:         shimPID,
+			shimStartTimeNs: c.containerIdToShimStartTimeNs[containerID],
 			initPID:         c.containerIdToInitPid[containerID],
 			initStartTimeNs: c.containerIdToInitStartTimeNs[containerID],
 		})
@@ -198,6 +208,11 @@ func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *ma
 	for _, owner := range owners {
 		if utils.IsHost(owner.id) {
 			continue
+		}
+		if owner.shimStartTimeNs != 0 && processStartTimeNs != nil {
+			if known := processStartTimeNs(owner.shimPID); known != 0 && known != owner.shimStartTimeNs {
+				continue
+			}
 		}
 		shimNode, ok := fullTree.Load(owner.shimPID)
 		if !ok {
