@@ -50,6 +50,10 @@ func CollectNodeStatuses(ctx context.Context, client dynamic.Interface) (int, er
 	}
 	deleted := 0
 	err := eachPage(ctx, client.Resource(NodeStatusGVR), func(report *unstructured.Unstructured) bool {
+		// A report that is already being deleted needs no delete and is no progress.
+		if report.GetDeletionTimestamp() != nil {
+			return false
+		}
 		name, _, _ := unstructured.NestedString(report.Object, "spec", "nodeRef", "name")
 		uid, _, _ := unstructured.NestedString(report.Object, "spec", "nodeRef", "uid")
 		nodeUID := types.UID(uid)
@@ -167,14 +171,11 @@ func NewNodeStatusGC(config *rest.Config, namespace, nodeName string) (NodeStatu
 
 // Run blocks until ctx ends. Two leaders can overlap for a moment; deletes are idempotent.
 func (g NodeStatusGC) Run(ctx context.Context) {
-	// Without the Lease RBAC, client-go would log a failure every RetryPeriod on every node.
-	if _, err := g.Leases.Leases(g.Namespace).Get(ctx, NodeStatusGCLease, metav1.GetOptions{}); apierrors.IsForbidden(err) {
-		logger.L().Warning("node status cleanup disabled: no access to its Lease", helpers.Error(err))
-		return
-	}
 	electionCtx, stop := context.WithCancel(ctx)
 	defer stop()
+	// Without the Lease RBAC, client-go would log a failure every RetryPeriod on every node.
 	leases := &forbiddenLeases{LeasesGetter: g.Leases, stop: stop}
+	_, _ = leases.Leases(g.Namespace).Get(electionCtx, NodeStatusGCLease, metav1.GetOptions{})
 	for electionCtx.Err() == nil {
 		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 			Lock: &resourcelock.LeaseLock{
@@ -202,7 +203,7 @@ func (g NodeStatusGC) Run(ctx context.Context) {
 	}
 }
 
-// forbiddenLeases stops the election on a forbidden Lease write, so partial RBAC warns once instead of every retry.
+// forbiddenLeases stops the election on any forbidden Lease call, so partial RBAC warns once instead of every retry.
 type forbiddenLeases struct {
 	coordination.LeasesGetter
 	stop context.CancelFunc
@@ -210,23 +211,27 @@ type forbiddenLeases struct {
 }
 
 func (f *forbiddenLeases) Leases(namespace string) coordination.LeaseInterface {
-	return forbiddenLeaseWriter{LeaseInterface: f.LeasesGetter.Leases(namespace), owner: f}
+	return forbiddenLeaseClient{LeaseInterface: f.LeasesGetter.Leases(namespace), owner: f}
 }
 
-type forbiddenLeaseWriter struct {
+type forbiddenLeaseClient struct {
 	coordination.LeaseInterface
 	owner *forbiddenLeases
 }
 
-func (w forbiddenLeaseWriter) Create(ctx context.Context, lease *coordinationv1.Lease, options metav1.CreateOptions) (*coordinationv1.Lease, error) {
+func (w forbiddenLeaseClient) Get(ctx context.Context, name string, options metav1.GetOptions) (*coordinationv1.Lease, error) {
+	return w.check(w.LeaseInterface.Get(ctx, name, options))
+}
+
+func (w forbiddenLeaseClient) Create(ctx context.Context, lease *coordinationv1.Lease, options metav1.CreateOptions) (*coordinationv1.Lease, error) {
 	return w.check(w.LeaseInterface.Create(ctx, lease, options))
 }
 
-func (w forbiddenLeaseWriter) Update(ctx context.Context, lease *coordinationv1.Lease, options metav1.UpdateOptions) (*coordinationv1.Lease, error) {
+func (w forbiddenLeaseClient) Update(ctx context.Context, lease *coordinationv1.Lease, options metav1.UpdateOptions) (*coordinationv1.Lease, error) {
 	return w.check(w.LeaseInterface.Update(ctx, lease, options))
 }
 
-func (w forbiddenLeaseWriter) check(lease *coordinationv1.Lease, err error) (*coordinationv1.Lease, error) {
+func (w forbiddenLeaseClient) check(lease *coordinationv1.Lease, err error) (*coordinationv1.Lease, error) {
 	if apierrors.IsForbidden(err) && w.owner.err.CompareAndSwap(nil, &err) {
 		w.owner.stop()
 	}
