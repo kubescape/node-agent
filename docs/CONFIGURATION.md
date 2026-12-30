@@ -224,27 +224,112 @@ file.
 
 2. Read the live `config.json` and compare it with those variables (a non-empty environment
    variable wins over the file). The DaemonSet may mount a ConfigMap other than `node-agent`, and
-   `CONFIG_DIR` may change the config directory from the default `/etc/config`. Find the ConfigMap
-   mounted under that directory, then read its `config.json` key:
+   `CONFIG_DIR` may change the config directory from the default `/etc/config`. Resolve the
+   effective `CONFIG_DIR` as the container does (`envFrom` sources in order, then an explicit
+   `env` entry, with an unset or empty value falling back to `/etc/config`), then find the
+   ConfigMap volume that backs `$CONFIG_DIR/config.json`:
 
    ```bash
-   configmap=$(kubectl get daemonset -n kubescape node-agent -o json \
-     | jq -r '
-       .spec.template.spec as $pod
-       | (([$pod.containers[] | select(.name == "node-agent") | .env[]?
-            | select(.name == "CONFIG_DIR") | .value] | first) // "/etc/config") as $dir
-       | $pod.containers[] | select(.name == "node-agent") | .volumeMounts[]?
-       | select(.mountPath == $dir or (.mountPath | startswith($dir + "/")))
-       | .name as $mount
-       | $pod.volumes[]? | select(.name == $mount) | .configMap.name // empty' \
-     | head -n 1)
-   kubectl get configmap -n kubescape "$configmap" \
-     -o jsonpath='{.data.config\.json}' | jq .
+   ds=$(kubectl get daemonset -n kubescape node-agent -o json)
+
+   read_kube_env() { # kind name key
+     local kind=$1 name=$2 key=$3 value
+     case "$kind" in
+       configmap)
+         value=$(kubectl get configmap -n kubescape "$name" -o json \
+           | jq -r -e --arg key "$key" '.data[$key] // empty') || return 1
+         printf '%s' "$value"
+         ;;
+       secret)
+         value=$(kubectl get secret -n kubescape "$name" -o json \
+           | jq -r -e --arg key "$key" '.data[$key] // empty') || return 1
+         printf '%s' "$value" | base64 -d
+         ;;
+     esac
+   }
+
+   config_dir=""
+   while IFS='|' read -r kind name prefix; do
+     [ "$kind" = "-" ] && continue
+     if value=$(read_kube_env "$kind" "$name" "${prefix}CONFIG_DIR"); then
+       config_dir=$value
+     fi
+   done < <(jq -r '
+     .spec.template.spec.containers[] | select(.name == "node-agent")
+     | .envFrom[]? | select(.configMapRef or .secretRef)
+     | [if .configMapRef then "configmap" else "secret" end,
+        (.configMapRef.name // .secretRef.name),
+        (.prefix // "")] | join("|")' <<<"$ds")
+
+   env_kind=$(jq -r '
+     .spec.template.spec.containers[] | select(.name == "node-agent")
+     | [.env[]? | select(.name == "CONFIG_DIR")] | last
+     | if . == null then "-"
+       elif .valueFrom.configMapKeyRef then "configmap"
+       elif .valueFrom.secretKeyRef then "secret"
+       else "value" end' <<<"$ds")
+   case "$env_kind" in
+     configmap|secret)
+       IFS='|' read -r env_name env_key < <(jq -r '
+         .spec.template.spec.containers[] | select(.name == "node-agent")
+         | [.env[]? | select(.name == "CONFIG_DIR")] | last
+         | (.valueFrom.configMapKeyRef // .valueFrom.secretKeyRef)
+         | "\(.name)|\(.key)"' <<<"$ds")
+       if value=$(read_kube_env "$env_kind" "$env_name" "$env_key"); then
+         config_dir=$value
+       fi
+       ;;
+     value)
+       config_dir=$(jq -r '
+         .spec.template.spec.containers[] | select(.name == "node-agent")
+         | [.env[]? | select(.name == "CONFIG_DIR")] | last | .value // ""' <<<"$ds")
+       ;;
+   esac
+   config_dir=${config_dir:-/etc/config}
+
+   config_target=$(jq -r --arg dir "$config_dir" '
+     .spec.template.spec as $pod
+     | ($dir | if . == "/" then "/" else sub("/+$"; "") end) as $dir
+     | ($dir + "/config.json") as $configFile
+     | ($pod.volumes // []) as $volumes
+     | [
+         ($pod.containers[] | select(.name == "node-agent") | .volumeMounts[]?) as $m
+         | ($volumes[] | select(.name == $m.name) | .configMap) as $cm
+         | select($cm != null and (($m.subPathExpr // "") == ""))
+         | ($m.mountPath | if . == "/" then "/" else sub("/+$"; "") end) as $mount
+         | if (($m.subPath // "") != "") then
+             select($mount == $configFile)
+             | ($m.subPath | ltrimstr("/")) as $rel
+             | (if ($cm.items // [] | length) > 0
+                then ([$cm.items[]? | select(.path == $rel) | .key] | first)
+                elif ($rel | contains("/")) then null
+                else $rel end) as $key
+             | select($key != null)
+             | {configMap: $cm.name, key: $key, priority: ($mount | length)}
+           else
+             select($mount == "/" or ($configFile | startswith($mount + "/")))
+             | (if $mount == "/" then ($configFile | ltrimstr("/"))
+                else ($configFile | ltrimstr($mount + "/")) end) as $rel
+             | (if ($cm.items // [] | length) > 0
+                then ([$cm.items[]? | select(.path == $rel) | .key] | first)
+                elif $rel == "config.json" then "config.json"
+                else null end) as $key
+             | select($key != null)
+             | {configMap: $cm.name, key: $key, priority: ($mount | length)}
+           end
+       ]
+     | sort_by(.priority) | last
+     | if . == null then error("no ConfigMap volume mount contains " + $configFile)
+       else "\(.configMap)|\(.key)" end' <<<"$ds")
+   IFS='|' read -r configmap config_key <<<"$config_target"
+   kubectl get configmap -n kubescape "$configmap" -o json \
+     | jq -r --arg key "$config_key" '.data[$key] // empty' | jq .
    ```
 
-   If `CONFIG_DIR` comes from `valueFrom`, resolve it first and compare its value with each
-   volume mount's `mountPath`. If the volume maps a key other than `config.json`, read that key or
-   inspect the mounted file directly instead.
+   The mount selector matches a directory mount under `$CONFIG_DIR`, a parent-directory mount,
+   or a file mounted at `$CONFIG_DIR/config.json` with `subPath`, and reads the ConfigMap key
+   mapped to that path (not necessarily `config.json`). If it reports no match or the mount uses
+   `subPathExpr` or another dynamic mapping, inspect the pod spec and mounted file directly.
 
 3. Assess profile identity before rolling out. List the profiles and their instance IDs for the
    workloads that use excluded JSON paths:
