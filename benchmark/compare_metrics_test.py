@@ -52,6 +52,35 @@ class BenchmarkGateTests(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertIn("Avg CPU", message)
 
+    def test_sidecar_spike_fails_peak_pod_memory_gate(self):
+        for phase in (self.before, self.after):
+            self.events(phase, 60000)
+            rows = ["Time,Pod,Value"]
+            for scrape in range(4):
+                sidecar = 40 if phase == self.after and scrape == 3 else 10
+                rows.extend([
+                    f"{scrape},node-agent-a,100",
+                    f"{scrape},node-agent-a,{sidecar}",
+                    f"{scrape},node-agent-b,50",
+                ])
+            (phase / "memory_metrics.csv").write_text("\n".join(rows) + "\n")
+
+        status, report, error = self.gate()
+        self.assertEqual(status, 1)
+        self.assertIn("| Avg Memory (MiB) | 80.000 | 83.750 |", report)
+        self.assertIn("| Peak Memory (MiB) | 110.000 | 140.000 |", report)
+        self.assertIn("Peak Memory: +27.3%", error)
+
+    def test_memory_sample_without_scrape_time_fails_gate(self):
+        for phase in (self.before, self.after):
+            self.events(phase, 60000)
+        with (self.after / "memory_metrics.csv").open("a") as samples:
+            samples.write(",node-agent-example,1\n")
+
+        status, _, error = self.gate()
+        self.assertEqual(status, 1)
+        self.assertIn("Peak Memory: missing or invalid node-agent samples", error)
+
     def test_incomparable_workloads_never_get_a_resource_verdict(self):
         (self.after / "cpu_metrics.csv").write_text("Time,Pod,Value\n0,node-agent-example,2\n")
         for before, after in [(25000, 60000), (60000, 25000), (500, 500), (60000, None),

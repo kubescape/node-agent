@@ -209,8 +209,8 @@ class PrometheusMetricsCollector:
         logger.info(f"Starting metrics collection for the past {self.duration_minutes} minutes")
 
         memory_query = (
-            f'container_memory_working_set_bytes{{namespace="{self.config.namespace}",'
-            f'pod=~"{self.config.pod_regex}", container!="", container!="POD"}}'
+            f'sum by (pod) (container_memory_working_set_bytes{{namespace="{self.config.namespace}",'
+            f'pod=~"{self.config.pod_regex}", container!="", container!="POD"}})'
         )
         memory_results = self.query_prometheus_range(memory_query)
 
