@@ -2,6 +2,7 @@ package seccompmanager
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -15,12 +16,15 @@ import (
 
 const testProfilesDir = "/seccomp"
 
-func newTestManager(t *testing.T) *SeccompManager {
+func newTestManager(t *testing.T) (*SeccompManager, afero.Fs) {
 	t.Helper()
-	return &SeccompManager{
-		appFs:              afero.NewMemMapFs(),
-		seccompProfilesDir: testProfilesDir,
-	}
+	kubelet := t.TempDir()
+	t.Setenv("KUBELET_ROOT", kubelet)
+	s, err := NewSeccompManager()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	// Fixture paths such as /etc/x.json are relative to the temporary kubelet.
+	return s, afero.NewBasePathFs(afero.NewOsFs(), kubelet)
 }
 
 func seccompProfile(namespace, path string) *v1beta1.SeccompProfile {
@@ -55,7 +59,7 @@ func assertContent(t *testing.T, fs afero.Fs, path, want string) {
 func assertNotExist(t *testing.T, fs afero.Fs, path string) {
 	t.Helper()
 	_, err := fs.Stat(path)
-	assert.Truef(t, err != nil, "%s must not exist", path)
+	assert.ErrorIs(t, err, os.ErrNotExist, path)
 }
 
 func TestSeccompManager(t *testing.T) {
@@ -158,8 +162,8 @@ func TestSeccompManager(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := newTestManager(t)
-			writeFixture(t, s.appFs, platformProfile, platformContent)
+			s, fs := newTestManager(t)
+			writeFixture(t, fs, platformProfile, platformContent)
 			obj := seccompProfile(tt.namespace, tt.path)
 			wantContent, err := json.Marshal(obj.Spec.Containers[0].Spec)
 			require.NoError(t, err)
@@ -170,18 +174,18 @@ func TestSeccompManager(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				onDisk := filepath.Join(testProfilesDir, tt.wantFile)
-				assertContent(t, s.appFs, onDisk, string(wantContent))
+				assertContent(t, fs, onDisk, string(wantContent))
 				got, err := s.GetSeccompProfile(obj.Name, &tt.wantFile)
 				require.NoError(t, err)
 				assert.Equal(t, obj.Spec.Containers[0].Spec, got.Spec)
 			}
 			for _, p := range tt.mustNotExist {
-				assertNotExist(t, s.appFs, p)
+				assertNotExist(t, fs, p)
 			}
 			// the profile of another namespace is never touched
-			assertContent(t, s.appFs, platformProfile, platformContent)
+			assertContent(t, fs, platformProfile, platformContent)
 			// the profiles directory is still a directory and nothing else was written at its root
-			entries, err := afero.ReadDir(s.appFs, testProfilesDir)
+			entries, err := afero.ReadDir(fs, testProfilesDir)
 			require.NoError(t, err)
 			for _, e := range entries {
 				assert.Truef(t, e.IsDir(), "%s at the root of the profiles directory must be a namespace directory", e.Name())
@@ -190,9 +194,9 @@ func TestSeccompManager(t *testing.T) {
 			err = s.DeleteSeccompProfile(obj)
 			assert.NoError(t, err)
 			if tt.wantFile != "" {
-				assertNotExist(t, s.appFs, filepath.Join(testProfilesDir, tt.wantFile))
+				assertNotExist(t, fs, filepath.Join(testProfilesDir, tt.wantFile))
 			}
-			assertContent(t, s.appFs, platformProfile, platformContent)
+			assertContent(t, fs, platformProfile, platformContent)
 		})
 	}
 }
@@ -201,12 +205,12 @@ func TestSeccompManager_GetSeccompProfile_rejectsPathsOutsideProfilesDir(t *test
 	const content = `{"defaultAction":"SCMP_ACT_ALLOW"}`
 	for _, path := range []string{"../etc/x.json", "/etc/x.json", "sub/../../etc/x.json", "a/../b.json", ".", "sub/.."} {
 		t.Run(path, func(t *testing.T) {
-			s := newTestManager(t)
+			s, fs := newTestManager(t)
 			// files exist outside the directory, where an unchecked join would land,
 			// and where a cleaned ".." element would land
-			writeFixture(t, s.appFs, "/etc/x.json", content)
-			writeFixture(t, s.appFs, testProfilesDir+"/etc/x.json", content)
-			writeFixture(t, s.appFs, testProfilesDir+"/b.json", content)
+			writeFixture(t, fs, "/etc/x.json", content)
+			writeFixture(t, fs, testProfilesDir+"/etc/x.json", content)
+			writeFixture(t, fs, testProfilesDir+"/b.json", content)
 			p := path
 			_, err := s.GetSeccompProfile("x", &p)
 			assert.Error(t, err)
@@ -215,8 +219,8 @@ func TestSeccompManager_GetSeccompProfile_rejectsPathsOutsideProfilesDir(t *test
 }
 
 func TestSeccompManager_GetSeccompProfile_readsNestedPath(t *testing.T) {
-	s := newTestManager(t)
-	writeFixture(t, s.appFs, testProfilesDir+"/default/sub/x.json", `{"defaultAction":"SCMP_ACT_ALLOW"}`)
+	s, fs := newTestManager(t)
+	writeFixture(t, fs, testProfilesDir+"/default/sub/x.json", `{"defaultAction":"SCMP_ACT_ALLOW"}`)
 	p := "default/sub/x.json"
 	got, err := s.GetSeccompProfile("x", &p)
 	require.NoError(t, err)
@@ -224,23 +228,23 @@ func TestSeccompManager_GetSeccompProfile_readsNestedPath(t *testing.T) {
 }
 
 func TestSeccompManager_DeleteSeccompProfile_onlyRemovesFilesInsideNamespaceDir(t *testing.T) {
-	s := newTestManager(t)
-	writeFixture(t, s.appFs, "/etc/x.json", "keep")
-	writeFixture(t, s.appFs, testProfilesDir+"/platform/strict.json", "keep")
-	writeFixture(t, s.appFs, testProfilesDir+"/default/x.json", "remove")
+	s, fs := newTestManager(t)
+	writeFixture(t, fs, "/etc/x.json", "keep")
+	writeFixture(t, fs, testProfilesDir+"/platform/strict.json", "keep")
+	writeFixture(t, fs, testProfilesDir+"/default/x.json", "remove")
 	obj := seccompProfile("default", "default/x.json")
 	s.profilesPaths.Set(obj.GetUID(), mapset.NewSet(
-		"/etc/x.json", testProfilesDir+"/platform/strict.json", testProfilesDir+"/default/x.json"))
+		"/etc/x.json", "platform/strict.json", "default/x.json"))
 
 	err := s.DeleteSeccompProfile(obj)
 	assert.Error(t, err)
-	assertContent(t, s.appFs, "/etc/x.json", "keep")
-	assertContent(t, s.appFs, testProfilesDir+"/platform/strict.json", "keep")
-	assertNotExist(t, s.appFs, testProfilesDir+"/default/x.json")
+	assertContent(t, fs, "/etc/x.json", "keep")
+	assertContent(t, fs, testProfilesDir+"/platform/strict.json", "keep")
+	assertNotExist(t, fs, testProfilesDir+"/default/x.json")
 }
 
 func TestSeccompManager_DeleteSeccompProfile_untrackedObjectIsNoop(t *testing.T) {
-	s := newTestManager(t)
+	s, _ := newTestManager(t)
 	assert.NoError(t, s.DeleteSeccompProfile(seccompProfile("default", "default/x.json")))
 }
 
