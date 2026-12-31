@@ -53,6 +53,7 @@ func GetFileSize(path string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer file.Close()
 
 	// Get the file size.
 	fileInfo, err := file.Stat()
