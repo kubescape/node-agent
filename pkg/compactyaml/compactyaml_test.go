@@ -145,3 +145,18 @@ func TestMarshalRestrictedToJSONMarshalableInputs(t *testing.T) {
 	_, err = Marshal(make(chan int))
 	require.Error(t, err)
 }
+
+func TestMarshalPreservesBooleanLikeStrings(t *testing.T) {
+	obj := map[string]any{
+		"on": "off",
+		"args": []any{"y", "Y", "yes", "Yes", "YES", "on", "On", "ON",
+			"n", "N", "no", "No", "NO", "off", "Off", "OFF", true, false},
+		"execs": []any{map[string]any{"NO": "Yes", "args": []any{"ON", "n"}}},
+	}
+
+	out, err := Marshal(obj)
+	require.NoError(t, err)
+	var back map[string]any
+	require.NoError(t, sigsyaml.Unmarshal(out, &back))
+	require.Equal(t, obj, back, "compact YAML:\n%s", out)
+}
