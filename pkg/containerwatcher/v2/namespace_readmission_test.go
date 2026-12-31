@@ -610,9 +610,10 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 	t.Run("unbound_after_the_cache_kept_it", func(t *testing.T) {
 		f := setup(t)
 		f.bind()
-		f.unbind()
-		f.bindUnnoticed()
-		f.settle()
+		// Model a missed Added without putting the subscriber into repair mode.
+		// This test needs an ordinary unbind while unregisterContainer holds
+		// admissionMu. A repair must keep membership until admission is free.
+		f.cw.ruleManagedPods.Remove("default/web")
 		f.cw.bindingMu.Lock()
 		guard := f.cw.removeIfUnbound
 		f.cw.removeIfUnbound = func(id string, remove func()) bool {

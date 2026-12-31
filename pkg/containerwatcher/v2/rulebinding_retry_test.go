@@ -418,3 +418,45 @@ func TestRepairRemovalFinalGuard(t *testing.T) {
 	require.Empty(t, cw.deferredEOL)
 	require.Empty(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}))
 }
+
+func TestRepairRemovalAdmissionContention(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	const id = "default/web"
+	cw.ruleManagedPods.Add(id)
+	c := makeTestContainer("current", "default", "web", "app", 1)
+	cw.containerCollection.AddContainer(c)
+	cw.unregisterContainer(c)
+
+	event := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+	event.TryRemoveIfUnbound = func(remove func()) (bool, bool) {
+		if remove != nil {
+			remove()
+		}
+		return true, true
+	}
+	repair := rulebindingmanager.RuleBindingNotify{Reconcile: func(known []string) ([]rulebindingmanager.RuleBindingNotify, bool) {
+		return []rulebindingmanager.RuleBindingNotify{event}, true
+	}}
+
+	// An ordinary removal can hold admissionMu while waiting on the cache.
+	cw.admissionMu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- cw.reconcileBindings(&repair, nil) }()
+	select {
+	case ready := <-done:
+		cw.admissionMu.Unlock()
+		require.False(t, ready, "a busy admission lock must leave the repair pending")
+	case <-time.After(time.Second):
+		cw.admissionMu.Unlock()
+		<-done
+		t.Fatal("repair waited for the admission lock")
+	}
+	require.True(t, cw.ruleManagedPods.Contains(id))
+	require.Contains(t, cw.deferredEOL[id], c)
+	require.Same(t, c, cw.containerCollection.GetContainer("current"))
+
+	require.True(t, cw.reconcileBindings(&repair, nil))
+	require.False(t, cw.ruleManagedPods.Contains(id))
+	require.Empty(t, cw.deferredEOL)
+	require.Nil(t, cw.containerCollection.GetContainer("current"))
+}

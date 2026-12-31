@@ -360,10 +360,14 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 	cw.unregisterIfUnbound(container, nil)
 }
 
-// unregisterIfUnbound returns false if a repair must retry this EOL.
 func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) bool {
 	cw.admissionMu.Lock()
 	defer cw.admissionMu.Unlock()
+	return cw.unregisterIfUnboundLocked(container, removal)
+}
+
+// unregisterIfUnboundLocked requires admissionMu and returns false if a repair must retry this EOL.
+func (cw *ContainerWatcher) unregisterIfUnboundLocked(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) bool {
 	if current := cw.containerCollection.GetContainer(container.Runtime.ContainerID); current != container {
 		// Every caller gets here after the end of profiling. A namespace
 		// exclusion can remove the container first: keep the EOL for its return.

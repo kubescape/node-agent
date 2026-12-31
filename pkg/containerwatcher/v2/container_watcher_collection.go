@@ -290,6 +290,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	k8sPodID := utils.CreateK8sPodID(pod.GetNamespace(), pod.GetName())
 
 	var deferred map[*containercollection.Container]struct{}
+	unregister := cw.unregisterIfUnbound
 	switch notf.GetAction() {
 	case rulebindingmanager.Added:
 		// add to the list of pods that are being monitored because of rules
@@ -301,8 +302,18 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 			cw.bindingMu.Unlock()
 			return true
 		}
-		cw.ruleManagedPods.Remove(k8sPodID)
 		deferred = cw.deferredEOL[k8sPodID]
+		if notf.TryRemoveIfUnbound != nil && len(deferred) > 0 {
+			// An ordinary removal can hold admissionMu while waiting on the cache.
+			// Try before detaching any EOL so a retry sees the entire pod.
+			if !cw.admissionMu.TryLock() {
+				cw.bindingMu.Unlock()
+				return false
+			}
+			defer cw.admissionMu.Unlock()
+			unregister = cw.unregisterIfUnboundLocked
+		}
+		cw.ruleManagedPods.Remove(k8sPodID)
 		delete(cw.deferredEOL, k8sPodID)
 	}
 	cw.bindingMu.Unlock()
@@ -311,7 +322,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	// Process every sibling even on contention: the deferred set was detached.
 	ready := true
 	for container := range deferred {
-		if !cw.unregisterIfUnbound(container, notf) {
+		if !unregister(container, notf) {
 			ready = false
 		}
 	}
