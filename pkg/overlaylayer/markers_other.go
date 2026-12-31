@@ -1,6 +1,6 @@
 //go:build !linux
 
-package syftutil
+package overlaylayer
 
 // Overlay layer directories only exist on Linux nodes.
 

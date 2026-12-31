@@ -68,7 +68,7 @@ const hostScanTimeout = 16 * time.Minute
 //
 // It is deliberately the only entry point for host SBOM work, and the container
 // path never reaches it: ContainerCallback dispatches here and returns before
-// any of getMountedVolumes/getImageStatus/awaitAndSubmit, so the host never
+// any of MountedVolumes/ImageStatus/awaitAndSubmit, so the host never
 // touches image status, overlay mounts or shared container data.
 func (s *SbomManager) startHostSbomLifecycle(notif containercollection.PubSubEvent) {
 	if !s.cfg.HostMonitoringEnabled {

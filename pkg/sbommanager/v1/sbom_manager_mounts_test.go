@@ -11,6 +11,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/overlaylayer"
 	"github.com/kubescape/node-agent/pkg/sbommanager/v1/syftutil"
 	sbomscanner "github.com/kubescape/node-agent/pkg/sbomscanner/v1"
 	pb "github.com/kubescape/node-agent/pkg/sbomscanner/v1/proto"
@@ -19,13 +20,13 @@ import (
 	"google.golang.org/grpc"
 )
 
-func writeMountInfo(t *testing.T, hostRoot, options string) *SbomManager {
+func writeMountInfo(t *testing.T, hostRoot, options string) overlaylayer.Lookup {
 	t.Helper()
 	procDir := filepath.Join(hostRoot, "proc")
 	require.NoError(t, os.MkdirAll(filepath.Join(procDir, "123"), 0o755))
 	info := fmt.Sprintf("36 25 0:32 / / rw,relatime - overlay overlay %s\n", options)
 	require.NoError(t, os.WriteFile(filepath.Join(procDir, "123", "mountinfo"), []byte(info), 0o644))
-	return &SbomManager{appFs: afero.NewOsFs(), hostRoot: hostRoot, procDir: procDir}
+	return overlaylayer.Lookup{FS: afero.NewOsFs(), HostRoot: hostRoot, ProcDir: procDir}
 }
 
 // Exercise mount discovery through real Syft cataloging and the manager's
@@ -45,7 +46,7 @@ func TestGetMountedVolumesRelativeLayersScanLifecycle(t *testing.T) {
 				require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 			}
 			mountManager := writeMountInfo(t, hostRoot, "rw,lowerdir=12/fs:11/fs,upperdir="+snapshots+"/13/fs,workdir="+snapshots+"/13/work")
-			mounts, err := mountManager.getMountedVolumes("123")
+			mounts, _, err := mountManager.MountedVolumes("123")
 			require.NoError(t, err)
 			notif, imageStatus, imageTag, imageID := testNotifAndImageStatus()
 			imageStatus.Info = map[string]string{"info": `{"imageSpec":{"rootfs":{"type":"layers","diff_ids":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]},"architecture":"amd64","os":"linux"}}`}
@@ -87,8 +88,9 @@ func TestGetMountedVolumesK3sRelativeLayers(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(layer, "test.txt"), []byte("image layer"), 0o644))
 	}
 	s := writeMountInfo(t, hostRoot, "rw,lowerdir=9875/fs:9874/fs,upperdir="+snapshots+"/9876/fs,workdir="+snapshots+"/9876/work")
-	mounts, err := s.getMountedVolumes("123")
+	mounts, overlay, err := s.MountedVolumes("123")
 	require.NoError(t, err)
+	require.True(t, overlay)
 	_, imageStatus, imageTag, imageID := testNotifAndImageStatus()
 	imageStatus.Info = map[string]string{"info": `{"imageSpec":{"rootfs":{"type":"layers","diff_ids":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}}}`}
 	src, err := syftutil.NewSource(imageTag, imageID, imageID, imageStatus, mounts, 1024*1024)
@@ -120,7 +122,7 @@ func TestGetMountedVolumesIDMappedLowerdirs(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(hostRoot, overlay, container, "mapped", "0"), 0o700))
 	mapped := overlay + "/" + container + "/mapped/0/l/"
 	s := writeMountInfo(t, hostRoot, "rw,lowerdir="+mapped+"IO3EN2K3SMINVP34255XLIGC4Z:"+mapped+"ZZQGXSCTAH2CZLMEIDZB6PYOMI,upperdir="+overlay+"/"+container+"/diff,workdir="+overlay+"/"+container+"/work,uuid=off")
-	mounts, err := s.getMountedVolumes("123")
+	mounts, _, err := s.MountedVolumes("123")
 	require.NoError(t, err)
 	require.Equal(t, want, mounts)
 	for _, mount := range mounts {
@@ -146,66 +148,12 @@ func TestGetMountedVolumesNonOverlayKeepsProcRoot(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(procDir, "123", "mountinfo"), []byte(info), 0o644))
 	// Stand in for the magic link with a plain symlink to another directory.
 	require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(procDir, "123", "root")))
-	s := &SbomManager{appFs: afero.NewOsFs(), hostRoot: hostRoot, procDir: procDir}
+	s := overlaylayer.Lookup{FS: afero.NewOsFs(), HostRoot: hostRoot, ProcDir: procDir}
 
-	mounts, err := s.getMountedVolumes("123")
+	mounts, overlay, err := s.MountedVolumes("123")
 	require.NoError(t, err)
+	require.False(t, overlay)
 	require.Equal(t, []string{filepath.Join(procDir, "123", "root")}, mounts)
-}
-
-func TestResolveLayerLink(t *testing.T) {
-	hostRoot := t.TempDir()
-	overlay := filepath.Join(hostRoot, "var/lib/containers/storage/overlay")
-	diff := filepath.Join(overlay, "abc", "diff")
-	require.NoError(t, os.MkdirAll(diff, 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(overlay, "l"), 0o755))
-	link := func(name, target string) string {
-		p := filepath.Join(overlay, "l", name)
-		require.NoError(t, os.Symlink(target, p))
-		return p
-	}
-	s := &SbomManager{appFs: afero.NewOsFs(), hostRoot: hostRoot}
-
-	for name, tc := range map[string]struct{ in, want string }{
-		"relative link":      {link("REL", "../abc/diff"), diff},
-		"absolute host path": {link("ABS", "/var/lib/containers/storage/overlay/abc/diff"), diff},
-		"link to a link":     {link("CHAIN", "REL"), diff},
-		"plain directory":    {diff, diff},
-		"missing path":       {filepath.Join(overlay, "l", "GONE"), filepath.Join(overlay, "l", "GONE")},
-	} {
-		got, err := s.resolveLayerLink(tc.in)
-		require.NoError(t, err, name)
-		require.Equal(t, tc.want, got, name)
-	}
-
-	_, err := s.resolveLayerLink(link("ESCAPE", "../../../../../../../../../../etc"))
-	require.ErrorContains(t, err, "outside the host root")
-	link("LOOP1", "LOOP2")
-	_, err = s.resolveLayerLink(link("LOOP2", "LOOP1"))
-	require.ErrorContains(t, err, "too many links")
-
-	// A filesystem that cannot read links leaves the path alone.
-	mem := &SbomManager{appFs: afero.NewMemMapFs(), hostRoot: hostRoot}
-	got, err := mem.resolveLayerLink(filepath.Join(overlay, "l", "REL"))
-	require.NoError(t, err)
-	require.Equal(t, filepath.Join(overlay, "l", "REL"), got)
-}
-
-func TestUnmapIDMappedLowerdir(t *testing.T) {
-	for in, want := range map[string]string{
-		"/var/lib/containers/storage/overlay/abc/mapped/0/l/ZZQ":  "/var/lib/containers/storage/overlay/l/ZZQ",
-		"/var/lib/containers/storage/overlay/abc/mapped/12/l/ZZQ": "/var/lib/containers/storage/overlay/l/ZZQ",
-		"/custom/root/overlay/abc/mapped/1/l/XYZ":                 "/custom/root/overlay/l/XYZ",
-		// Unchanged: regular containers/storage and containerd lowerdirs.
-		"/var/lib/containers/storage/overlay/l/ZZQ":                                  "/var/lib/containers/storage/overlay/l/ZZQ",
-		"/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/12/fs": "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/12/fs",
-		"/var/lib/containers/storage/overlay/abc/mapped/x/l/ZZQ":                     "/var/lib/containers/storage/overlay/abc/mapped/x/l/ZZQ",
-		"/var/lib/containers/storage/overlay/abc/notmapped/0/l/ZZQ":                  "/var/lib/containers/storage/overlay/abc/notmapped/0/l/ZZQ",
-		"/var/lib/containers/storage/overlay/abc/mapped/0/def/diff":                  "/var/lib/containers/storage/overlay/abc/mapped/0/def/diff",
-		"/abc/mapped/0/l/ZZQ": "/abc/mapped/0/l/ZZQ",
-	} {
-		require.Equal(t, want, unmapIDMappedLowerdir(in), in)
-	}
 }
 
 func TestGetMountedVolumes(t *testing.T) {
@@ -221,17 +169,17 @@ func TestGetMountedVolumes(t *testing.T) {
 				"rw,lowerdir=" + snapshots + "/12/fs:11/fs,upperdir=" + snapshots + "/13/fs",
 			} {
 				s := writeMountInfo(t, t.TempDir(), options)
-				mounts, err := s.getMountedVolumes("123")
+				mounts, _, err := s.MountedVolumes("123")
 				require.NoError(t, err, options)
-				require.Equal(t, []string{filepath.Join(s.hostRoot, snapshots, "12/fs"), filepath.Join(s.hostRoot, snapshots, "11/fs")}, mounts)
+				require.Equal(t, []string{filepath.Join(s.HostRoot, snapshots, "12/fs"), filepath.Join(s.HostRoot, snapshots, "11/fs")}, mounts)
 			}
 		})
 	}
 	t.Run("absolute lowerdirs need no upperdir", func(t *testing.T) {
 		s := writeMountInfo(t, t.TempDir(), "ro,lowerdir=/custom/layer2:/custom/layer1")
-		mounts, err := s.getMountedVolumes("123")
+		mounts, _, err := s.MountedVolumes("123")
 		require.NoError(t, err)
-		require.Equal(t, []string{filepath.Join(s.hostRoot, "custom/layer2"), filepath.Join(s.hostRoot, "custom/layer1")}, mounts)
+		require.Equal(t, []string{filepath.Join(s.HostRoot, "custom/layer2"), filepath.Join(s.HostRoot, "custom/layer1")}, mounts)
 	})
 	for _, options := range []string{
 		"rw,lowerdir=12/fs:11/fs",
@@ -240,26 +188,26 @@ func TestGetMountedVolumes(t *testing.T) {
 	} {
 		t.Run(options, func(t *testing.T) {
 			s := writeMountInfo(t, t.TempDir(), options)
-			mounts, err := s.getMountedVolumes("123")
+			mounts, _, err := s.MountedVolumes("123")
 			require.ErrorContains(t, err, "relative lowerdir")
 			require.Nil(t, mounts, "do not guess a root when the mount provides no absolute snapshot path")
 		})
 	}
 	t.Run("missing lowerdir", func(t *testing.T) {
 		s := writeMountInfo(t, t.TempDir(), "rw,upperdir=/custom/snapshots/13/fs")
-		_, err := s.getMountedVolumes("123")
+		_, _, err := s.MountedVolumes("123")
 		require.ErrorContains(t, err, "failed to find lowerdir")
 	})
 	t.Run("non-overlay snapshotter", func(t *testing.T) {
 		s := writeMountInfo(t, t.TempDir(), "rw")
-		require.NoError(t, os.WriteFile(filepath.Join(s.procDir, "123", "mountinfo"), []byte("36 25 0:32 / / rw - btrfs /dev/sda rw\n"), 0o644))
-		mounts, err := s.getMountedVolumes("123")
+		require.NoError(t, os.WriteFile(filepath.Join(s.ProcDir, "123", "mountinfo"), []byte("36 25 0:32 / / rw - btrfs /dev/sda rw\n"), 0o644))
+		mounts, _, err := s.MountedVolumes("123")
 		require.NoError(t, err)
-		require.Equal(t, []string{filepath.Join(s.procDir, "123", "root")}, mounts)
+		require.Equal(t, []string{filepath.Join(s.ProcDir, "123", "root")}, mounts)
 	})
 	t.Run("missing mountinfo", func(t *testing.T) {
-		s := &SbomManager{appFs: afero.NewOsFs(), procDir: t.TempDir()}
-		_, err := s.getMountedVolumes("123")
+		s := overlaylayer.Lookup{FS: afero.NewOsFs(), ProcDir: t.TempDir()}
+		_, _, err := s.MountedVolumes("123")
 		require.ErrorContains(t, err, "failed to open /proc/123/mountinfo")
 	})
 }

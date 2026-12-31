@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -40,6 +39,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/objectcache"
+	"github.com/kubescape/node-agent/pkg/overlaylayer"
 	"github.com/kubescape/node-agent/pkg/sbommanager"
 	"github.com/kubescape/node-agent/pkg/sbommanager/v1/syftutil"
 	sbomscanner "github.com/kubescape/node-agent/pkg/sbomscanner/v1"
@@ -47,7 +47,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/kubescape/workerpool"
-	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/go-digest"
 	"github.com/spf13/afero"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -92,14 +91,12 @@ type pendingScan struct {
 }
 
 type SbomManager struct {
-	appFs              afero.Fs
+	layers             overlaylayer.Lookup
 	cfg                config.Config
 	ctx                context.Context
-	hostRoot           string
 	imageServiceClient runtime.ImageServiceClient
 	k8sObjectCache     objectcache.K8sObjectCache
 	pool               *workerpool.WorkerPool
-	procDir            string
 	processing         mapset.Set[string]
 	storageClient      storage.SbomClient
 	version            string
@@ -210,14 +207,12 @@ func CreateSbomManager(ctx context.Context, cfg config.Config, socketPath string
 	}
 
 	sm := &SbomManager{
-		appFs:              afero.NewOsFs(),
+		layers:             overlaylayer.Lookup{FS: afero.NewOsFs(), HostRoot: hostRoot, ProcDir: procDir},
 		cfg:                cfg,
 		ctx:                ctx,
-		hostRoot:           hostRoot,
 		imageServiceClient: runtime.NewImageServiceClient(conn),
 		k8sObjectCache:     k8sObjectCache,
 		pool:               workerpool.New(1),
-		procDir:            procDir,
 		processing:         mapset.NewSet[string](),
 		storageClient:      storageClient,
 		version:            packageVersion("github.com/anchore/syft"),
@@ -242,154 +237,6 @@ func CreateSbomManager(ctx context.Context, cfg config.Config, socketPath string
 		sm.startScannerReadinessWatcher()
 	}
 	return sm, nil
-}
-
-func (s *SbomManager) getImageStatus(imageID string) (*runtime.ImageStatusResponse, error) {
-	return s.imageServiceClient.ImageStatus(context.Background(), &runtime.ImageStatusRequest{
-		Image:   &runtime.ImageSpec{Image: imageID},
-		Verbose: true,
-	})
-}
-
-func (s *SbomManager) getMountedVolumes(pid string) ([]string, error) {
-	f, err := s.appFs.Open(filepath.Join(s.procDir, pid, "mountinfo"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to open /proc/%s/mountinfo: %w", pid, err)
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	mounts, err := mountinfo.GetMountsFromReader(f, func(info *mountinfo.Info) (skip, stop bool) {
-		if info.FSType == "overlay" {
-			return false, true
-		}
-		return true, false
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get mounts: %w", err)
-	}
-	if len(mounts) == 0 {
-		// No overlay mount found — container is using a non-overlay snapshotter (e.g. ZFS, btrfs).
-		// /proc/<pid>/root is a kernel-provided path that exposes the container's merged root
-		// filesystem on the host regardless of the underlying snapshotter.
-		return []string{filepath.Join(s.procDir, pid, "root")}, nil
-	}
-	var lowerdir, snapshotRoot string
-	for option := range strings.SplitSeq(mounts[0].VFSOptions, ",") {
-		key, value, _ := strings.Cut(option, "=")
-		switch key {
-		case "lowerdir":
-			lowerdir = value
-		case "upperdir", "workdir":
-			// Containerd shortens lowerdirs relative to its snapshots directory
-			// when mount options exceed a page. The upper/work directory stays
-			// absolute at <root>/snapshots/<id>/{fs,work}, including on k3s/RKE2.
-			if filepath.IsAbs(value) {
-				root := filepath.Dir(filepath.Dir(value))
-				if filepath.Base(root) == "snapshots" {
-					snapshotRoot = root
-				}
-			}
-		}
-	}
-	if lowerdir == "" {
-		return nil, fmt.Errorf("failed to find lowerdir in %s", mounts[0].VFSOptions)
-	}
-	var volumes []string
-	for volume := range strings.SplitSeq(lowerdir, ":") {
-		if !filepath.IsAbs(volume) {
-			if snapshotRoot == "" {
-				return nil, fmt.Errorf("failed to resolve relative lowerdir %q: no absolute snapshot upperdir or workdir in %s", volume, mounts[0].VFSOptions)
-			}
-			volume = filepath.Join(snapshotRoot, volume)
-		}
-		volume = unmapIDMappedLowerdir(volume)
-		volume, err = s.resolveLayerLink(filepath.Join(s.hostRoot, volume))
-		if err != nil {
-			return nil, err
-		}
-		volumes = append(volumes, volume)
-	}
-	return volumes, nil
-}
-
-// maxLayerLinkHops bounds how many symlinks resolveLayerLink follows.
-const maxLayerLinkHops = 8
-
-// resolveLayerLink resolves an overlay lowerdir that is a symlink, like the
-// <root>/l/<link> -> ../<id>/diff links containers/storage (CRI-O, Podman)
-// uses as lowerdirs, to the layer directory it points to. The layer is
-// walked for whiteout and opaque markers, and that walk does not follow a
-// symlinked root. Only the lowerdir itself is resolved, one link at a time:
-// a relative target is taken relative to the link, and an absolute target is
-// a host path, so it is put under hostRoot. Paths that are not symlinks, or
-// a filesystem that cannot read links, are returned unchanged.
-func (s *SbomManager) resolveLayerLink(volume string) (string, error) {
-	lstater, ok := s.appFs.(afero.Lstater)
-	if !ok {
-		return volume, nil
-	}
-	reader, ok := s.appFs.(afero.LinkReader)
-	if !ok {
-		return volume, nil
-	}
-	for range maxLayerLinkHops {
-		info, _, err := lstater.LstatIfPossible(volume)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			// A missing path is reported by the scanner with its own context.
-			return volume, nil
-		}
-		target, err := reader.ReadlinkIfPossible(volume)
-		if err != nil {
-			return "", fmt.Errorf("failed to read layer link %s: %w", volume, err)
-		}
-		if filepath.IsAbs(target) {
-			volume = filepath.Join(s.hostRoot, target)
-		} else {
-			volume = filepath.Join(filepath.Dir(volume), target)
-		}
-		if !isWithin(s.hostRoot, volume) {
-			return "", fmt.Errorf("layer link %s points outside the host root", volume)
-		}
-	}
-	return "", fmt.Errorf("too many links resolving layer %s", volume)
-}
-
-// isWithin reports whether path is root or below it.
-func isWithin(root, path string) bool {
-	if root == "" {
-		root = "/"
-	}
-	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// unmapIDMappedLowerdir returns the real layer path for a lowerdir that
-// containers/storage (CRI-O, Podman) rewrote to go through an idmapped mount.
-// For user-namespaced pods (hostUsers: false) it bind-mounts the overlay root
-// at <root>/<id>/mapped/<n> and uses <root>/<id>/mapped/<n>/l/<link> as the
-// lowerdir, then detaches that mount once the overlay is mounted, so the path
-// is empty on the host. The same layer is still reachable as <root>/l/<link>.
-// Other paths are returned unchanged.
-func unmapIDMappedLowerdir(volume string) string {
-	link := filepath.Base(volume)
-	linkDir := filepath.Dir(volume)
-	if filepath.Base(linkDir) != "l" {
-		return volume
-	}
-	n := filepath.Dir(linkDir)
-	if _, err := strconv.ParseUint(filepath.Base(n), 10, 32); err != nil {
-		return volume
-	}
-	mapped := filepath.Dir(n)
-	if filepath.Base(mapped) != "mapped" {
-		return volume
-	}
-	root := filepath.Dir(filepath.Dir(mapped))
-	if root == "/" || root == "." {
-		return volume
-	}
-	return filepath.Join(root, "l", link)
 }
 
 // ContainerCallback handles add/remove container-collection events. Host
@@ -429,7 +276,7 @@ func (s *SbomManager) ContainerCallback(notif containercollection.PubSubEvent) {
 	}
 	// get container mounts
 	pid := strconv.Itoa(int(notif.Container.ContainerPid()))
-	mounts, err := s.getMountedVolumes(pid)
+	mounts, _, err := s.layers.MountedVolumes(pid)
 	if err != nil {
 		logger.L().Ctx(s.ctx).Error("SbomManager - failed to get mounted volumes",
 			helpers.Error(err),
@@ -439,7 +286,7 @@ func (s *SbomManager) ContainerCallback(notif containercollection.PubSubEvent) {
 		return
 	}
 	// get image layers
-	imageStatus, err := s.getImageStatus(notif.Container.Runtime.ContainerImageName) // use original name to ask the CRI
+	imageStatus, err := overlaylayer.ImageStatus(context.Background(), s.imageServiceClient, notif.Container.Runtime.ContainerImageName) // use original name to ask the CRI
 	if err != nil {
 		logger.L().Ctx(s.ctx).Error("SbomManager - failed to get image layers",
 			helpers.Error(err),

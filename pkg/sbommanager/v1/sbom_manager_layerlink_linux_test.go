@@ -43,7 +43,7 @@ func TestGetMountedVolumesCRIOLinkedLayerWhiteouts(t *testing.T) {
 	}
 
 	s := writeMountInfo(t, hostRoot, "rw,lowerdir="+overlay+"/l/UPPERLINK:"+overlay+"/l/LOWERLINK,upperdir="+overlay+"/cccc/diff,workdir="+overlay+"/cccc/work")
-	mounts, err := s.getMountedVolumes("123")
+	mounts, _, err := s.MountedVolumes("123")
 	require.NoError(t, err)
 	require.Equal(t, []string{upper, lower}, mounts)
 

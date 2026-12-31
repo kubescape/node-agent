@@ -9,46 +9,13 @@ import (
 	"github.com/anchore/syft/syft"
 	"github.com/anchore/syft/syft/file"
 	"github.com/anchore/syft/syft/source"
+	"github.com/kubescape/node-agent/pkg/overlaylayer"
 	imagedigest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 	_ "modernc.org/sqlite" // required by syft's RPM cataloger, mirrors sbom_manager.go
 )
-
-func Test_layerMarkers_hides(t *testing.T) {
-	m := layerMarkers{
-		whiteouts: map[string]struct{}{
-			"/usr/local/lib/node_modules/npm": {},
-			"/etc/old.conf":                   {},
-		},
-		opaque: map[string]struct{}{
-			"/opt/app": {},
-		},
-	}
-	tests := []struct {
-		path string
-		want bool
-	}{
-		{"/usr/local/lib/node_modules/npm", true},
-		{"/usr/local/lib/node_modules/npm/package.json", true},
-		{"/usr/local/lib/node_modules/npm/node_modules/@npmcli/arborist/package.json", true},
-		{"usr/local/lib/node_modules/npm/package.json", true}, // relative spelling
-		{"/usr/local/lib/node_modules/npmx/package.json", false},
-		{"/usr/local/lib/node_modules/corepack/package.json", false},
-		{"/etc/old.conf", true},
-		{"/etc/old.conf.d/x", false},
-		{"/opt/app", false}, // an opaque directory itself stays
-		{"/opt/app/lib/x.jar", true},
-		{"/", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.path, func(t *testing.T) {
-			assert.Equal(t, tt.want, m.hides(tt.path))
-		})
-	}
-	assert.False(t, layerMarkers{}.hides("/usr/local/lib/node_modules/npm"))
-}
 
 // testDigests returns n distinct layer digests.
 func testDigests(n int) []imagedigest.Digest {
@@ -63,8 +30,8 @@ func testDigests(n int) []imagedigest.Digest {
 // overlay's lowerdir. The base layer installs two python packages and
 // /opt/app/old.txt; the top layer removes one package (whiteout) and replaces
 // /opt/app (opaque directory) with /opt/app/new.txt. The markers are returned
-// separately, the way scanLayerMarkers would read them from a real layer.
-func newRemovedFilesFixture(t *testing.T) ([]string, []layerMarkers) {
+// separately, the way overlaylayer.ScanMarkers would read them from a real layer.
+func newRemovedFilesFixture(t *testing.T) ([]string, []overlaylayer.Markers) {
 	t.Helper()
 	dir := t.TempDir()
 	top, base := filepath.Join(dir, "top"), filepath.Join(dir, "base")
@@ -74,10 +41,10 @@ func newRemovedFilesFixture(t *testing.T) ([]string, []layerMarkers) {
 	writeFile(t, filepath.Join(base, "opt/app/old.txt"), "old")
 	writeFile(t, filepath.Join(top, "opt/app/new.txt"), "new")
 
-	markers := []layerMarkers{
+	markers := []overlaylayer.Markers{
 		{
-			whiteouts: map[string]struct{}{"/usr/lib/python3/dist-packages/removed-pkg-1.0.dist-info": {}},
-			opaque:    map[string]struct{}{"/opt/app": {}},
+			Whiteouts: map[string]struct{}{"/usr/lib/python3/dist-packages/removed-pkg-1.0.dist-info": {}},
+			Opaque:    map[string]struct{}{"/opt/app": {}},
 		},
 		{},
 	}
@@ -222,8 +189,8 @@ func Test_NodeResolver_SkipsSymlinkRemovedByUpperLayer(t *testing.T) {
 	assert.Equal(t, "/usr/lib/real.txt", locations[0].RealPath)
 	assert.Equal(t, "/usr/bin/link", locations[0].AccessPath)
 
-	markers := []layerMarkers{
-		{whiteouts: map[string]struct{}{"/usr/bin/link": {}}},
+	markers := []overlaylayer.Markers{
+		{Whiteouts: map[string]struct{}{"/usr/bin/link": {}}},
 		{},
 	}
 	r, err := newNodeResolver(source.SquashedScope, testDigests(2), mounts, markers)
@@ -242,36 +209,6 @@ func Test_NodeResolver_SkipsSymlinkRemovedByUpperLayer(t *testing.T) {
 
 func Test_newNodeResolver_MarkersMustMatchMounts(t *testing.T) {
 	mounts, _ := newRemovedFilesFixture(t)
-	_, err := newNodeResolver(source.SquashedScope, testDigests(2), mounts, make([]layerMarkers, 1))
-	assert.Error(t, err)
-}
-
-func Test_scanLayerMarkers_UnreadableDirectoryIsAnError(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can read the directory anyway")
-	}
-	layer := t.TempDir()
-	locked := filepath.Join(layer, "usr/lib")
-	require.NoError(t, os.MkdirAll(locked, 0o755))
-	require.NoError(t, os.Chmod(locked, 0))
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-
-	_, err := scanLayerMarkers(layer)
-	assert.Error(t, err)
-}
-
-func Test_scanLayerMarkers_PlainDirectoryHasNone(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "usr/bin/app"), "bin")
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "opt/app"), 0o755))
-
-	m, err := scanLayerMarkers(dir)
-	require.NoError(t, err)
-	assert.Empty(t, m.whiteouts)
-	assert.Empty(t, m.opaque)
-}
-
-func Test_scanLayerMarkers_MissingLayerIsAnError(t *testing.T) {
-	_, err := scanLayerMarkers(filepath.Join(t.TempDir(), "missing"))
+	_, err := newNodeResolver(source.SquashedScope, testDigests(2), mounts, make([]overlaylayer.Markers, 1))
 	assert.Error(t, err)
 }

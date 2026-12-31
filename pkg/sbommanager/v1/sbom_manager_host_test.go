@@ -127,5 +127,5 @@ func Test_CreateSbomManager_HostFSPrefixMatchesHostRoot(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "/host", sm.hostFSPrefix, "hostFSPrefix must fall back to the same default as hostRoot")
-	assert.Equal(t, sm.hostRoot, sm.hostFSPrefix, "hostFSPrefix and hostRoot must always agree")
+	assert.Equal(t, sm.layers.HostRoot, sm.hostFSPrefix, "hostFSPrefix and hostRoot must always agree")
 }

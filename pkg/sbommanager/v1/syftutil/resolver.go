@@ -11,6 +11,7 @@ import (
 	"github.com/anchore/syft/syft/source"
 	"github.com/anchore/syft/syft/source/directorysource"
 	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/kubescape/node-agent/pkg/overlaylayer"
 	imagedigest "github.com/opencontainers/go-digest"
 )
 
@@ -23,7 +24,7 @@ type NodeResolver struct {
 	layers    []imagedigest.Digest
 	resolvers []file.Resolver
 	// markers[i] are the whiteouts and opaque directories of layer i.
-	markers []layerMarkers
+	markers []overlaylayer.Markers
 }
 
 var _ file.Resolver = (*NodeResolver)(nil)
@@ -32,9 +33,9 @@ var _ file.Resolver = (*NodeResolver)(nil)
 // layer first, digests in layers in the same order), reading each layer's
 // whiteouts and opaque directories first.
 func NewResolver(scope source.Scope, layers []imagedigest.Digest, mounts []string) (*NodeResolver, error) {
-	markers := make([]layerMarkers, len(mounts))
+	markers := make([]overlaylayer.Markers, len(mounts))
 	for i, path := range mounts {
-		m, err := scanLayerMarkers(path)
+		m, err := overlaylayer.ScanMarkers(path)
 		if err != nil {
 			return nil, fmt.Errorf("unable to read whiteouts of layer %s: %w", path, err)
 		}
@@ -45,9 +46,9 @@ func NewResolver(scope source.Scope, layers []imagedigest.Digest, mounts []strin
 
 // newNodeResolver builds the resolver from already-read markers, one entry
 // per mount. nil means no markers at all (every layer resolves as is).
-func newNodeResolver(scope source.Scope, layers []imagedigest.Digest, mounts []string, markers []layerMarkers) (*NodeResolver, error) {
+func newNodeResolver(scope source.Scope, layers []imagedigest.Digest, mounts []string, markers []overlaylayer.Markers) (*NodeResolver, error) {
 	if markers == nil {
-		markers = make([]layerMarkers, len(mounts))
+		markers = make([]overlaylayer.Markers, len(mounts))
 	} else if len(markers) != len(mounts) {
 		return nil, fmt.Errorf("got whiteouts for %d layers, but %d layer mounts", len(markers), len(mounts))
 	}
@@ -74,11 +75,11 @@ func newNodeResolver(scope source.Scope, layers []imagedigest.Digest, mounts []s
 // final filesystem: it is not a whiteout marker itself, and no layer above i
 // removed it.
 func (n NodeResolver) visible(i int, p string) bool {
-	if n.markers[i].isWhiteout(p) {
+	if n.markers[i].IsWhiteout(p) {
 		return false
 	}
 	for _, above := range n.markers[:i] {
-		if above.hides(p) {
+		if above.Hides(p) {
 			return false
 		}
 	}
