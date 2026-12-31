@@ -232,7 +232,9 @@ func (cw *ContainerWatcher) reconcileBindings(repair *rulebindingmanager.RuleBin
 	}
 	for i := range events {
 		n := &events[i]
-		cw.addRunningContainers(n)
+		if !cw.addRunningContainers(n) {
+			return false
+		}
 		if n.Action == rulebindingmanager.Added && !cw.cfg.IgnoreContainer(n.Pod.Namespace, n.Pod.Name, n.Pod.Labels) {
 			queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
 		}

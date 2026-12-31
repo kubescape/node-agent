@@ -259,12 +259,21 @@ func (cw *ContainerWatcher) initializeBindingsLocked(notf *rulebindingmanager.Ru
 	}
 }
 
-// addRunningContainers handles rule binding notifications
-func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) {
+// addRunningContainers returns false when a repair needs a fresh snapshot.
+func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) bool {
 	pod := notf.GetPod()
 	// Removal calls back into the watcher with the cache locked. Never
 	// acquire that lock while holding bindingMu.
-	stale := notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil && notf.StillBound()
+	var stale bool
+	if notf.TryRemoveIfUnbound != nil {
+		unbound, ready := notf.TryRemoveIfUnbound(nil)
+		if !ready {
+			return false
+		}
+		stale = !unbound
+	} else if notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil {
+		stale = notf.StillBound()
+	}
 
 	// Mark that we've received at least one rule binding notification
 	cw.bindingMu.Lock()
@@ -275,7 +284,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	if cw.cfg.NamespaceFilterFile == "" && cw.cfg.IgnoreContainer(pod.GetNamespace(), pod.GetName(), pod.GetLabels()) {
 		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher - skipping pod", helpers.String("namespace", pod.GetNamespace()), helpers.String("pod name", pod.GetName()))
-		return
+		return true
 	}
 
 	k8sPodID := utils.CreateK8sPodID(pod.GetNamespace(), pod.GetName())
@@ -290,7 +299,7 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 		// have committed while the corresponding Added is still in flight.
 		if stale {
 			cw.bindingMu.Unlock()
-			return
+			return true
 		}
 		cw.ruleManagedPods.Remove(k8sPodID)
 		deferred = cw.deferredEOL[k8sPodID]
@@ -299,9 +308,14 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	cw.bindingMu.Unlock()
 
 	// Removal can call back into the watcher. Never hold bindingMu here.
+	// Process every sibling even on contention: the deferred set was detached.
+	ready := true
 	for container := range deferred {
-		cw.unregisterIfUnbound(container, notf)
+		if !cw.unregisterIfUnbound(container, notf) {
+			ready = false
+		}
 	}
+	return ready
 }
 
 // GetHostAsContainer creates a synthetic container representing the host's mount namespace.

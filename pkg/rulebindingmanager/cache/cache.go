@@ -134,7 +134,17 @@ func (c *RBCache) reconcile(known []string) ([]rulebindingmanager.RuleBindingNot
 	for _, id := range removed {
 		ns, name := uniqueNameToName(id)
 		pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
-		events = append(events, c.prepareNotification(rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)))
+		event := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+		event.HasBinding = c.podToRBNames.Has
+		event.RemoveIfUnbound = c.removeIfUnbound
+		event.TryRemoveIfUnbound = func(remove func()) (bool, bool) {
+			if !c.mutex.TryLock() {
+				return false, false
+			}
+			defer c.mutex.Unlock()
+			return c.removeIfUnboundLocked(id, remove), true
+		}
+		events = append(events, event)
 	}
 	return events, true
 }
@@ -223,10 +233,16 @@ func (c *RBCache) processNotifications() {
 func (c *RBCache) removeIfUnbound(id string, remove func()) bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	return c.removeIfUnboundLocked(id, remove)
+}
+
+func (c *RBCache) removeIfUnboundLocked(id string, remove func()) bool {
 	if c.retainPodLocked(id) {
 		return false
 	}
-	remove()
+	if remove != nil {
+		remove()
+	}
 	return true
 }
 

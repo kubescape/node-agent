@@ -77,7 +77,17 @@ func TestNotificationLoss(t *testing.T) {
 				require.Equal(t, rulebindingmanager.Added, snapshot[0].Action)
 				require.Equal(t, "current", string(snapshot[0].Pod.UID))
 				require.Equal(t, rulebindingmanager.Removed, snapshot[1].Action)
-				require.False(t, snapshot[1].StillBound())
+				guard := snapshot[1].TryRemoveIfUnbound
+				require.NotNil(t, guard)
+				unbound, ready := guard(nil)
+				require.True(t, ready && unbound)
+				// Commit a rebind between the snapshot check and final removal.
+				pod := testPod("deleted", "new", "app")
+				pod.ResourceVersion = "3"
+				c.AddHandler(t.Context(), pod)
+				unbound, ready = guard(func() { t.Fatal("removed a rebound pod") })
+				require.True(t, ready)
+				require.False(t, unbound)
 				require.Equal(t, "deleted", snapshot[1].Pod.Name)
 				require.True(t, snapshot[0].HasBinding("default/web"))
 			case <-time.After(3 * time.Second):
