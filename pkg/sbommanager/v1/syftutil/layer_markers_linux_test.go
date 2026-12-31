@@ -44,14 +44,16 @@ func writeWhiteout(t *testing.T, path string) {
 	mknodChar(t, path, 0)
 }
 
-// markOpaque sets xattr name=y on directory dir, skipping the test when the
-// filesystem refuses it (the trusted namespace needs CAP_SYS_ADMIN, the user
-// namespace needs tmpfs 6.6+ or a disk filesystem).
+// markOpaque sets xattr name=y on dir. Only local runs may skip unsupported
+// attributes. In CI, failing to set the attribute is a test failure.
 func markOpaque(t *testing.T, dir, name string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	if err := unix.Setxattr(dir, name, []byte("y"), 0); err != nil {
 		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EPERM) {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("cannot set %s in CI: %v", name, err)
+			}
 			t.Skipf("%s not supported here: %v", name, err)
 		}
 		require.NoError(t, err)
