@@ -77,6 +77,37 @@ func TestAlertManagerExporterInvalidURL(t *testing.T) {
 	}
 }
 
+func TestAlertManagerExporterBoundsRequestTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	exporter := InitAlertManagerExporter(strings.TrimPrefix(server.URL, "http://"))
+	require.NotNil(t, exporter)
+	require.Equal(t, defaultTimeout, exporter.requestTimeout)
+	exporter.requestTimeout = 50 * time.Millisecond
+
+	sent := make(chan struct{})
+	go func() {
+		exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{
+			Path:      "/etc/passwd",
+			EventType: hostfimsensor.FimEventTypeChange,
+		}})
+		close(sent)
+	}()
+
+	select {
+	case <-sent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendFimAlerts did not return at the configured request timeout")
+	}
+}
+
 func TestAlertManagerTransportConfigErrorHidesPassword(t *testing.T) {
 	for _, url := range []string{"http://user:s3cret@alertmanager:port", "http://user:s3cret/x@alertmanager:9093", "http://user:s3cret@alertmanager:9093"} {
 		_, err := alertManagerTransportConfig(url)
