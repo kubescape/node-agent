@@ -202,6 +202,7 @@ func (cw *ContainerWatcher) startRunningContainers() {
 	}
 	var queue workqueue.TypedRateLimitingInterface[boundPod]
 	var resync <-chan time.Time
+	var repair *rulebindingmanager.RuleBindingNotify
 	if cw.cfg.EnableRuntimeDetection && !cw.cfg.IgnoreRuleBindings {
 		queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[boundPod]())
 		ctx, cancel := context.WithCancel(lifecycleCtx)
@@ -225,27 +226,30 @@ func (cw *ContainerWatcher) startRunningContainers() {
 			return
 		case <-resync:
 			cw.queueLostBindings(queue)
+			if repair == nil {
+				continue
+			}
 		case n, ok := <-*cw.ruleBindingPodNotify:
 			if !ok {
 				return
 			}
-			cw.addRunningContainers(&n)
-			if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
-				queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+			if n.Reconcile != nil {
+				repair = &n
+			} else {
+				cw.addRunningContainers(&n)
+				if queue != nil && n.Action == rulebindingmanager.Added && cw.missingRunningContainer(&n.Pod) {
+					queue.Add(boundPod{n.Pod.Namespace, n.Pod.Name, n.Pod.UID})
+				}
+				continue
 			}
+		}
+		if queue != nil && cw.reconcileBindings(repair, queue) {
+			repair = nil
 		}
 	}
 }
 
-// addRunningContainers handles rule binding notifications
-func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) {
-	pod := notf.GetPod()
-	// Removal calls back into the watcher with the cache locked. Never
-	// acquire that lock while holding bindingMu.
-	stale := notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil && notf.StillBound()
-
-	// Mark that we've received at least one rule binding notification
-	cw.bindingMu.Lock()
+func (cw *ContainerWatcher) initializeBindingsLocked(notf *rulebindingmanager.RuleBindingNotify) {
 	cw.ruleBindingsInitialized = true
 	if notf.RemoveIfUnbound != nil {
 		cw.removeIfUnbound = notf.RemoveIfUnbound
@@ -253,18 +257,40 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	if notf.HasBinding != nil {
 		cw.hasBinding = notf.HasBinding
 	}
+}
+
+// addRunningContainers returns false when a repair needs a fresh snapshot.
+func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBindingNotify) bool {
+	pod := notf.GetPod()
+	// Removal calls back into the watcher with the cache locked. Never
+	// acquire that lock while holding bindingMu.
+	var stale bool
+	if notf.TryRemoveIfUnbound != nil {
+		unbound, ready := notf.TryRemoveIfUnbound(nil)
+		if !ready {
+			return false
+		}
+		stale = !unbound
+	} else if notf.GetAction() == rulebindingmanager.Removed && notf.StillBound != nil {
+		stale = notf.StillBound()
+	}
+
+	// Mark that we've received at least one rule binding notification
+	cw.bindingMu.Lock()
+	cw.initializeBindingsLocked(notf)
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.
 	if cw.cfg.NamespaceFilterFile == "" && cw.cfg.IgnoreContainer(pod.GetNamespace(), pod.GetName(), pod.GetLabels()) {
 		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher - skipping pod", helpers.String("namespace", pod.GetNamespace()), helpers.String("pod name", pod.GetName()))
-		return
+		return true
 	}
 
 	k8sPodID := utils.CreateK8sPodID(pod.GetNamespace(), pod.GetName())
 
 	var deferred map[*containercollection.Container]struct{}
+	unregister := cw.unregisterIfUnbound
 	switch notf.GetAction() {
 	case rulebindingmanager.Added:
 		// add to the list of pods that are being monitored because of rules
@@ -274,18 +300,33 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 		// have committed while the corresponding Added is still in flight.
 		if stale {
 			cw.bindingMu.Unlock()
-			return
+			return true
+		}
+		deferred = cw.deferredEOL[k8sPodID]
+		if notf.TryRemoveIfUnbound != nil && len(deferred) > 0 {
+			// An ordinary removal can hold admissionMu while waiting on the cache.
+			// Try before detaching any EOL so a retry sees the entire pod.
+			if !cw.admissionMu.TryLock() {
+				cw.bindingMu.Unlock()
+				return false
+			}
+			defer cw.admissionMu.Unlock()
+			unregister = cw.unregisterIfUnboundLocked
 		}
 		cw.ruleManagedPods.Remove(k8sPodID)
-		deferred = cw.deferredEOL[k8sPodID]
 		delete(cw.deferredEOL, k8sPodID)
 	}
 	cw.bindingMu.Unlock()
 
 	// Removal can call back into the watcher. Never hold bindingMu here.
+	// Process every sibling even on contention: the deferred set was detached.
+	ready := true
 	for container := range deferred {
-		cw.unregisterIfUnbound(container, notf)
+		if !unregister(container, notf) {
+			ready = false
+		}
 	}
+	return ready
 }
 
 // GetHostAsContainer creates a synthetic container representing the host's mount namespace.

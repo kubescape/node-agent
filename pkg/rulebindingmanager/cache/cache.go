@@ -66,6 +66,7 @@ type RBCache struct {
 	mutex             sync.RWMutex
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
 	notificationQueue chan pendingNotification
+	notificationLost  bool // protected by mutex
 }
 
 func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, ruleCreator rulecreator.RuleCreator) *RBCache {
@@ -86,23 +87,129 @@ func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, rule
 	return c
 }
 
+func (c *RBCache) prepareNotification(event rulebindingmanager.RuleBindingNotify) rulebindingmanager.RuleBindingNotify {
+	// The watcher also needs this guard for an ordinary EOL
+	// while another pod's Added is still in the queue.
+	event.RemoveIfUnbound = c.removeIfUnbound
+	// Not under c.mutex, which can be held during an API call.
+	event.HasBinding = c.podToRBNames.Has
+	if event.Action == rulebindingmanager.Removed {
+		id := uniqueName(&event.Pod)
+		event.StillBound = func() bool {
+			c.mutex.Lock()
+			defer c.mutex.Unlock()
+			return c.retainPodLocked(id)
+		}
+	}
+	return event
+}
+
+// Rebuild from committed state, including pod UIDs no longer in the
+// watcher's finished-container history. Never wait for a selector LIST.
+func (c *RBCache) reconcile(known []string) ([]rulebindingmanager.RuleBindingNotify, bool) {
+	if !c.mutex.TryRLock() {
+		return nil, false
+	}
+	// Copy only identity and immutable label references under the lock.
+	// Build the larger notifications after releasing producers.
+	ids := c.podToRBNames.Keys()
+	states := make([]podState, len(ids))
+	for i, id := range ids {
+		states[i] = c.podToState.Get(id)
+	}
+	var removed []string
+	for _, id := range known {
+		if !c.podToRBNames.Has(id) {
+			removed = append(removed, id)
+		}
+	}
+	c.mutex.RUnlock()
+
+	events := make([]rulebindingmanager.RuleBindingNotify, 0, len(ids)+len(removed))
+	for i, id := range ids {
+		ns, name := uniqueNameToName(id)
+		pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: states[i].uid, Labels: stdmaps.Clone(states[i].labels)}}
+		events = append(events, c.prepareNotification(rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, pod)))
+	}
+	for _, id := range removed {
+		ns, name := uniqueNameToName(id)
+		pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		event := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+		event.HasBinding = c.podToRBNames.Has
+		event.RemoveIfUnbound = c.removeIfUnbound
+		event.TryRemoveIfUnbound = func(remove func()) (bool, bool) {
+			if !c.mutex.TryLock() {
+				return false, false
+			}
+			defer c.mutex.Unlock()
+			return c.removeIfUnboundLocked(id, remove), true
+		}
+		events = append(events, event)
+	}
+	return events, true
+}
+
 func (c *RBCache) processNotifications() {
-	for pn := range c.notificationQueue {
-		for _, n := range pn.notifiers {
-			for _, event := range pn.events {
-				// The watcher also needs this guard for an ordinary EOL
-				// while another pod's Added is still in the queue.
-				event.RemoveIfUnbound = c.removeIfUnbound
-				// Not under c.mutex, which can be held during an API call.
-				event.HasBinding = c.podToRBNames.Has
-				if event.Action == rulebindingmanager.Removed {
-					id := uniqueName(&event.Pod)
-					event.StillBound = func() bool {
-						c.mutex.Lock()
-						defer c.mutex.Unlock()
-						return c.retainPodLocked(id)
+	// Keep only one retry per subscriber, even if it stops reading entirely.
+	retry := make(map[*chan rulebindingmanager.RuleBindingNotify]uint64)
+	var dequeued uint64
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var backlog int
+	var affected []*chan rulebindingmanager.RuleBindingNotify
+	for {
+		var pn pendingNotification
+		select {
+		case <-ticker.C:
+			// Deliver the repair after all batches queued before the loss. Otherwise
+			// a stale Added could undo a recovered removal. Later writes don't
+			// extend this barrier, even under sustained traffic.
+			if affected == nil && c.mutex.TryLock() {
+				if c.notificationLost {
+					affected = c.notifiers
+					backlog = len(c.notificationQueue)
+					c.notificationLost = false
+				}
+				c.mutex.Unlock()
+			}
+			if backlog == 0 {
+				for _, n := range affected {
+					if _, pending := retry[n]; !pending {
+						retry[n] = 0
 					}
 				}
+				affected = nil
+			}
+			for n, after := range retry {
+				if backlog > 0 || dequeued < after {
+					continue
+				}
+				select {
+				case *n <- c.prepareNotification(rulebindingmanager.RuleBindingNotify{Reconcile: c.reconcile}):
+					delete(retry, n)
+				default:
+				}
+			}
+			continue
+		case batch, ok := <-c.notificationQueue:
+			if !ok {
+				return
+			}
+			pn = batch
+			dequeued++
+			if backlog > 0 {
+				backlog--
+			}
+		}
+		for _, n := range pn.notifiers {
+			// A pending snapshot covers all intervening commits. Don't spend
+			// another timeout per event on an already stalled subscriber.
+			if _, pending := retry[n]; pending {
+				continue
+			}
+		events:
+			for _, event := range pn.events {
+				event = c.prepareNotification(event)
 				select {
 				case *n <- event:
 				default:
@@ -111,7 +218,11 @@ func (c *RBCache) processNotifications() {
 					case *n <- event:
 						timer.Stop()
 					case <-timer.C:
+						// Skip this subscriber's already queued events before
+						// sending the snapshot. Later batches cannot delay it.
+						retry[n] = dequeued + uint64(len(c.notificationQueue))
 						logger.L().Error("RBCache - notifier is slow or blocked, dropping notification", helpers.Interface("event", event))
+						break events
 					}
 				}
 			}
@@ -122,10 +233,16 @@ func (c *RBCache) processNotifications() {
 func (c *RBCache) removeIfUnbound(id string, remove func()) bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	return c.removeIfUnboundLocked(id, remove)
+}
+
+func (c *RBCache) removeIfUnboundLocked(id string, remove func()) bool {
 	if c.retainPodLocked(id) {
 		return false
 	}
-	remove()
+	if remove != nil {
+		remove()
+	}
 	return true
 }
 
@@ -196,6 +313,12 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 func (c *RBCache) AddNotifier(n *chan rulebindingmanager.RuleBindingNotify) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	// HasBinding can be published by a refresh or repair before the first
+	// binding. SafeMap.Load checks for nil before taking its read lock.
+	// Allocate the backing map before exposing that callback.
+	if len(c.notifiers) == 0 {
+		c.podToRBNames.Copy(maps.StdMap[string, mapset.Set[string]]{})
+	}
 	c.notifiers = append(c.notifiers, n)
 }
 
@@ -226,15 +349,7 @@ func (c *RBCache) AddHandler(ctx context.Context, obj runtime.Object) {
 		rbs = c.addRuleBinding(ruleBinding)
 	}
 
-	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
-	}
+	c.enqueueLocked(rbs)
 }
 
 func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
@@ -262,15 +377,7 @@ func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
 		rbs = c.modifiedRuleBinding(ruleBinding)
 	}
 
-	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
-	}
+	c.enqueueLocked(rbs)
 }
 
 func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
@@ -296,15 +403,7 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 		rbs = c.deleteRuleBinding(uniqueName(un))
 	}
 
-	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
-	}
+	c.enqueueLocked(rbs)
 }
 
 func (c *RBCache) RefreshRuleBindingsRules() {
@@ -323,13 +422,19 @@ func (c *RBCache) RefreshRuleBindingsRules() {
 		logger.L().Info("RBCache - refreshed rule bindings rules", helpers.Int("ruleBindings", len(c.rbNameToRB.Keys())))
 	}
 
-	if len(c.notifiers) > 0 {
+	c.enqueueLocked([]rulebindingmanager.RuleBindingNotify{{}})
+}
+
+// enqueueLocked preserves commit order without waiting for the dispatcher.
+func (c *RBCache) enqueueLocked(rbs []rulebindingmanager.RuleBindingNotify) {
+	if len(c.notifiers) > 0 && len(rbs) > 0 {
 		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
 		copy(notifiers, c.notifiers)
 		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: []rulebindingmanager.RuleBindingNotify{{}}}:
+		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
 		default:
-			logger.L().Error("RBCache - notification queue full, dropping refresh notification")
+			c.notificationLost = true
+			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
 		}
 	}
 }

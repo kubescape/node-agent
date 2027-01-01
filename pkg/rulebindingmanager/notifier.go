@@ -12,11 +12,18 @@ const (
 )
 
 type RuleBindingNotify struct {
-	Pod    corev1.Pod
-	Action Actions
+	// Reconcile returns current bindings and removals for previously managed
+	// pods after notification loss. Retry later if evaluation holds the cache.
+	Reconcile func(known []string) ([]RuleBindingNotify, bool) `json:"-"`
+	Pod       corev1.Pod
+	Action    Actions
 	// StillBound checks a queued removal against the producer's latest
 	// decision. Synchronous producers can leave it nil.
 	StillBound func() bool `json:"-"`
+	// TryRemoveIfUnbound is scoped to one reconciled removal. A nil
+	// callback checks membership only. If ready is false, retry the
+	// snapshot without waiting for the cache.
+	TryRemoveIfUnbound func(remove func()) (unbound, ready bool) `json:"-"`
 	// RemoveIfUnbound serializes the final removal with binding changes.
 	// It returns false if the removal was deferred. The callback must
 	// not call back into the binding cache.
