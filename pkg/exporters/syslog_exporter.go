@@ -421,11 +421,31 @@ func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
 		message.Hostname, _ = os.Hostname()
 	}
 	message.Hostname = syslogPrintable(message.Hostname)
+	encodeInvalidParams(message)
 	payload, err := se.marshalRFC5424(message)
 	if err != nil {
 		return err
 	}
 	return se.writeRawBytes(payload, 0)
+}
+
+// encodeInvalidParams sends parameter values that are not valid UTF-8 as base64, and
+// marks each with a "<name>_encoding" parameter. RFC 5424 does not allow the raw bytes.
+func encodeInvalidParams(message *rfc5424.Message) {
+	for i := range message.StructuredData {
+		data := &message.StructuredData[i]
+		var markers []rfc5424.SDParam
+		for j := range data.Parameters {
+			param := &data.Parameters[j]
+			value, encoding := encodeSyslogValue(param.Value)
+			if encoding == "utf-8" {
+				continue
+			}
+			param.Value = value
+			markers = append(markers, rfc5424.SDParam{Name: param.Name + "_encoding", Value: encoding})
+		}
+		data.Parameters = append(data.Parameters, markers...)
+	}
 }
 
 // marshalRFC5424 frames message for the transport: a UDP datagram holds just the

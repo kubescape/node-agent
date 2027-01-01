@@ -951,3 +951,34 @@ func TestSyslogExporter_InvalidHostname(t *testing.T) {
 	require.NoError(t, got.UnmarshalBinary(receive()))
 	assert.Equal(t, "my_node", got.Hostname)
 }
+
+// The library also refuses a record with a parameter value that is not valid UTF-8.
+func TestSyslogExporter_InvalidUTF8Values(t *testing.T) {
+	address, receive := receiveSyslogRecords(t, "udp")
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(address)
+	require.NotNil(t, exporter)
+
+	description := "Symlink created over sensitive file: /etc/shadow -> /tmp/\xff\xfe"
+	exporter.SendRuleAlert(&types.GenericRuleFailure{
+		BaseRuntimeAlert: armotypes.BaseRuntimeAlert{AlertName: "Symlink créé"},
+		RuleAlert:        armotypes.RuleAlert{RuleDescription: description},
+		RuntimeProcessDetails: armotypes.ProcessTree{
+			ProcessTree: armotypes.Process{PID: 7, Comm: "\xff\xfe"},
+		},
+	})
+	var got rfc5424.Message
+	require.NoError(t, got.UnmarshalBinary(receive()))
+	require.Len(t, got.StructuredData, 1)
+	params := map[string]string{}
+	for _, p := range got.StructuredData[0].Parameters {
+		params[p.Name] = p.Value
+	}
+	assert.Equal(t, "//4=", params["comm"])
+	assert.Equal(t, "base64", params["comm_encoding"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(description)), params["error"])
+	assert.Equal(t, "base64", params["error_encoding"])
+	assert.Equal(t, "Symlink créé", params["rule"])
+	assert.NotContains(t, params, "rule_encoding")
+	assert.Equal(t, description, string(got.Message))
+}
