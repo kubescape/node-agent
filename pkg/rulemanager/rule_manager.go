@@ -328,6 +328,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 	var binding *podWorkloadBinding
 	namespace := enrichedEvent.Event.GetNamespace()
 	pod := enrichedEvent.Event.GetPod()
+	alertLabels := metricsmanager.AlertLabelsFromEvent(enrichedEvent.Event)
 
 	// Determine workload ID based on the context type
 	isK8sContext := enrichedEvent.SourceContext == nil || enrichedEvent.SourceContext.Context() == contextdetection.Kubernetes
@@ -363,7 +364,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 	}
 
 	if len(rules) == 0 {
-		rm.metrics.ReportAlertSuppressed("", "no_rules_for_pod")
+		rm.metrics.ReportAlertSuppressed("", "no_rules_for_pod", alertLabels)
 		return
 	}
 
@@ -395,7 +396,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			continue
 		}
 		if !profileExists && rule.ProfileDependency == armotypes.Required {
-			rm.metrics.ReportAlertSuppressed(rule.ID, "profile_incomplete")
+			rm.metrics.ReportAlertSuppressed(rule.ID, "profile_incomplete", alertLabels)
 			continue
 		}
 
@@ -416,7 +417,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 		}
 
 		if rule.SupportPolicy && rm.validateRulePolicy(rule, enrichedEvent.Event, enrichedEvent.ContainerID) {
-			rm.metrics.ReportAlertSuppressed(rule.ID, "policy")
+			rm.metrics.ReportAlertSuppressed(rule.ID, "policy", alertLabels)
 			continue
 		}
 
@@ -453,7 +454,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 
 		if err != nil {
 			logger.L().Ctx(errCtx).Error("RuleManager.ReportEnrichedEvent - failed to evaluate rule", helpers.Error(err), helpers.String("rule", rule.ID), helpers.String("eventType", string(eventType)))
-			rm.metrics.ReportAlertSuppressed(rule.ID, "eval_error")
+			rm.metrics.ReportAlertSuppressed(rule.ID, "eval_error", alertLabels)
 			continue
 		}
 
@@ -462,7 +463,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			if eventType == utils.HTTPEventType { // TODO: Manage state evaluation in a better way (this is abuse of the state map, we need a better way to pass payloads from rules.)
 				state = rm.evaluateHTTPPayloadState(rule.State, enrichedEvent)
 			}
-			rm.metrics.ReportRuleAlert(rule.ID)
+			rm.metrics.ReportRuleAlert(rule.ID, alertLabels)
 			message, uniqueID, err := rm.getUniqueIdAndMessage(enrichedEvent, rule)
 			if err != nil {
 				logger.L().Error("RuleManager - failed to get unique ID and message", helpers.Error(err))
@@ -470,7 +471,7 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			}
 
 			if shouldCooldown, _ := rm.ruleCooldown.ShouldCooldown(uniqueID, enrichedEvent.ContainerID, rule.ID); shouldCooldown {
-				rm.metrics.ReportAlertSuppressed(rule.ID, "cooldown")
+				rm.metrics.ReportAlertSuppressed(rule.ID, "cooldown", alertLabels)
 				continue
 			}
 

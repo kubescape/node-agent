@@ -31,15 +31,17 @@ import (
 // are fields the test changes; the manager reads them on each refresh.
 type managerEnv struct {
 	*env
-	mu       sync.Mutex
-	pods     []Pod
-	podsErr  error
-	up       bool
-	skips    map[uint64]bool
-	probes   atomic.Int64
-	statuses atomic.Int64
-	socket   string
-	m        *Manager
+	mu      sync.Mutex
+	pods    []Pod
+	podsErr error
+	up      bool
+	// anyPolicy is the gateway's policyWithoutHTTP.
+	anyPolicy bool
+	skips     map[uint64]bool
+	probes    atomic.Int64
+	statuses  atomic.Int64
+	socket    string
+	m         *Manager
 }
 
 func (e *managerEnv) Probe(context.Context) Health {
@@ -49,7 +51,8 @@ func (e *managerEnv) Probe(context.Context) Health {
 	if !e.up {
 		return Health{}
 	}
-	return Health{Envoy: true, Processor: true, CertsAnswered: true, CanDecrypt: true, DecryptValidUntil: time.Now().Add(time.Hour), RootFingerprint: "aa11"}
+	return Health{Envoy: true, Processor: true, CertsAnswered: true, CanDecrypt: true, DecryptValidUntil: time.Now().Add(time.Hour), RootFingerprint: "aa11",
+		PolicyWithoutHTTP: e.anyPolicy}
 }
 
 func (e *managerEnv) set(f func()) {
@@ -592,4 +595,34 @@ func TestManagerHandoffWithTheLimit(t *testing.T) {
 	stopRogue()
 	startGatewayPod(t, cgA, listenerA, healthA, "uid-a")
 	e.eventually("the redirect on A", func() bool { l, _ := cfgPortsNow(t, m); return l == a.Listener && read() == "18473" })
+}
+
+// A pod that only a policy without an http section selects is bound only while the gateway answers
+// policyWithoutHTTP: an older gateway would reset it, and a rollback unbinds it.
+func TestManagerBindsAPolicyWithoutHTTPOnlyWhenTheGatewayAccepts(t *testing.T) {
+	e := newManagerEnv(t)
+	_, podID := e.mkcgroup("pod")
+	_, id := e.mkcgroup("pod/ctr")
+	e.pods = []Pod{{UID: "u1", Namespace: "ns", Name: "observed", Prepared: "aa11", PodCgroup: podID, Containers: map[string]uint64{"ctr": id},
+		NetNS: "/proc/self/ns/net", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.5")},
+		Policies: []Policy{{Ref: PolicyRef{UID: "kernel-only", Generation: 1}, NoHTTP: true}}}}
+	bound := func() bool {
+		for _, s := range e.m.rec.States() {
+			if s.Pod.UID == "u1" && s.Decision.Bound {
+				return true
+			}
+		}
+		return false
+	}
+
+	e.start()
+	e.eventually("the gateway's root", func() bool { return e.m.GateStatus().RootFingerprint == "aa11" })
+	time.Sleep(200 * time.Millisecond) // several refreshes
+	if bound() {
+		t.Fatal("bound against a gateway without policyWithoutHTTP")
+	}
+	e.set(func() { e.anyPolicy = true })
+	e.eventually("the pod to be bound", bound)
+	e.set(func() { e.anyPolicy = false })
+	e.eventually("the pod to be unbound after a rollback", func() bool { return !bound() })
 }

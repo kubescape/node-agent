@@ -67,6 +67,12 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		os.Setenv("SYSLOG_PROTOCOL", protocol)
 	}
 
+	protocol, syslogHost, err := parseSyslogAddress(syslogHost, protocol)
+	if err != nil {
+		logger.L().Fatal("InitSyslogExporter - invalid syslog address", helpers.Error(err))
+		return nil
+	}
+
 	writer, err := syslog.Dial(protocol, syslogHost, syslog.LOG_ERR, "kubecop")
 	if err != nil {
 		logger.L().Fatal("InitSyslogExporter - failed to initialize syslog exporter", helpers.Error(err))
@@ -90,6 +96,20 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		writeTimeout:      defaultSyslogWriteTimeout,
 		reconnectCooldown: defaultSyslogReconnectCooldown,
 	}
+}
+
+// parseSyslogAddress splits an address into protocol and host. A tcp:// or
+// udp:// scheme wins over defaultProtocol.
+func parseSyslogAddress(address, defaultProtocol string) (string, string, error) {
+	scheme, host, found := strings.Cut(address, "://")
+	if !found {
+		return defaultProtocol, address, nil
+	}
+	protocol := strings.ToLower(scheme)
+	if protocol != "tcp" && protocol != "udp" {
+		return "", "", fmt.Errorf("unsupported scheme %q, want tcp or udp", scheme)
+	}
+	return protocol, strings.TrimSuffix(host, "/"), nil
 }
 
 // SendRuleAlert sends an alert to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
@@ -421,11 +441,31 @@ func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
 		message.Hostname, _ = os.Hostname()
 	}
 	message.Hostname = syslogPrintable(message.Hostname)
+	encodeInvalidParams(message)
 	payload, err := se.marshalRFC5424(message)
 	if err != nil {
 		return err
 	}
 	return se.writeRawBytes(payload, 0)
+}
+
+// encodeInvalidParams sends parameter values that are not valid UTF-8 as base64, and
+// marks each with a "<name>_encoding" parameter. RFC 5424 does not allow the raw bytes.
+func encodeInvalidParams(message *rfc5424.Message) {
+	for i := range message.StructuredData {
+		data := &message.StructuredData[i]
+		var markers []rfc5424.SDParam
+		for j := range data.Parameters {
+			param := &data.Parameters[j]
+			value, encoding := encodeSyslogValue(param.Value)
+			if encoding == "utf-8" {
+				continue
+			}
+			param.Value = value
+			markers = append(markers, rfc5424.SDParam{Name: param.Name + "_encoding", Value: encoding})
+		}
+		data.Parameters = append(data.Parameters, markers...)
+	}
 }
 
 // marshalRFC5424 frames message for the transport: a UDP datagram holds just the

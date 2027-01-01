@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
@@ -59,11 +60,29 @@ func BenchmarkReportEvent(b *testing.B) {
 func BenchmarkReportRuleAlert(b *testing.B) {
 	setupBenchmarkMeterProvider()
 	m := NewOTELMetricsManager("", "", false)
-	m.ReportRuleAlert("R1001") // warm cache
+	m.ReportRuleAlert("R1001", metricsmanager.AlertLabels{Namespace: "prod", Container: "web"}) // warm cache
 
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		m.ReportRuleAlert("R1001")
+		m.ReportRuleAlert("R1001", metricsmanager.AlertLabels{Namespace: "prod", Container: "web"})
+	}
+}
+
+// BenchmarkReportRuleAlertWithTargetLabels measures the opt-in cached path
+// when target_namespace and target_container labels are enabled.
+func BenchmarkReportRuleAlertWithTargetLabels(b *testing.B) {
+	setupBenchmarkMeterProvider()
+	m := NewOTELMetricsManager("", "", false, WithAlertMetricLabels([]string{
+		metricsmanager.AlertMetricLabelTargetNamespace,
+		metricsmanager.AlertMetricLabelTargetContainer,
+	}))
+	labels := metricsmanager.AlertLabels{Namespace: "prod", Container: "web"}
+	m.ReportRuleAlert("R1001", labels) // warm cache
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		m.ReportRuleAlert("R1001", labels)
 	}
 }

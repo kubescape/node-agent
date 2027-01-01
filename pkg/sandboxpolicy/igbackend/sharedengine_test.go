@@ -301,10 +301,22 @@ type fakeSharedNode struct {
 	preAcquire bool  // bindErr refuses before Acquire (IG's capacity check)
 	held       []fullruntime.SharedHeldLeak
 	heldErr    error
+	adoptions  []fullruntime.SharedAdoptionStatus
+	adoptErr   error
+	slots      uint64 // BindingSlots
 }
+
+func (n *fakeSharedNode) BindingSlots() uint64 { return n.slots }
 
 func (n *fakeSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
 	return n.held, n.heldErr
+}
+
+func (n *fakeSharedNode) AdoptionReport() ([]fullruntime.SharedAdoptionStatus, map[string]uint64, error) {
+	if n.adoptErr != nil {
+		return nil, nil, n.adoptErr
+	}
+	return n.adoptions, map[string]uint64{}, nil
 }
 
 func (n *fakeSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingConfig) (sharedSession, error) {

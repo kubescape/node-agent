@@ -159,6 +159,7 @@ correlation is an upgrade, not a dependency.
 | `hostMonitoringEnabled` | bool | `false` | Monitor the host's own namespace as a synthetic container |
 | `nestedContainersEnabled` | bool | `true` | Keep the events of containers started inside a monitored container (Docker-in-Docker), as events of that container. See [nested-containers.md](features/nested-containers.md) |
 | `prometheusExporterEnabled` | bool | `false` | Enable Prometheus metrics |
+| `alertMetricLabels` | []string | `[]` | Optional workload labels exported via dedicated breakdown counters `node_agent_alert_workload_total` and `node_agent_alert_suppressed_workload_total` while keeping existing `node_agent_alert_total` (`rule_id`) and `node_agent_alert_suppressed_total` (`rule_id`, `reason`) streams independent. Supported values: `target_namespace`, `target_container`. Disabled by default (`[]`, workload counters omitted); when enabled, workload streams remain bounded by the OTEL SDK per-instrument cardinality limit (default `2000`, configurable via `OTEL_GO_X_CARDINALITY_LIMIT`) and spill excess tuples to `otel_metric_overflow="true"` on the workload counters without affecting rule/reason attribution |
 | `fullPathTracingEnabled` | bool | `true` | Include full executable paths |
 | `openEventsBufferBytes` | int64 | `0` | Size of the open event ring buffer in bytes. 0 keeps the gadget default (256 KiB). Otherwise a power of two from one page to 2 GiB. See `docs/features/trace-open-ring-buffer.md` |
 | `enableEmbeddedSBOMs` | bool | `false` | Use embedded SBOMs from images |
@@ -436,7 +437,7 @@ The exporter collapses repeated slashes and resolves `.` and `..` in the prefix 
 }
 ```
 
-The address is `host:port` without a scheme. UDP is used, or the protocol in the `SYSLOG_PROTOCOL` environment variable (`udp` or `tcp`). If the address has a scheme or the host cannot be resolved, node-agent stops at the start.
+The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default. If the address has another scheme or the host cannot be resolved, node-agent stops at the start.
 
 #### Stdout Exporter
 
@@ -548,6 +549,12 @@ Batches alerts for efficient transmission:
 | `exporters::httpExporterConfig::bulkRetryMaxDelayMs` | int | `30000` | Max retry delay |
 
 See [ALERT_BULKING.md](ALERT_BULKING.md) for detailed documentation.
+
+### Sandbox policy exec binding slots
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sandboxPolicyExecBindingSlots` | int | `32` | Number of exec binding slots the shared exec engine loads per node, from 1 to 32. At most that many containers per node are exec-enforced; the next exec binding is refused (`ExecBindingCapacityExhausted`). Fewer slots lock less kernel memory: about 2 MiB plus 2.4 MiB per slot, about 78 MiB at 32, whatever the number of bound containers. Each slot has a TASK share of 512 processes and threads. A value outside 1 to 32, a fraction, a boolean or a string that is not plain decimal (`010`, `0x10`) fails the configuration load; it is never clamped or read in another base. Read at engine start: a change needs an agent restart. See [sandbox-policy.md](features/sandbox-policy.md). |
 
 ### Sandbox policy exec binding hold
 

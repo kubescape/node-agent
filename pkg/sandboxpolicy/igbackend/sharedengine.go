@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
@@ -188,6 +189,12 @@ type sharedNode interface {
 	// HeldLeaks lists the exec accounts with a suspected leak or unreaped
 	// processes, those of gone containers included.
 	HeldLeaks() ([]fullruntime.SharedHeldLeak, error)
+	// AdoptionReport lists the slots with a refused root-task adoption, those
+	// of gone containers included (named in a capacity refusal).
+	AdoptionReport() ([]fullruntime.SharedAdoptionStatus, map[string]uint64, error)
+	// BindingSlots is the binding count the node loaded
+	// (sandboxPolicyExecBindingSlots); 0 when unknown.
+	BindingSlots() uint64
 }
 
 type sharedSession interface {
@@ -289,6 +296,13 @@ type SharedEngine struct {
 	now               func() time.Time
 	unboundReported   time.Time
 	unboundSuppressed uint64
+	// capacityReported: the last capacity refusal log line (reportCapacity),
+	// under mu.
+	capacityReported time.Time
+	// collecting: a capacity refusal's holder reads are still running
+	// (collectHolders); collections counts the collections started.
+	collecting  atomic.Bool
+	collections atomic.Uint64
 }
 
 type retiredScope struct{ cgroup, scope uint64 }
@@ -553,7 +567,8 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 		// Only a refusal without a session: a retained session with an
 		// error is a cleanup fault and keeps its own reason (CleanupPending).
 		if errors.Is(err, fullruntime.ErrSharedBindingCapacity) {
-			err = errors.Join(err, &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: sandboxpolicy.ExecBindingCapacityExhausted, Detail: execCapacityDetail})
+			detail := e.capacityHolders(ctx, node, config.Binding.Namespace)
+			err = errors.Join(err, &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: sandboxpolicy.ExecBindingCapacityExhausted, Detail: detail + "; " + execCapacityDetail})
 		}
 		return nil, errors.Join(err, errNilSession(err))
 	}
@@ -566,10 +581,277 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	return i, err
 }
 
-// execCapacityDetail is the message of ExecBindingCapacityExhausted.
-const execCapacityDetail = "the node's exec binding limit is reached (slots bound, being bound, or still reserved); " +
-	"the container runs without exec enforcement; each refresh retries the binding, which can bind once a slot is recycled; " +
+// execCapacityDetail ends the message of ExecBindingCapacityExhausted, after
+// the slot holders (capacityHolders).
+const execCapacityDetail = "the container runs without exec enforcement; each refresh retries the binding, which binds once a slot is recycled; " +
 	"a refused adoption frees its slot once its route is released (under Strict, once its container's cgroup is empty)"
+
+// sharedCapacityNames caps the holders named in a capacity refusal;
+// sharedCapacityReportInterval rate-limits its full log line.
+const (
+	sharedCapacityNames          = 8
+	sharedCapacityReportInterval = time.Minute
+)
+
+// slotHolders counts the holders of the node's exec binding slots at a
+// capacity refusal (SUB-10935). Only certain holders shrink the IG-only
+// remainder: a bound session (live, or removed with cleanup pending) and a
+// refused adoption IG reports with no live binding. A binding still being
+// bound may or may not hold a slot yet, so with any the remainder is a lower
+// bound. limit is the node's loaded BindingSlots; 0: unknown, and so is the
+// remainder.
+type slotHolders struct {
+	here, other, removing, pending, adoptions int
+	unknown                                   int // sessions whose slot was not read: node not live, or Inspect busy
+	adoptionsKnown                            bool
+	limit                                     uint64
+	names                                     []string // this namespace's holders, at most sharedCapacityNames
+	more                                      int      // this namespace's holders not named
+}
+
+// counts is the first part of the refusal message: it fits the status
+// condition bound (api.MaxStatusDiagnosticLength) whatever the counts.
+func (h slotHolders) counts() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "exec slots at the refusal: %d bound in this namespace, %d bound in other namespaces", h.here, h.other)
+	if h.removing > 0 {
+		fmt.Fprintf(&b, ", %d removed with cleanup pending", h.removing)
+	}
+	if h.pending > 0 {
+		fmt.Fprintf(&b, ", %d being bound (may hold a slot)", h.pending)
+	}
+	if h.unknown > 0 {
+		fmt.Fprintf(&b, ", %d bound with slot unknown (may hold a slot)", h.unknown)
+	}
+	if !h.adoptionsKnown {
+		b.WriteString(", refused adoptions unknown (IG adoption report not read)")
+	} else if h.adoptions > 0 {
+		fmt.Fprintf(&b, ", %d refused adoption(s) with no live binding", h.adoptions)
+	}
+	if h.limit == 0 {
+		b.WriteString(", the rest unknown (binding limit unknown)")
+		return b.String()
+	}
+	// pending entries are subtracted too: the remainder is then a lower bound.
+	accounted := uint64(h.here + h.other + h.removing + h.adoptions + h.pending + h.unknown)
+	rest, bound := uint64(0), ""
+	if accounted < h.limit {
+		rest = h.limit - accounted
+	}
+	if h.pending > 0 || h.unknown > 0 {
+		bound = "at least "
+	}
+	fmt.Fprintf(&b, ", %s%d of %d held by IG with no live node-agent binding (removed route retained or recycling", bound, rest, h.limit)
+	if !h.adoptionsKnown {
+		b.WriteString(", or refused adoption")
+	}
+	b.WriteString(")")
+	return b.String()
+}
+
+func (h slotHolders) String() string {
+	s := h.counts()
+	if len(h.names) > 0 {
+		s += "; held in this namespace: " + strings.Join(h.names, ", ")
+		if h.more > 0 {
+			s += fmt.Sprintf(" (+%d more)", h.more)
+		}
+	}
+	return s
+}
+
+// capacityHolders names who holds the node's exec binding slots when IG
+// refused a binding of a container in namespace at its capacity. The status
+// lives in the policy's namespace, so only holders of that namespace are
+// named; the others are counted. The full list (namespace/pod/container and
+// state only) goes to a log line, once per sharedCapacityReportInterval. A
+// snapshot taken just after the refusal: a slot freed and taken in between
+// moves between counts, but no holder is invented. It never waits on another
+// session past ctx or sharedCapacityInspectBound (collectHolders): a session
+// not inspected in time may hold a slot.
+func (e *SharedEngine) capacityHolders(ctx context.Context, node sharedNode, namespace string) string {
+	e.mu.Lock()
+	held := make([]*sharedInstance, 0, len(e.instances))
+	for i := range e.instances {
+		held = append(held, i)
+	}
+	pending := map[uint64]sandboxpolicy.Binding{}
+	for cgroup, i := range e.cgroups {
+		if _, ok := e.instances[i]; !ok {
+			pending[cgroup] = i.binding // reserved or in Bind: no session yet
+		}
+	}
+	e.mu.Unlock()
+	h := slotHolders{adoptionsKnown: true, limit: node.BindingSlots()} // the loaded count, not the object's maximum
+	sort.Slice(held, func(a, b int) bool { return bindingDisplayName(held[a].binding) < bindingDisplayName(held[b].binding) })
+	statuses, adoption, busy := e.collectHolders(ctx, node, held)
+	sort.Slice(held, func(a, b int) bool { return bindingDisplayName(held[a].binding) < bindingDisplayName(held[b].binding) })
+	var all []string
+	heldCgroups := make(map[uint64]bool, len(held))
+	heldSlots := make(map[uint32]bool, len(held))
+	for k, i := range held {
+		heldCgroups[i.binding.CgroupID] = true
+		if statuses[k] == nil {
+			h.unknown++
+			all = append(all, bindingDisplayName(i.binding)+" slot unknown (inspection busy, may hold a slot)")
+			continue
+		}
+		// A session holds a slot only while IG reports its route slot
+		// reserved: IG reserves it while it prepares the binding, and frees it
+		// when it releases a refused adoption or removes the binding. A node
+		// that is not live reports no slot (ErrSharedNativeUnavailable), so
+		// the session may hold one.
+		status := *statuses[k]
+		switch {
+		case !status.RouteReserved && errors.Is(status.Fault, fullruntime.ErrSharedNativeUnavailable):
+			h.unknown++
+			all = append(all, bindingDisplayName(i.binding)+" slot unknown (node not live, may hold a slot)")
+			continue
+		case !status.RouteReserved:
+			all = append(all, bindingDisplayName(i.binding)+" released, holds no route slot")
+			continue
+		}
+		heldSlots[status.RouteSlot] = true
+		state := "bound"
+		if status.Removed {
+			state = "removed, cleanup pending"
+		}
+		all = append(all, bindingDisplayName(i.binding)+" "+state)
+		switch {
+		case state != "bound":
+			h.removing++
+		case i.binding.Namespace == namespace:
+			h.here++
+		default:
+			h.other++
+		}
+		if i.binding.Namespace != namespace {
+			continue
+		}
+		if len(h.names) == sharedCapacityNames {
+			h.more++
+			continue
+		}
+		name := i.binding.PodName + "/" + i.binding.ContainerName
+		if state != "bound" {
+			name += " (" + state + ")"
+		}
+		h.names = append(h.names, name)
+	}
+	var adoptions []fullruntime.SharedAdoptionStatus
+	err := errCapacityInspectBusy
+	if adoption != nil {
+		adoptions, err = adoption.slots, adoption.err
+	}
+	if busy {
+		all = append(all, "another holder collection is still running")
+	}
+	if err != nil {
+		h.adoptionsKnown = false
+		all = append(all, "refused adoptions unknown: "+err.Error())
+	}
+	for _, a := range adoptions {
+		// A MigratedAfterRelease report is history: IG keeps it until node
+		// teardown, but its slot is recycled and may be reused. A report on a
+		// slot a live binding holds now (reused after the release, before IG
+		// cleared the report) or already counted is that slot's once.
+		if err != nil || heldCgroups[a.Cgroup] || a.Reason == fullruntime.MigratedAfterRelease || heldSlots[a.Slot] {
+			continue
+		}
+		heldSlots[a.Slot] = true
+		delete(pending, a.Cgroup) // IG holds its scope: certain
+		h.adoptions++
+		all = append(all, fmt.Sprintf("slot %d refused adoption, no live binding", a.Slot))
+	}
+	h.pending += len(pending)
+	for _, b := range pending {
+		all = append(all, bindingDisplayName(b)+" being bound (may hold a slot)")
+	}
+	e.reportCapacity(h.counts() + "; holders: " + strings.Join(all, "; "))
+	return h.String()
+}
+
+// sharedCapacityInspectBound bounds the wait of a capacity refusal on the
+// holder reads; sharedCapacityInspectMargin is kept of the caller's deadline.
+const (
+	sharedCapacityInspectBound  = 200 * time.Millisecond
+	sharedCapacityInspectMargin = 50 * time.Millisecond
+)
+
+// errCapacityInspectBusy: the adoption report was not read in time.
+var errCapacityInspectBusy = errors.New("inspection busy")
+
+type capacityAdoptions struct {
+	slots []fullruntime.SharedAdoptionStatus
+	err   error
+}
+
+// collectHolders reads each held session's Inspect and the node's adoption
+// report, each in its own goroutine, and waits at most
+// sharedCapacityInspectBound (less near ctx's deadline): Inspect takes the
+// session lock that a publish holds under another caller's context. A read
+// not done in time is nil (unknown). At most one collection runs per engine
+// (e.collecting): while one is still blocked, busy is true and nothing is
+// read. The goroutines end when their IG call returns; the last one clears
+// e.collecting.
+func (e *SharedEngine) collectHolders(ctx context.Context, node sharedNode, held []*sharedInstance) (statuses []*fullruntime.SharedBindingStatus, adoption *capacityAdoptions, busy bool) {
+	statuses = make([]*fullruntime.SharedBindingStatus, len(held))
+	if !e.collecting.CompareAndSwap(false, true) {
+		return statuses, nil, true
+	}
+	e.collections.Add(1)
+	results := make([]atomic.Pointer[fullruntime.SharedBindingStatus], len(held))
+	var adopted atomic.Pointer[capacityAdoptions]
+	var wg sync.WaitGroup
+	wg.Add(len(held) + 1)
+	for k, i := range held {
+		go func() {
+			defer wg.Done()
+			status := i.session.Inspect()
+			results[k].Store(&status)
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		slots, _, err := node.AdoptionReport()
+		adopted.Store(&capacityAdoptions{slots: slots, err: err})
+	}()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		e.collecting.Store(false)
+		close(done)
+	}()
+	bound := sharedCapacityInspectBound
+	if deadline, ok := ctx.Deadline(); ok {
+		bound = min(bound, max(0, time.Until(deadline)-sharedCapacityInspectMargin))
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	for k := range results {
+		statuses[k] = results[k].Load()
+	}
+	return statuses, adopted.Load(), false
+}
+
+// reportCapacity logs a capacity refusal's full holder list, at most once
+// per sharedCapacityReportInterval.
+func (e *SharedEngine) reportCapacity(line string) {
+	now := e.now()
+	e.mu.Lock()
+	if !e.capacityReported.IsZero() && now.Sub(e.capacityReported) < sharedCapacityReportInterval {
+		e.mu.Unlock()
+		return
+	}
+	e.capacityReported = now
+	e.mu.Unlock()
+	e.report(fmt.Errorf("exec binding refused at the node's binding limit: %s", line))
+}
 
 // sharedPublishInput runs the publication checks that need no binding
 // session: a valid kernel program, and a plan the shared engine can bind
@@ -969,8 +1251,15 @@ func (i *sharedInstance) Activate(ctx context.Context) (fullruntime.PublicationR
 // ProtectionUnconfirmed (the controller's unconfirmed latch wins; the reason
 // is in status.error), and after an agent restart the rebind IG refuses
 // (ErrSharedBindingWithdrawn) is ProtectionUnconfirmed in either mode.
+//
+// A refusal of IG's first adoption pass (AdoptionRefusedIdentity: tasks
+// besides the init's, as when the workload forked before node-agent bound
+// it after start) is marked ForkedBeforeBind: a restart repeats it, so the
+// policy reports ExecForkedBeforeBind, not ExecBindingTerminal.
 func terminalBindingError(err error) error {
-	return adoptionRefusalReason(&sandboxpolicy.ExecBindingTerminalError{Err: err})
+	var refused *fullruntime.ErrSharedAdoptionRefused
+	forked := errors.As(err, &refused) && refused.Reason == fullruntime.AdoptionRefusedIdentity
+	return adoptionRefusalReason(&sandboxpolicy.ExecBindingTerminalError{Err: err, ForkedBeforeBind: forked})
 }
 
 // adoptionRefusalReason adds the exec reason of IG's root contract adoption
@@ -2240,4 +2529,10 @@ func (n *realSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
 
 func (n *realSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
 	return n.node.HeldLeaks()
+}
+
+func (n *realSharedNode) BindingSlots() uint64 { return n.node.BindingSlots() }
+
+func (n *realSharedNode) AdoptionReport() ([]fullruntime.SharedAdoptionStatus, map[string]uint64, error) {
+	return n.node.AdoptionReport()
 }

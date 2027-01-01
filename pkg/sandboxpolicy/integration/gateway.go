@@ -86,7 +86,7 @@ type gatewayContainer struct {
 }
 
 // gatewayPods builds the gateway's view of the node: every pod that a policy
-// with an http section selects, with the policies that select it, its
+// selects, with or without an http section, with the policies that select it, its
 // prepared annotation and the cgroups of its running containers. A policy
 // selects a pod when it selects one of the pod's declared containers.
 // podCgroup returns the id of a pod's cgroup, or 0. procRoot is the host's
@@ -116,7 +116,7 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 		for _, p := range policies {
 			for _, b := range declared {
 				if p.Selects(b) {
-					selected = append(selected, httpgateway.Policy{Ref: httpgateway.PolicyRef{UID: string(p.Identity.UID), Generation: p.Identity.Generation}, Off: p.Off, Deny: p.Deny})
+					selected = append(selected, httpgateway.Policy{Ref: httpgateway.PolicyRef{UID: string(p.Identity.UID), Generation: p.Identity.Generation}, Off: p.Off, Deny: p.Deny, NoHTTP: !p.HTTP})
 					break
 				}
 			}
@@ -313,6 +313,12 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	}
 	// The programs attach at the kubelet's pods cgroup, learned from a running pod container.
 	layout, known, _, _, _ := s.podCgroupLayout()
+	if !known {
+		// The collection drops excluded namespaces' containers: a fresh node may run only those.
+		if layout, known, err = s.learnHostPodCgroupLayout(ctx); err != nil {
+			return fmt.Errorf("the kubelet's pods cgroup is not known yet: %w", err)
+		}
+	}
 	if !known {
 		return fmt.Errorf("the kubelet's pods cgroup is not known yet")
 	}

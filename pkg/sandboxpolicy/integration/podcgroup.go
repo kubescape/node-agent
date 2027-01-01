@@ -3,12 +3,19 @@ package integration
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -55,6 +62,93 @@ func learnPodCgroupLayout(cgroupPath string, uid types.UID) (podCgroupLayout, bo
 		}
 	}
 	return podCgroupLayout{}, false
+}
+
+// podCgroupSearchDepth bounds the host search: kind's burstable pod cgroups are 4 levels deep.
+const podCgroupSearchDepth = 4
+
+// learnHostPodCgroupLayout finds the layout from the pod cgroup of any pod of the node, and keeps it.
+// The error is only a failed pod listing; no match is false without an error.
+func (s *Service) learnHostPodCgroupLayout(ctx context.Context) (podCgroupLayout, bool, error) {
+	if l := s.hostPodLayout.Load(); l != nil {
+		return *l, true, nil
+	}
+	list, err := s.options.Kubernetes.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", s.options.NodeName).String(), ResourceVersion: "0"})
+	if err != nil {
+		return podCgroupLayout{}, false, fmt.Errorf("list node pods: %w", err)
+	}
+	uids := make(map[types.UID]bool, len(list.Items))
+	for i := range list.Items {
+		if p := &list.Items[i]; p.Spec.NodeName == s.options.NodeName && p.UID != "" {
+			uids[p.UID] = true
+		}
+	}
+	layout, ok := findPodCgroupLayout(filepath.Join(host.HostRoot, "sys/fs/cgroup"), uids)
+	if ok {
+		s.hostPodLayout.Store(&layout)
+	}
+	return layout, ok, nil
+}
+
+// findPodCgroupLayout searches the cgroup v2 tree at root, a few levels deep, for the pod cgroup
+// of one of uids, and reads the layout from the first one found.
+func findPodCgroupLayout(root string, uids map[types.UID]bool) (podCgroupLayout, bool) {
+	if len(uids) == 0 {
+		return podCgroupLayout{}, false
+	}
+	// A cgroup v1 tree has other paths; its tmpfs root has no cgroup.controllers.
+	if _, err := os.Stat(filepath.Join(root, "cgroup.controllers")); err != nil {
+		return podCgroupLayout{}, false
+	}
+	var layout podCgroupLayout
+	found := false
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || !d.IsDir() || p == root {
+			return nil
+		}
+		cgroup := filepath.ToSlash(strings.TrimPrefix(p, root))
+		if uid, ok := podCgroupUID(d.Name()); ok {
+			if uids[uid] {
+				if layout, found = learnPodCgroupLayout(cgroup, uid); found {
+					return fs.SkipAll
+				}
+			}
+			return fs.SkipDir
+		}
+		if strings.Count(cgroup, "/") >= podCgroupSearchDepth {
+			return fs.SkipDir
+		}
+		return nil
+	})
+	return layout, found
+}
+
+// podCgroupUID returns the pod UID a pod cgroup name holds: pod<uid> (cgroupfs) or
+// <parent>-pod<uid_>.slice (systemd). A name without a well-formed UID (such as "pods") is no pod cgroup.
+func podCgroupUID(name string) (types.UID, bool) {
+	if uid, ok := strings.CutPrefix(name, "pod"); ok && wellFormedUID(uid) {
+		return types.UID(uid), true
+	}
+	slice, ok := strings.CutSuffix(name, ".slice")
+	if i := strings.LastIndex(slice, "-pod"); ok && i >= 0 {
+		if uid := strings.ReplaceAll(slice[i+4:], "_", "-"); wellFormedUID(uid) {
+			return types.UID(uid), true
+		}
+	}
+	return "", false
+}
+
+// wellFormedUID reports whether s looks like a pod UID: a UUID, or the 32 hex digits of a static pod's hash.
+func wellFormedUID(s string) bool {
+	if len(s) != 32 && len(s) != 36 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // path returns the pod cgroup path of a pod, or "" when the QoS class is not known.

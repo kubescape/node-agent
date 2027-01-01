@@ -172,7 +172,10 @@ func main() {
 			_ = otelShutdown(shutdownCtx)
 		}
 	}
-	defer flushOTEL()
+	// Resolve the callback at exit. A panic before health startup still
+	// flushes telemetry. Once health starts, the callback also joins it.
+	finishShutdown := flushOTEL
+	defer func() { finishShutdown() }()
 
 	// Emit Go runtime metrics only when metrics collection is configured;
 	// avoids ~2–3 KB/hr of metric volume for deployments without telemetry.
@@ -237,7 +240,7 @@ func main() {
 	// watcher is stuck: the node keeps working, but containers are no longer
 	// detected until node-agent restarts.
 	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
-	healthManager.Start(ctx)
+	stopHealth, finishShutdown := startHealthShutdown(ctx, healthManager.Start, flushOTEL)
 
 	// Create clients
 	logger.L().Info("Kubernetes mode is true")
@@ -276,7 +279,12 @@ func main() {
 		ownContainerID, ownPodUID := resolveOwnContainerID(ctx, k8sClient)
 		// true: this entrypoint (the Kubernetes DaemonSet) bind-mounts the HOST's
 		// /sys/fs/cgroup over its own — see NewOTELMetricsManager's doc comment.
-		metricsProvider = otelmetrics.NewOTELMetricsManager(ownContainerID, ownPodUID, true)
+		metricsProvider = otelmetrics.NewOTELMetricsManager(
+			ownContainerID,
+			ownPodUID,
+			true,
+			otelmetrics.WithAlertMetricLabels(cfg.AlertMetricLabels),
+		)
 	} else {
 		logger.L().Info("metrics disabled (prometheusExporterEnabled=false and no OTEL endpoint), using no-op metrics")
 	}
@@ -608,6 +616,11 @@ func main() {
 		}
 	}
 	if cfg.EnableSandboxPolicy {
+		if gc, err := sandboxpolicy.NewNodeStatusGC(k8sClient.K8SConfig, cfg.NamespaceName, cfg.NodeName); err != nil {
+			logger.L().Ctx(ctx).Warning("sandbox node status cleanup disabled", helpers.Error(err))
+		} else {
+			go gc.Run(ctx)
+		}
 		sandboxStarted = mainHandler.OnCollectionReady(func() {
 			var service *sandboxintegration.Service
 			defer func() {
@@ -786,9 +799,10 @@ func main() {
 	default:
 		logger.L().Info("Received unknown signal")
 	}
+	stopHealth()
 	// The sandbox first: on an uninstall it removes its pinned sets, which
-	// must not wait behind the other shutdown steps (the grace period ends
-	// in a SIGKILL). The deferred call is then a no-op.
+	// must not wait behind the health server's drain (the grace period ends
+	// in a SIGKILL). The server is asked to stop above and joined after cleanup.
 	closeSandbox()
 	// Return normally so deferred OTEL shutdown flushes traces/metrics/logs.
 }
@@ -797,6 +811,20 @@ func main() {
 // watcher's Start wait for the sandbox policy service's start: its node start
 // (FullStartupTimeout) plus a margin.
 const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
+
+// startHealthShutdown starts the health server on a cancelable child context.
+// stopHealth cancels it without waiting for in-flight HTTP requests to drain,
+// so sandbox cleanup can start immediately. After other cleanup, flush
+// telemetry while the server drains, then join the server before exit.
+func startHealthShutdown(ctx context.Context, start func(context.Context) <-chan struct{}, flush func()) (stopHealth, finish func()) {
+	healthCtx, cancel := context.WithCancel(ctx)
+	stopped := start(healthCtx)
+	return cancel, func() {
+		cancel()
+		flush()
+		<-stopped
+	}
+}
 
 // waitInBackground runs wait in a goroutine and delivers its result.
 func waitInBackground(wait func() error) <-chan error {

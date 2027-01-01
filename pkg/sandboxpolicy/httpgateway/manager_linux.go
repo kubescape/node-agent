@@ -249,6 +249,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			}
 		}()
 	}
+	// Before the reconciler: a lapse is adopted with the rows it left. A
+	// failed renewal is reported; the first Observe tries it again.
+	if err := m.gate.Prime(); err != nil {
+		m.report(err)
+	}
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
@@ -392,7 +397,8 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		return errors.Join(append(errs, fmt.Errorf("httpgateway: pods (the bindings stay): %w", err))...)
 	}
 	before := m.rec.States()
-	states, err := m.rec.Apply(pods, m.gate.Status().RootFingerprint, rotation, m.opts.Now())
+	gate := m.gate.Status()
+	states, err := m.rec.Apply(BindablePods(pods, gate), gate.RootFingerprint, rotation, m.opts.Now())
 	errs = append(errs, err)
 	if states != nil && m.opts.NetNSLinks != nil {
 		errs = append(errs, m.opts.NetNSLinks.Sync(linkedPods(states), m.rec.Lingering()))

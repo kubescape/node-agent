@@ -6,15 +6,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/go-openapi/strfmt"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/prometheus/alertmanager/api/v2/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -155,6 +158,46 @@ func TestSendAlert(t *testing.T) {
 	assert.Equal(t, "Rule 'testrule' in 'testpodname' namespace 'testnamespace' failed", alert["annotations"].(map[string]any)["summary"])
 	assert.Equal(t, "Application profile is missing", alert["annotations"].(map[string]any)["message"])
 	assert.Equal(t, strings.HasPrefix(fmt.Sprint(alert["generatorURL"]), "https://armosec.github.io/kubecop/alertviewer/"), true)
+}
+
+func TestSendRuleAlertGeneratorURL(t *testing.T) {
+	received := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		received <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	exporter := InitAlertManagerExporter(strings.TrimPrefix(server.URL, "http://"))
+	require.NotNil(t, exporter)
+
+	description := "Unexpected process arguments: sh with PID 7 argv=sh -c echo a\necho b & c=100% #1"
+	exporter.SendRuleAlert(&types.GenericRuleFailure{
+		BaseRuntimeAlert: armotypes.BaseRuntimeAlert{AlertName: "Unexpected process arguments", InfectedPID: 7},
+		RuleAlert:        armotypes.RuleAlert{RuleDescription: description},
+		RuntimeProcessDetails: armotypes.ProcessTree{
+			ProcessTree: armotypes.Process{PID: 7, Comm: "a\tb"},
+		},
+	})
+	var body []byte
+	select {
+	case body = <-received:
+	default:
+		t.Fatal("alert was not sent")
+	}
+	var alerts models.PostableAlerts
+	require.NoError(t, json.Unmarshal(body, &alerts))
+	require.Len(t, alerts, 1)
+	// Alertmanager runs the same validation and refuses the request if it fails.
+	assert.NoError(t, alerts.Validate(strfmt.Default))
+	generatorURL, err := url.Parse(alerts[0].GeneratorURL.String())
+	require.NoError(t, err)
+	assert.Equal(t, description, generatorURL.Query().Get("AlertMessage"))
+	assert.Equal(t, "a\tb (7)", generatorURL.Query().Get("AlertProcess"))
 }
 
 func TestSendMalwareAlert(t *testing.T) {

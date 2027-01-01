@@ -39,9 +39,9 @@ require (
 	github.com/jellydator/ttlcache/v3 v3.4.1
 	github.com/joncrlsn/dque v0.0.0-20241024143830-7723fd131a64
 	github.com/kubescape/backend v0.0.39
-	github.com/kubescape/go-logger v0.0.35
+	github.com/kubescape/go-logger v0.0.39
 	github.com/kubescape/k8s-interface v0.0.240
-	github.com/kubescape/storage v0.0.452-0.20261222154442-cf1de457a8e7
+	github.com/kubescape/storage v0.0.470
 	github.com/kubescape/storage/pkg/apiauth v0.1.0
 	github.com/kubescape/workerpool v0.0.0-20250526074519-0e4a4e7f44cf
 	github.com/moby/sys/mountinfo v0.7.2
@@ -52,33 +52,33 @@ require (
 	github.com/panjf2000/ants/v2 v2.11.3
 	github.com/picatz/xcel v0.0.0-20260226001349-6958ffac5706
 	github.com/prometheus/alertmanager v0.27.0
-	github.com/prometheus/client_golang v1.24.1
-	github.com/prometheus/procfs v0.22.0
+	github.com/prometheus/client_golang v1.25.0
+	github.com/prometheus/procfs v0.23.0
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/afero v1.15.0
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/weaveworks/procspy v0.0.0-20150706124340-cb970aa190c3
-	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.72.0
-	go.opentelemetry.io/contrib/instrumentation/runtime v0.72.0
-	go.opentelemetry.io/otel v1.47.0
-	go.opentelemetry.io/otel/exporters/prometheus v0.69.0
-	go.opentelemetry.io/otel/log v1.47.0
-	go.opentelemetry.io/otel/log/logtest v0.23.0
-	go.opentelemetry.io/otel/metric v1.47.0
-	go.opentelemetry.io/otel/sdk v1.47.0
-	go.opentelemetry.io/otel/sdk/metric v1.47.0
-	go.opentelemetry.io/otel/trace v1.47.0
-	go.opentelemetry.io/proto/otlp v1.11.1
+	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0
+	go.opentelemetry.io/contrib/instrumentation/runtime v0.73.0
+	go.opentelemetry.io/otel v1.48.0
+	go.opentelemetry.io/otel/exporters/prometheus v0.70.0
+	go.opentelemetry.io/otel/log v1.48.0
+	go.opentelemetry.io/otel/log/logtest v0.24.0
+	go.opentelemetry.io/otel/metric v1.48.0
+	go.opentelemetry.io/otel/sdk v1.48.0
+	go.opentelemetry.io/otel/sdk/metric v1.48.0
+	go.opentelemetry.io/otel/trace v1.48.0
+	go.opentelemetry.io/proto/otlp v1.12.0
 	go.uber.org/goleak v1.3.0
 	go.uber.org/multierr v1.11.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
-	golang.org/x/tools v0.52.0
+	golang.org/x/tools v0.52.1-0.20261106145633-d407941a339a
 	gonum.org/v1/plot v0.15.2
-	google.golang.org/grpc v1.84.0
+	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/mcuadros/go-syslog.v2 v2.3.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -96,7 +96,7 @@ require (
 )
 
 require (
-	cel.dev/expr v0.25.2 // indirect
+	cel.dev/expr v0.25.3 // indirect
 	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/auth v0.23.3 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.2.8 // indirect
@@ -115,7 +115,7 @@ require (
 	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/CycloneDX/cyclonedx-go v0.12.0 // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
-	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.34.0 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.35.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.57.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.57.0 // indirect
 	github.com/Masterminds/goutils v1.1.1 // indirect
@@ -187,6 +187,7 @@ require (
 	github.com/bodgit/windows v1.0.1 // indirect
 	github.com/briandowns/spinner v1.23.2 // indirect
 	github.com/campoy/embedmd v1.0.0 // indirect
+	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
 	github.com/charmbracelet/lipgloss v1.1.0 // indirect
 	github.com/charmbracelet/x/ansi v0.11.6 // indirect
@@ -227,7 +228,7 @@ require (
 	github.com/elliotchance/phpserialize v1.4.0 // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect
-	github.com/envoyproxy/go-control-plane/envoy v1.37.0 // indirect
+	github.com/envoyproxy/go-control-plane/envoy v1.39.1-0.20260819172001-e6e3fd93e4be // indirect
 	github.com/envoyproxy/protoc-gen-validate v1.3.3 // indirect
 	github.com/facebookincubator/nvdtools v0.1.5 // indirect
 	github.com/fatih/color v1.19.0 // indirect
@@ -295,7 +296,7 @@ require (
 	github.com/grafana/pyroscope-go/godeltaprof v0.1.8 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus v1.1.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
-	github.com/grpc-ecosystem/grpc-gateway/v2 v2.31.0 // indirect
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
 	github.com/hashicorp/aws-sdk-go-base/v2 v2.0.0-beta.74 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
@@ -369,6 +370,7 @@ require (
 	github.com/opcoder0/capabilities v0.0.0-20221222060822-17fd73bffd2a // indirect
 	github.com/opencontainers/selinux v1.15.1 // indirect
 	github.com/packetcap/go-pcap v0.0.0-20250723190045-d00b185f30b7 // indirect
+	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pborman/indent v1.2.1 // indirect
 	github.com/pelletier/go-toml v1.9.5 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
@@ -385,7 +387,7 @@ require (
 	github.com/pquerna/cachecontrol v0.1.0 // indirect
 	github.com/proglottis/gpgme v0.1.6 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
-	github.com/prometheus/common v0.72.0 // indirect
+	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
@@ -450,40 +452,43 @@ require (
 	go.etcd.io/etcd/client/pkg/v3 v3.7.1 // indirect
 	go.etcd.io/etcd/client/v3 v3.7.0 // indirect
 	go.mongodb.org/mongo-driver v1.17.7 // indirect
-	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
-	go.opentelemetry.io/contrib/bridges/otelslog v0.21.0 // indirect
-	go.opentelemetry.io/contrib/detectors/gcp v1.44.0 // indirect
+	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
+	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1 // indirect
+	go.opentelemetry.io/contrib/detectors/gcp v1.45.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0 // indirect
-	go.opentelemetry.io/contrib/processors/minsev v0.17.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc v0.23.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.23.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.47.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.47.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.47.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.47.0 // indirect
-	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0 // indirect
-	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.47.0 // indirect
-	go.opentelemetry.io/otel/sdk/log v1.47.0 // indirect
+	go.opentelemetry.io/contrib/processors/minsev v0.17.1 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc v0.24.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.24.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.48.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.48.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.48.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.48.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0 // indirect
+	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0 // indirect
+	go.opentelemetry.io/otel/log/global v1.48.0 // indirect
+	go.opentelemetry.io/otel/metric/x v0.70.0 // indirect
+	go.opentelemetry.io/otel/sdk/log v1.48.0 // indirect
+	go.opentelemetry.io/proto/slim/otlp v1.12.0 // indirect
 	go.podman.io/image/v5 v5.41.2 // indirect
 	go.podman.io/storage v1.64.1 // indirect
 	go.uber.org/zap v1.28.0 // indirect
-	go.yaml.in/yaml/v2 v2.4.4 // indirect
-	go.yaml.in/yaml/v3 v3.0.5 // indirect
+	go.yaml.in/yaml/v2 v2.4.5 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
 	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
+	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/image v0.45.0 // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/oauth2 v0.37.0 // indirect
+	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	gonum.org/v1/gonum v0.17.0 // indirect
 	google.golang.org/api v0.299.0 // indirect
 	google.golang.org/genproto v0.0.0-20260715232425-e75dac1f907d // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261005182115-fad411399dd8 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261005182115-fad411399dd8 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
@@ -510,8 +515,8 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#112 (a35c7609: BPF and the product objects and images rotated: the bounded matcher compares actor.container through the typed container lookup, so container rules decide on the product (before, every such rule was undecided)), on top of the merge commit of kubescape/inspektor-gadget#111 (e1681ad3: BPF and the product objects and images rotated: exec argv predicates (Target.Argv Contains/Prefix) on the shared product path; argv is judged at the first bprm_check pass and verified after the point of no return, Strict kills an exec whose argv changed; the image advertises enforce-exec-shared-argv and an image without it still starts and refuses only argv policies; NodeEnforcer.ArgvHealth), on top of the merge commits of #110 (8f339ff0: test only) and #109 (9cabf735: CI only, a missing attach target counts as a refused load), on top of the merge commit of #108 (99c2cf81: BPF and the product objects and images rotated: 32 bindings per node, about 55 MiB of maps; an image of another binding count is refused, shared image geometry mismatch), which merges main with #101 (47a7305e: nestedcontainers keeps packets without a socket record only where a nested container is), on top of the merge commit of #107 (c7212237: BPF and the product objects and images rotated: an exited process whose exit could not record a tombstone (past its binding's share) keeps its TASK slot until it is reaped, and IG now counts it in SharedBindingStatus.Unreaped and the held accounts instead of reading it as a live owner; a count that cannot be read makes the leak check Unreadable after three polls, also on an image without class change), which merges main at the merge commit of #104 (91b207eb: Go only, no BPF or product object change: an Audit route of a scope that had a TASK refusal holds its own-limit report while a census still reads unchecked processes running (SharedBindingStatus.OverLimitHeld/OverLimitRunning/OverLimitKnown), which node-agent keeps as the TASK limit), on top of the merge commit of #106 (7ff0e0da: Go and CI only, no BPF or product object change: the exec product kernel gate also requires the kfuncs that the product calls in the vmlinux BTF, so the minimum kernel is 6.12 on amd64 and 6.18 on arm64; the CI load run counts only a verifier rejection as a kernel refusal), on top of the merge commit of #105 (6293752f: the simple exec engine and its runtime and policy packages are removed; node-agent imports fullruntime and fullpolicy), on top of the merge commit of #103 (9d574f57: the product build no longer depends on the CPU, the compile path or the environment; no source change, the amd64 object is unchanged and the arm64 object rotated), on top of the merge commit of #102 (7ebdb2c8: Go only, no BPF or product object change: a pending synchronous TASK return is a soft cause, Degraded until a later clean reaper sweep, and a charge still not returnable after 5 s is quarantined, NotReady), on top of the merge commit of #98 (14ead22c: BPF and Go, the product objects and images rotated: a refused root-task adoption counts ADOPTION, the container's own, only when the refusal is proven its own and complete, and ADMISSION, a node fault, otherwise; ErrSharedAdoptionRefused.Own; a new reason AdoptionUnverified, pass 1 could not run or be read; adoption claims still pending before the verdict are counted in the fail-closed rate), on top of the merge commit of #100 (829ee9ef: clang runs under setarch -R, so the product build no longer depends on ASLR; no object change) and the merge commit of #99 (1d6c6cf8: CI only, the product load run), on top of the merge commit of #97 (7523bd9d: no product object or image digest is pinned any more; the product build is checked to reproduce, and the caller passes the expected object digest, SharedNodeConfig.ProductObjectSHA256; no BPF change, the product objects and images are those of #96), on top of the merge commit of #96 (385f4107: the diagnostic and test builds are removed from the product source and their tests deleted; the loaded code is unchanged, but the product objects and images rotated because the debug line info moved), on top of the merge commit of #95 (583275dc: Go and tests only, no product object change: the shared-node qualification build is removed, StartNode has only the product start; main there also has #88 (9def17e7: Go package splits for non-Linux builds)), on top of the merge commit of #94 (f68d7c3d: Go only, no BPF or product object change: a late reaper wakeup for an old cookie of a slot no longer replaces or drops the pending retry of the cookie the slot carries now), on top of the merge commit of #93 (a11dace7: BPF and the product objects and images rotated: the program that settles a task's death returns its TASK slot in the kernel, so a stopped node agent no longer fills a container's share; own-limit refusals made while the reaper's heartbeat is older than 200 ms are counted stalled per binding (SharedBindingStatus.StalledTask/StalledWork/StalledActive), which node-agent reports as ExecReaperStalled, not the container's own limit; new exit-credit witnesses for the kernel return), on top of the merge commits of #89 (d75e91d7: the container types split out of the container collection, no API change node-agent uses), #91 (6734b86d: CI loads the product objects into real kernels) and #92 (95a017d1: only the g19pkg128 product profile is kept), on top of the merge commit of #90 (61309edb: BPF and the product objects and images rotated: a container's own share limit is counted apart from node faults (QUOTA, UNSUPPORTED); a refused adoption counts ADOPTION; the private procfs that a runtime exec entry mounts is live history (an optional fentry on mount_too_revealing); per-binding unreaped and account-leak reports), on top of the merge commit of #86 (6cd74946: Go only, no BPF or product object change: a revision that the end of its context stopped before its publish, or after a refused one, is ErrSharedRevisionNotCommitted once its route reads back unchanged; ErrSharedSetnsStashMissed, the node's counted setns stash misses, which node-agent reports as Degraded SetnsStashMissed), on top of the merge commit of #85 (c0e07f72: BPF and all product objects and images rotated: the root barrier judges unshare(UNSHARE_EMPTY_MNTNS), Linux 7.1, as CLONE_NEWNS), on top of the merge commit of #83 (85aeacac: BPF and all product objects and images rotated: the root barrier compares the low 32 bits of the x86_64 syscall number; a runtime exec entry, runc or crun, into an Audit container is live history, not sticky, for a later Audit to Strict switch; a new fexit on proc_ns_file, which the exec product kernel gate requires (KernelCheckTraceTarget); ErrSharedClassChangeUnstamped, the Audit history IG cannot read, which node-agent retries as unread), on top of the merge commit of #84 (image facts test fixture only) and the merge commit of #82 (Go only: a cancelled or failed stage releases its policy object, and one that cannot be released is retried and counted, PolicyObjectsOrphaned), on top of the merge commit of #80 (b795ff0e: Go only, no BPF or product object change: productCommander.revise reads the route back after a lost reply, a cancelled context or an invariant code and decides committed, not committed (ErrSharedRevisionNotCommitted, object released) or undecidable (ErrSharedPublishUnknown with From/To, object kept pending, PublishUnconfirmed Degraded report); a command that never ran is not committed; recycle and a first publication clear the slot's revision reports); main there also has #81 (a0b94ce6: nestedcontainers drops socket-less packets in the host netns; node-agent enables nested containers by default, docs/features/nested-containers.md); on top of the merge commit of #78 (4a2729b5: product pins rotated for the live exec class change; the compiled-in image advertises enforce-exec-shared-class-change), on top of the merge commit of #77 (304e7c5a: live class change Go API: NodeEnforcer.SupportsClassChange, SharedBindingPolicy.AllowClassChange, ErrSharedRevisionDraining, ErrSharedClassChangeTainted), on top of the merge commit of #76 (a54b0204: live class change BPF, drain-then-flip and taint census), on top of the merge commit of #75 (a02348be: restartfence StrengthenChild and CommitClassWeaken), on top of #72 (2c5d8a10: nested container events); main there includes #74 and #73 (container-hook tests only) and #70 (303bbcaf: the container hook records execve args with a kprobe) down to #66.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261227151511-a35c76099fea
+// Pinned to the merge commit of kubescape/inspektor-gadget#115 (465971f7: the binding count is set at load: fullruntime.SharedProductImage.ProfileWithBindings(n), 1 to SharedProductMaxBindings (32), sizes every per-binding pool and map for n (refused out of range, never clamped), the object and its digest are the same for every n, NodeEnforcer.BindingSlots reports the loaded count; a spec is sized once, every binding map group is sized for n, and admission and SetSharedBindingCount refuse a count above the compiled maximum), on top of the merge commit of #114 (d3d9ac8d: BPF and the product objects and images rotated: the TASK quota per binding is 512, the product object is renamed g19pkg128 -> g19pkg512), which merges main at the merge commit of #113 (12023330: build only, Go 1.26.12, containerd v2.4.2, x/net v0.64.0; no product object change), on top of the merge commit of kubescape/inspektor-gadget#112 (a35c7609: BPF and the product objects and images rotated: the bounded matcher compares actor.container through the typed container lookup, so container rules decide on the product (before, every such rule was undecided)), on top of the merge commit of kubescape/inspektor-gadget#111 (e1681ad3: BPF and the product objects and images rotated: exec argv predicates (Target.Argv Contains/Prefix) on the shared product path; argv is judged at the first bprm_check pass and verified after the point of no return, Strict kills an exec whose argv changed; the image advertises enforce-exec-shared-argv and an image without it still starts and refuses only argv policies; NodeEnforcer.ArgvHealth), on top of the merge commits of #110 (8f339ff0: test only) and #109 (9cabf735: CI only, a missing attach target counts as a refused load), on top of the merge commit of #108 (99c2cf81: BPF and the product objects and images rotated: 32 bindings per node, about 55 MiB of maps; an image of another binding count is refused, shared image geometry mismatch), which merges main with #101 (47a7305e: nestedcontainers keeps packets without a socket record only where a nested container is), on top of the merge commit of #107 (c7212237: BPF and the product objects and images rotated: an exited process whose exit could not record a tombstone (past its binding's share) keeps its TASK slot until it is reaped, and IG now counts it in SharedBindingStatus.Unreaped and the held accounts instead of reading it as a live owner; a count that cannot be read makes the leak check Unreadable after three polls, also on an image without class change), which merges main at the merge commit of #104 (91b207eb: Go only, no BPF or product object change: an Audit route of a scope that had a TASK refusal holds its own-limit report while a census still reads unchecked processes running (SharedBindingStatus.OverLimitHeld/OverLimitRunning/OverLimitKnown), which node-agent keeps as the TASK limit), on top of the merge commit of #106 (7ff0e0da: Go and CI only, no BPF or product object change: the exec product kernel gate also requires the kfuncs that the product calls in the vmlinux BTF, so the minimum kernel is 6.12 on amd64 and 6.18 on arm64; the CI load run counts only a verifier rejection as a kernel refusal), on top of the merge commit of #105 (6293752f: the simple exec engine and its runtime and policy packages are removed; node-agent imports fullruntime and fullpolicy), on top of the merge commit of #103 (9d574f57: the product build no longer depends on the CPU, the compile path or the environment; no source change, the amd64 object is unchanged and the arm64 object rotated), on top of the merge commit of #102 (7ebdb2c8: Go only, no BPF or product object change: a pending synchronous TASK return is a soft cause, Degraded until a later clean reaper sweep, and a charge still not returnable after 5 s is quarantined, NotReady), on top of the merge commit of #98 (14ead22c: BPF and Go, the product objects and images rotated: a refused root-task adoption counts ADOPTION, the container's own, only when the refusal is proven its own and complete, and ADMISSION, a node fault, otherwise; ErrSharedAdoptionRefused.Own; a new reason AdoptionUnverified, pass 1 could not run or be read; adoption claims still pending before the verdict are counted in the fail-closed rate), on top of the merge commit of #100 (829ee9ef: clang runs under setarch -R, so the product build no longer depends on ASLR; no object change) and the merge commit of #99 (1d6c6cf8: CI only, the product load run), on top of the merge commit of #97 (7523bd9d: no product object or image digest is pinned any more; the product build is checked to reproduce, and the caller passes the expected object digest, SharedNodeConfig.ProductObjectSHA256; no BPF change, the product objects and images are those of #96), on top of the merge commit of #96 (385f4107: the diagnostic and test builds are removed from the product source and their tests deleted; the loaded code is unchanged, but the product objects and images rotated because the debug line info moved), on top of the merge commit of #95 (583275dc: Go and tests only, no product object change: the shared-node qualification build is removed, StartNode has only the product start; main there also has #88 (9def17e7: Go package splits for non-Linux builds)), on top of the merge commit of #94 (f68d7c3d: Go only, no BPF or product object change: a late reaper wakeup for an old cookie of a slot no longer replaces or drops the pending retry of the cookie the slot carries now), on top of the merge commit of #93 (a11dace7: BPF and the product objects and images rotated: the program that settles a task's death returns its TASK slot in the kernel, so a stopped node agent no longer fills a container's share; own-limit refusals made while the reaper's heartbeat is older than 200 ms are counted stalled per binding (SharedBindingStatus.StalledTask/StalledWork/StalledActive), which node-agent reports as ExecReaperStalled, not the container's own limit; new exit-credit witnesses for the kernel return), on top of the merge commits of #89 (d75e91d7: the container types split out of the container collection, no API change node-agent uses), #91 (6734b86d: CI loads the product objects into real kernels) and #92 (95a017d1: only the g19pkg128 product profile is kept), on top of the merge commit of #90 (61309edb: BPF and the product objects and images rotated: a container's own share limit is counted apart from node faults (QUOTA, UNSUPPORTED); a refused adoption counts ADOPTION; the private procfs that a runtime exec entry mounts is live history (an optional fentry on mount_too_revealing); per-binding unreaped and account-leak reports), on top of the merge commit of #86 (6cd74946: Go only, no BPF or product object change: a revision that the end of its context stopped before its publish, or after a refused one, is ErrSharedRevisionNotCommitted once its route reads back unchanged; ErrSharedSetnsStashMissed, the node's counted setns stash misses, which node-agent reports as Degraded SetnsStashMissed), on top of the merge commit of #85 (c0e07f72: BPF and all product objects and images rotated: the root barrier judges unshare(UNSHARE_EMPTY_MNTNS), Linux 7.1, as CLONE_NEWNS), on top of the merge commit of #83 (85aeacac: BPF and all product objects and images rotated: the root barrier compares the low 32 bits of the x86_64 syscall number; a runtime exec entry, runc or crun, into an Audit container is live history, not sticky, for a later Audit to Strict switch; a new fexit on proc_ns_file, which the exec product kernel gate requires (KernelCheckTraceTarget); ErrSharedClassChangeUnstamped, the Audit history IG cannot read, which node-agent retries as unread), on top of the merge commit of #84 (image facts test fixture only) and the merge commit of #82 (Go only: a cancelled or failed stage releases its policy object, and one that cannot be released is retried and counted, PolicyObjectsOrphaned), on top of the merge commit of #80 (b795ff0e: Go only, no BPF or product object change: productCommander.revise reads the route back after a lost reply, a cancelled context or an invariant code and decides committed, not committed (ErrSharedRevisionNotCommitted, object released) or undecidable (ErrSharedPublishUnknown with From/To, object kept pending, PublishUnconfirmed Degraded report); a command that never ran is not committed; recycle and a first publication clear the slot's revision reports); main there also has #81 (a0b94ce6: nestedcontainers drops socket-less packets in the host netns; node-agent enables nested containers by default, docs/features/nested-containers.md); on top of the merge commit of #78 (4a2729b5: product pins rotated for the live exec class change; the compiled-in image advertises enforce-exec-shared-class-change), on top of the merge commit of #77 (304e7c5a: live class change Go API: NodeEnforcer.SupportsClassChange, SharedBindingPolicy.AllowClassChange, ErrSharedRevisionDraining, ErrSharedClassChangeTainted), on top of the merge commit of #76 (a54b0204: live class change BPF, drain-then-flip and taint census), on top of the merge commit of #75 (a02348be: restartfence StrengthenChild and CommitClassWeaken), on top of #72 (2c5d8a10: nested container events); main there includes #74 and #73 (container-hook tests only) and #70 (303bbcaf: the container hook records execve args with a kprobe) down to #66.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261229150111-465971f7c6dc
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

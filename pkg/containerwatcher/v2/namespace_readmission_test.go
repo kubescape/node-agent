@@ -61,6 +61,8 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		bindUnnoticed           func()
 		bindUnknown             func()
 		bindElsewhere           func(wait func())
+		notify                  func(rulebindingmanager.RuleBindingNotify)
+		startInclude            func() <-chan error
 		settle                  func()
 		current                 func() *containercollection.Container
 		requireGone, requireOut func(string)
@@ -177,6 +179,24 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 			require.Nil(t, current(), "exclusion must stop monitoring")
 		}
 		f.include = func() { t.Helper(); apply(included) }
+		f.notify = func(n rulebindingmanager.RuleBindingNotify) { notifications <- n }
+		// startInclude re-includes the namespace in the background, for a
+		// step that has to wait while other work goes on.
+		f.startInclude = func() <-chan error {
+			t.Helper()
+			require.NoError(t, os.WriteFile(path, []byte(included), 0600))
+			result := make(chan error, 1)
+			go func() {
+				previous := cw.cfg.NamespaceFilterSnapshot()
+				if _, err := cw.cfg.ReloadNamespaceFilter(); err != nil {
+					result <- err
+					return
+				}
+				cw.removeExcludedNamespaceContainers()
+				result <- cw.reconcileNamespaceFilter(t.Context(), previous, cw.runningContainersForNamespace)
+			}()
+			return result
+		}
 		f.requireOut = func(message string) {
 			t.Helper()
 			// Not fatal: the later steps show what this state leads to.
@@ -525,12 +545,75 @@ func TestNamespaceReinclusionAfterProfiling(t *testing.T) {
 		f.exclude()
 		reincluded(f)
 	})
-	t.Run("unbound_after_the_cache_kept_it", func(t *testing.T) {
+	// The cache holds its mutex while it evaluates a binding, and that can
+	// include a namespace LIST. A re-inclusion asks the cache whether a
+	// finished container is still bound. The notification loop must keep
+	// taking notifications for other pods meanwhile, or the cache starts to
+	// drop them after its 100 ms timeout. The fake API server serializes
+	// requests, so the rule creator holds the evaluation inside the same
+	// critical section instead of a blocked LIST.
+	t.Run("loop_responsive_while_reinclusion_waits_for_the_cache", func(t *testing.T) {
 		f := setup(t)
 		f.bind()
 		f.unbind()
-		f.bindUnnoticed()
-		f.settle()
+		f.cw.unregisterContainer(f.current())
+		f.exclude()
+
+		evaluating, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		releaseCache := func() { once.Do(func() { close(release) }) }
+		defer releaseCache()
+		var entered sync.Once
+		go f.bindElsewhere(func() {
+			entered.Do(func() { close(evaluating) })
+			<-release
+		})
+		receive(t, evaluating, "the cache to evaluate the binding")
+
+		asking := make(chan struct{})
+		var asked sync.Once
+		f.cw.bindingMu.Lock()
+		guard := f.cw.removeIfUnbound
+		f.cw.removeIfUnbound = func(id string, remove func()) bool {
+			asked.Do(func() { close(asking) })
+			return guard(id, remove)
+		}
+		f.cw.bindingMu.Unlock()
+		included := f.startInclude()
+		receive(t, asking, "the re-inclusion to ask the cache")
+
+		// An Added for another pod on this node, with a container the
+		// watcher does not monitor, then a fence behind it.
+		other := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "other", UID: "other"},
+			Spec:       corev1.PodSpec{NodeName: "node"},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app", ContainerID: "containerd://other-run", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}}},
+		}
+		f.notify(rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, other))
+		f.notify(rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fence", Name: "fence"}}))
+		responsive := assert.Eventually(t, func() bool { return f.cw.ruleManagedPods.Contains("fence/fence") }, 2*time.Second, time.Millisecond,
+			"the notification loop must not wait while the cache evaluates a binding")
+		f.cw.ruleManagedPods.Remove("fence/fence")
+
+		releaseCache()
+		select {
+		case err := <-included:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the re-inclusion did not finish")
+		}
+		require.True(t, responsive)
+		f.requireOut("re-inclusion must not restart a finished container that no rule needs")
+	})
+	t.Run("unbound_after_the_cache_kept_it", func(t *testing.T) {
+		f := setup(t)
+		f.bind()
+		// Model a missed Added without putting the subscriber into repair mode.
+		// This test needs an ordinary unbind while unregisterContainer holds
+		// admissionMu. A repair must keep membership until admission is free.
+		f.cw.ruleManagedPods.Remove("default/web")
 		f.cw.bindingMu.Lock()
 		guard := f.cw.removeIfUnbound
 		f.cw.removeIfUnbound = func(id string, remove func()) bool {

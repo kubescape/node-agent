@@ -390,6 +390,9 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 			continue
 		}
 		out.Cgroups = append(out.Cgroups, path)
+		if !containerStarted(pod) {
+			out.Starting = append(out.Starting, path)
+		}
 		if out.Pods == nil {
 			out.Pods = map[string]string{}
 		}
@@ -417,6 +420,17 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		out.Allow = append(out.Allow, a)
 	}
 	return out, nil
+}
+
+// containerStarted reports whether any container of pod (init and ephemeral ones too) is or was running: its pod
+// cgroup exists then, so a missing one is an error, not a pod still starting.
+func containerStarted(pod *corev1.Pod) bool {
+	for _, c := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses) {
+		if c.State.Running != nil || c.State.Terminated != nil || c.LastTerminationState.Terminated != nil || c.RestartCount > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // apiServerAllow returns the API server address node-agent uses, which the gateway's node controller uses too.

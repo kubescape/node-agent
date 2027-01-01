@@ -125,6 +125,8 @@ An option that is not `true` drops the events of its type. `fanotify` has no `re
 
 With `periodic`, a renamed or moved file also gives a chmod if its permissions or owner changed. If its size changed, or its modification time by more than 1 second, it is a remove and a create.
 
+With `periodic`, a hard link that is created or removed also gives a chmod for the other names of the file. A change of only the extended attributes gives a change.
+
 #### Limits of the fanotify backend
 
 - **Only files directly in the `path`**: changes in subdirectories, and changes of the subdirectories themselves, give no event.
@@ -139,11 +141,11 @@ With `periodic`, a renamed or moved file also gives a chmod if its permissions o
 
 - **Between two scans**: only the difference between the two scans counts. A file that is created and removed between them gives no event, and several writes to one file give one event.
 - **Before the first scan**: the first scan after a start is only the starting point. Changes from the time when node-agent did not run are not reported.
-- **Same metadata**: the backend does not compare the content of a file, only its type, size, modification time, permissions, owner, group, inode and device. New content of the same size in the same file gives no event if the old modification time is set again.
+- **Same metadata**: the backend does not compare the content of a file, only its type, size, modification time, status change time, permissions, owner, group, number of hard links, inode and device. New content of the same size in the same file gives a chmod and no change if the old modification time is set again and the permissions, owner, group or number of hard links are also different.
 - **Not scanned by default**: files and directories with a name that starts with `.` (`includeHidden`), symlinks, also if the `path` itself is one (`followSymlinks`), files over 100 MiB (`maxFileSize`) and entries more than 10 levels below the `path` (`maxScanDepth`). Names that match `excludePatterns` are left out too, there are none by default. The options are in `fim.periodicConfig`.
 - **Not readable**: if a part of a `path` cannot be read at the start, node-agent stops. Later, that part keeps its last known state and a warning is logged. Its changes are reported when it can be read again.
 - **Too many entries**: if a `path` reaches `maxSnapshotNodes` (100000) at the start, node-agent stops. Later, an error is logged and the scan is not used. The next good scan is compared with the last good one.
-- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time.
+- **Repeated writes**: a second change event of the same file within `dedupTimeWindow` (5 minutes) is dropped, if `dedupEnabled` is not `false`. All other changes are reported each time, also a change event where only the status change time is new.
 
 ### 3. Batch Configuration
 
@@ -209,7 +211,7 @@ Configure which exporters to use for FIM events:
 #### Exporter Configuration Options
 
 - **`stdoutExporter`** (boolean): Enable stdout exporter for debugging
-- **`syslogExporterURL`** (string): Syslog server for FIM events, as `host:port` without a scheme. The host must resolve when node-agent starts
+- **`syslogExporterURL`** (string): Syslog server for FIM events, as `udp://host:port` or `tcp://host:port`. Without a scheme, `SYSLOG_PROTOCOL` selects the protocol. The host must resolve when node-agent starts
 - **`alertManagerExporterUrls`** (array): Array of AlertManager URLs
 - **`httpExporterConfig`** (object): HTTP exporter configuration
 

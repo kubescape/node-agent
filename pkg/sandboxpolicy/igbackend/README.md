@@ -74,7 +74,11 @@ a withdrawn route (`fullruntime.ErrSharedBindingWithdrawn`) is terminal: the
 instance discards its pending publication, latches IG's refusal
 (`FullTerminalReporter`) and refuses every later publication without calling
 IG; `FullBackend.Replace` then keeps the instance until Withdraw and returns a
-`sandboxpolicy.ExecBindingTerminalError` on every call. It is Audit only while
+`sandboxpolicy.ExecBindingTerminalError` on every call. A refusal of IG's
+first adoption pass (`fullruntime.AdoptionRefusedIdentity`: tasks besides the
+init's, as when the workload forked before the bind) sets its
+`ForkedBeforeBind` (`terminalBindingError`): a restart repeats it, and the
+policy reports `ExecForkedBeforeBind`. It is Audit only while
 the current plan is Audit-only, the first published plan (whose class IG froze
 for the route) and the refused plan were Audit-only, and IG's refusal was not
 Strict. Otherwise the health check still runs: the binding status faults

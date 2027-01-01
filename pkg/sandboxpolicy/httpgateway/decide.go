@@ -24,14 +24,17 @@ type PolicyRef struct {
 	Generation int64  `json:"generation"`
 }
 
-// Policy is what the binding decision needs from one policy object that has an
-// http section and selects the pod.
+// Policy is what the binding decision needs from one policy object that
+// selects the pod.
 type Policy struct {
 	Ref PolicyRef
 	// Off: spec.mode is "off". The policy binds nothing.
 	Off bool
 	// Deny: http.onUnavailable is "deny".
 	Deny bool
+	// NoHTTP: the policy has no http section. It binds the pod for observation, with posture allow, only where
+	// BindablePods keeps it.
+	NoHTTP bool
 }
 
 // Pod is one pod of the node, with the policies that select it.
@@ -116,9 +119,26 @@ func preparedRoots(annotation string) []string {
 	return out
 }
 
+// BindablePods drops the policies without an http section where the gateway cannot serve them: on a pod on the host
+// network, whose connections the gateway cannot tell from the node's; on a pod with no address in its status yet,
+// which the gateway's listener does not know and would reset; and when the gateway answered without
+// policyWithoutHTTP (an older gateway resets a pod only such policies select). Before the gateway's first answer
+// they stay: no pod is newly bound then, and a bound pod stays bound.
+func BindablePods(pods []Pod, gate GateStatus) []Pod {
+	known := gate.RootFingerprint != ""
+	out := make([]Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod.HostNetwork || len(pod.IPs) == 0 || (known && !gate.PolicyWithoutHTTP) {
+			pod.Policies = slices.DeleteFunc(slices.Clone(pod.Policies), func(p Policy) bool { return p.NoHTTP })
+		}
+		out = append(out, pod)
+	}
+	return out
+}
+
 // Why a pod is not bound.
 const (
-	ReasonNoPolicy       = "no active policy with an http section selects the pod"
+	ReasonNoPolicy       = "no active policy that the gateway serves selects the pod"
 	ReasonNotPrepared    = "the pod has no gateway-prepared annotation"
 	ReasonRootUnknown    = "the node's root fingerprint is not known yet"
 	ReasonNodeRootAbsent = "the pod does not trust the root of this node's gateway"
@@ -139,7 +159,7 @@ type Decision struct {
 }
 
 // Decide applies the binding rule to one pod. A pod is bound when a policy
-// with an http section selects it, that policy's mode is not "off", and the
+// selects it, that policy's mode is not "off", and the
 // pod's prepared annotation holds the root that this node's gateway chains to
 // (nodeRoot, from the gateway's health answer). The posture is deny when any
 // covering policy says deny. Once a rotation window has ended, or under an

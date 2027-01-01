@@ -3,10 +3,14 @@ package healthmanager
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	_ "net/http/pprof"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/stretchr/testify/assert"
@@ -118,6 +122,147 @@ func TestNewServer_ServesOnlyProbes(t *testing.T) {
 		w := httptest.NewRecorder()
 		srv.Handler.ServeHTTP(w, req)
 		assert.Equal(t, want, w.Code, path)
+	}
+}
+
+func TestStartStopsServerWhenContextIsCanceled(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hm := NewHealthManager()
+	hm.listener = listener // keep the selected port reserved through Serve startup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := hm.Start(ctx)
+	client := &http.Client{Timeout: time.Second}
+	url := fmt.Sprintf("http://%s/livez", listener.Addr().String())
+	assert.Eventually(t, func() bool {
+		resp, err := client.Get(url)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 3*time.Second, 10*time.Millisecond, "health server did not start")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health server did not stop after its context was canceled")
+	}
+
+	resp, err := client.Get(url)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	assert.Error(t, err, "health server still accepts requests after shutdown")
+}
+
+// probeListener signals when the server accepts/reads the held connection and
+// when shutdown closes the listener, so the test can synchronize without
+// sleeps.
+type probeListener struct {
+	net.Listener
+	read      chan struct{}
+	closed    chan struct{}
+	readOnce  sync.Once
+	closeOnce sync.Once
+}
+
+func (l *probeListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &readSignalConn{Conn: conn, listener: l}, nil
+}
+
+func (l *probeListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
+type readSignalConn struct {
+	net.Conn
+	listener *probeListener
+}
+
+func (c *readSignalConn) Read(p []byte) (int, error) {
+	c.listener.readOnce.Do(func() { close(c.listener.read) })
+	return c.Conn.Read(p)
+}
+
+func TestShutdownOrderWithHeldConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl := &probeListener{
+		Listener: listener,
+		read:     make(chan struct{}),
+		closed:   make(chan struct{}),
+	}
+	hm := NewHealthManager()
+	hm.listener = pl
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := hm.Start(ctx)
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Send headers without the terminating blank line: the server starts
+	// reading but keeps the connection active until shutdown drains it.
+	if _, err := conn.Write([]byte("GET /livez HTTP/1.1\r\nHost: health\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pl.read:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health server did not start reading the held connection")
+	}
+
+	// Agent shutdown order: cancel health, run prioritized cleanup without
+	// waiting for the server, and join the server before exit.
+	cleanupDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		defer func() { <-done }()
+		cancel()
+		close(cleanupDone)
+	}()
+	select {
+	case <-cleanupDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sandbox cleanup blocked behind health server shutdown")
+	}
+	select {
+	case <-pl.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health server did not close its listener")
+	}
+
+	// The active connection holds Shutdown open, so the join must wait for
+	// the connection to drain before the server stops.
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdown join returned while the held connection was open")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health server did not stop after the held connection closed")
 	}
 }
 

@@ -141,9 +141,12 @@ only in an explicitly selected test workload before production use.
 Install the four CRDs from storage's SandboxPolicy API first. The agent needs:
 
 - `kubescape.io`: get/list/watch SandboxPolicy, ClusterSandboxPolicy and
-  SandboxPolicyClasses; get/create SandboxPolicyNodeStatus and update its
-  `status` subresource.
-- Core API: get the node UID; list pods on the node and namespaces for selectors.
+  SandboxPolicyClasses; get/create/list/delete SandboxPolicyNodeStatus and
+  update its `status` subresource. List and delete are for the cleanup of
+  removed nodes (below).
+- `coordination.k8s.io`: create, and get/update the
+  `kubescape-sandbox-nodestatus-gc` Lease in the agent namespace.
+- Core API: get the node UID; list Nodes for the cleanup of removed nodes; list pods on the node and namespaces for selectors.
 - Storage API: get referenced ContainerProfiles read-only.
 - Restart survival: get its own pod, and get/list/watch DaemonSets (`apps`) in
   the agent namespace, to tell an uninstall from a restart at shutdown.
@@ -153,6 +156,53 @@ Install the four CRDs from storage's SandboxPolicy API first. The agent needs:
 This change does not grant chart RBAC, change a chart version or store policy in
 SQLite/files. Kubernetes owns the CRD objects. Per-policy/node status resources
 are output; the agent does not write parent aggregate status.
+
+### Reports of removed nodes
+
+Each report is named from the policy UID and the node UID. Its only
+ownerReference is the policy, so Kubernetes deletes the report when the policy
+goes. Kubernetes keeps an object while any of its owners exists. Thus a Node
+ownerReference next to the policy one cannot remove the report of a removed
+node. Without a cleanup, every removed node (for example, a node that an
+autoscaler removed) leaves one report per policy.
+
+One agent removes these reports. The agents elect it with the
+`kubescape-sandbox-nodestatus-gc` Lease in the agent namespace. Every 10 minutes
+the elected agent:
+
+1. Lists the Nodes. It stops when the list is empty.
+2. Lists the reports in pages of 500.
+3. Keeps a report whose `spec.nodeRef.uid` is a listed Node, or that has no node
+   reference. It skips a report that is already being deleted (it has a
+   `deletionTimestamp`); such a report does not count as progress.
+4. Gets the Node by `spec.nodeRef.name`, once for each node UID. It keeps the
+   report when that Node exists with the same UID, or when the lookup fails.
+5. Deletes the report with UID and resourceVersion preconditions.
+
+The cleanup uses its own API client (5 QPS, burst 10), so a large first pass
+does not slow the agent's other requests. A first pass over 20,000 reports of
+removed nodes takes more than an hour. When the list continue token expires
+during a pass, the pass lists again from the start, but only after it deleted a
+report since the last start. Otherwise the pass stops with the error and the
+next pass runs at its scheduled time. Two agents can both lead for
+a moment; the deletes are idempotent. When any Lease get, create or
+update is forbidden (an older chart, or partial RBAC), the agent logs one
+warning and stops the cleanup until it restarts.
+
+To remove the reports of removed nodes before an agent with this cleanup runs,
+use the commands below. Do not run them when the Node list is empty. A report of
+a node that joins while they run can be deleted; its agent writes it again
+within the 5-minute heartbeat.
+
+```sh
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' > /tmp/live-node-uids
+test -s /tmp/live-node-uids && kubectl get sandboxpolicynodestatuses -A -o json \
+  | jq -r --rawfile live /tmp/live-node-uids '($live | split("\n") | map(select(. != ""))) as $u
+      | .items[] | (.spec.nodeRef.uid // "") as $n
+      | select($n != "" and ($n | IN($u[]) | not))
+      | "\(.metadata.namespace) \(.metadata.name)"' \
+  | xargs -r -n 2 -P 8 sh -c 'kubectl -n "$0" delete sandboxpolicynodestatus "$1" --wait=false'
+```
 
 Each report carries `appliedGeneration`, the oldest policy generation still
 installed on the node, counting container bindings and privilege pod cgroup
@@ -222,14 +272,62 @@ its bind is then refused (`IoUringHeld`) and its old binding stays enforced but
 its rings open, until it restarts without them). An Audit binding with rings binds; the policy reports
 `Degraded=True` with reason `IoUringHeld`, and the agent logs a warning.
 
-The shared exec engine has 32 binding slots per node (IG product objects), so at
-most 32 containers per node are exec-enforced. Its maps lock about 55 MiB of
-kernel memory per node, whatever the number of bound containers. The 33rd exec
-binding is refused (IG `ErrSharedBindingCapacity`): the container runs without
-exec enforcement,
+The shared exec engine loads `sandboxPolicyExecBindingSlots` binding slots per
+node (1 to 32, default 32; see [CONFIGURATION.md](../CONFIGURATION.md#sandbox-policy-exec-binding-slots)).
+At most that many containers per node are exec-enforced. The product object
+(`g19pkg512`) is the same for every count: IG sizes its maps for the count at
+load (`ProfileWithBindings`), so they lock about 2 MiB plus 2.4 MiB per slot of
+kernel memory, about 78 MiB at 32. That memory is locked whatever the number of
+bound containers. Each binding has a TASK share of 512 (it was 128 before
+`g19pkg512`): at most 512 processes and threads of one container are tracked at
+once, and the own-limit text reads "N of 512". The count is read at engine
+start, so a change needs an agent restart, and an invalid count fails the
+start. The exec binding after the last slot is refused (IG
+`ErrSharedBindingCapacity`): the container runs without exec enforcement,
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
-other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
+other sections binds those, and reports `ProtectionUnconfirmed`, with a
+condition `ExecBindingCapacity` (reason `ExecBindingCapacityExhausted`) that
+carries the refusal message. The message names who holds the node's slots at
+the refusal, counts first:
+
+```
+exec slots at the refusal: 2 bound in this namespace, 14 bound in other namespaces,
+1 removed with cleanup pending, 1 being bound (may hold a slot), 1 refused adoption(s)
+with no live binding, at least 13 of 32 held by IG with no live node-agent binding
+(removed route retained or recycling); held in this namespace: web-0/app, web-1/app; ...
+```
+
+Only bindings in the refused container's namespace are named (pod/container,
+at most 8, then `+N more`), because the status is stored in the policy's
+namespace. Bindings in other namespaces are only counted. The last count is
+the slot count the node loaded (`NodeEnforcer.BindingSlots`, "of N") minus every slot node-agent can attribute: its own
+sessions whose route slot IG reports reserved (bound, or removed with cleanup
+pending), and the refused adoptions that
+IG reports with no live binding (`AdoptionReport`), one per slot. A
+`MigratedAfterRelease` report is not counted: IG keeps it until node teardown,
+but its slot is already recycled. A report on a slot that a live binding holds
+now is not counted either. A session whose refused adoption IG already
+released holds no route slot: it is not counted or named, only logged
+(`released, holds no route slot`). While the node is not live, IG reports no
+slot for any session, so each one counts as "bound with slot unknown (may hold a
+slot)". The refusal waits at most 200 ms (less near the caller's deadline) for
+these reads, because a session's read waits while another caller publishes on
+it. A session not read in time also counts as "slot unknown", and so does the
+adoption report ("refused adoptions unknown"). With any unknown slot the last
+count reads `at least`. At most one collection of these reads runs per node. A
+refusal made while one is still blocked reads nothing and reports every
+session as "slot unknown". IG does not list the other
+slots it holds, so these slots are counted but never named or guessed. A
+binding still being bound may not hold a slot yet. Each one is subtracted, and
+then the count reads `at least`. It is exact when no binding is being bound.
+When the adoption report cannot be read, the message says `refused adoptions
+unknown`, never 0, and those slots are part of the last count. The counts are a
+snapshot taken just after IG refused, so a slot freed and taken again in
+between can move from one count to another. The counts fit the condition
+bound (512 characters). The names can be cut there (`truncated` is set).
+`status.error` (up to 2048 characters) carries them too. The agent logs every holder (namespace, pod,
+container, state), across all namespaces, at most once a minute. A slot frees
 when a binding is removed and its route is recycled. A refused adoption (for
 example an early fork, or IG's root contract refusal of an init that chrooted
 or left the host user namespace after node-agent's last lease Check) frees its
@@ -556,8 +654,8 @@ be one of IG's product objects, on every kernel alike.
 
 ### Compiled-in enforcement images
 
-The agent runs one exec product image, `enforce-exec-shared:g19pkg128`
-(profile `g19pkg128`), and ships it inside the agent image's `tracers.tar`.
+The agent runs one exec product image, `enforce-exec-shared:g19pkg512`
+(profile `g19pkg512`), and ships it inside the agent image's `tracers.tar`.
 A product image is kernel-neutral (one CO-RE object per profile and
 architecture), so the same image runs on every admitted kernel. Its index has
 one manifest per architecture. No digest of it is kept in this repository or
@@ -565,14 +663,14 @@ in IG: the agent image build records the manifests of the archive it ships
 in the agent binary.
 
 - The name and the profile (`SharedProfile`) are IG's
-  `fullruntime.SharedProductImages()` entry for `g19pkg128`.
+  `fullruntime.SharedProductImages()` entry for `g19pkg512`.
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
   `cmd/productimages`, which builds the image twice and fails unless both
   builds are identical; it runs in the IG checkout because the digests
   depend on IG's own module versions), imports the layout into ig's local
-  store and exports `enforce-exec-shared:g19pkg128` into `tracers.tar` next
+  store and exports `enforce-exec-shared:g19pkg512` into `tracers.tar` next
   to the other gadgets. It needs git, docker, go and `sudo ig`.
 - `make check-product-images` first fails unless the exec product image in
   `tracers.tar` has the manifests of the archive built for the pinned IG
@@ -756,6 +854,61 @@ the agent: it is reported as above, with the reason (it wraps
   of the exec mode between Audit and Strict on a running container already
   needs a restart where the live switch does not apply (IG
   `ErrSharedClassChange`, reason `ExecModeSwitchRestartRequired`).
+- **`ExecForkedBeforeBind`: a refusal that a restart repeats.** IG's first
+  adoption pass refuses a cgroup that holds tasks besides the published
+  init's thread group (IG `AdoptionIdentity`: "pass 1 found tasks that are
+  not the init's"). Without the [NRI start gate](#nri-start-gate-exec-bound-before-the-container-starts)
+  (the default) node-agent binds a container after it started, so a workload
+  that forks at start (for example `command: ["/bin/sh", "-c"]` with
+  `args: ["sleep 20; ..."]`) is refused, and so is one with more threads than
+  IG's TASK quota, or one that was running when node-agent restarted. The
+  binding is terminal as above (`ExecBindingTerminalError`, marked
+  `ForkedBeforeBind`), but a restart repeats the refusal, so its policy
+  reports Ready False with reason `ExecForkedBeforeBind` in place of
+  `ExecBindingTerminal`, with the same precedence, in either mode:
+  - Audit: "exec coverage ended for N container(s) of this policy: IG refused
+    to adopt them because they had processes besides their init when
+    node-agent bound them after start (...); a restart repeats this: enable
+    the NRI start gate (sandboxPolicyStartGateEnabled, containerd 2.0 or
+    later) so exec is bound before the container starts". Nothing is blocked.
+  - Strict: "IG refused to adopt N container(s) of this policy because ...:
+    exec is not enforced as written, their execs and forks fail closed (the
+    container may crash-loop), and a restart repeats this: enable the NRI
+    start gate ...". IG holds the route latched until the cgroup is empty, so
+    the container's next fork or exec fails (`/bin/sh: Cannot fork`), and with
+    the exec restart fence every restart fails at its entrypoint
+    (`exec /bin/sh: operation not permitted`): the pod crash-loops.
+  A policy whose terminal bindings are not all `ForkedBeforeBind` (one route
+  withdrawn, another refused) reports `ExecBindingTerminal` with its restart
+  advice. The reason is kept while the refused container's pod exists, also
+  between the restarts of a crash-looping container, when the container has
+  no binding and its policy would otherwise report Ready True ("No selected
+  running containers"): node-agent records the refusal per pod UID,
+  container name and policy (`Controller.forkRefusals`), and reports each
+  record its refresh did not see as that policy's failure. A record is
+  dropped when that container binds with no error, its policy is removed (or invalid,
+  set to `off`, or loses its exec section), its policy no longer selects the
+  container (its `containers` list or its selectors, matched against the
+  pod's and the namespace's current labels), or its pod
+  is gone (deleted; a new pod of the same name has another UID). A record
+  made in a pass is never dropped in that pass. The pod and its namespace
+  are read from the API (`PodPresent`), never from a cache, whose labels can
+  lag the API either way: only a not-found pod or another UID drops the
+  record as gone, and a selector mismatch drops it only on the labels that
+  read returned; an error on either read keeps the record (the refusal's
+  own labels may be older than the edit). All the API reads of one pass
+  share one 2 s deadline (`forkRefusalPassTimeout`): once it expires, the
+  rest fail at once and their records are kept. A kept record reports the
+  message of its policy's current mode (the Strict message once the policy is
+  Strict for exec, the Audit one once it is Audit), without waiting for the
+  container's next bind. Known limit: the records are in memory, so
+  after a node-agent restart a container that is between restarts reports
+  what its live bindings say until it is refused again. A pod that ended but
+  is not deleted (a failed Job pod) keeps its policy at this reason until it
+  is deleted. Action: enable the start gate on nodes with containerd 2.0 or
+  later. With the gate on, a Strict pod whose only Strict section is exec is
+  admitted only while the exec restart fence is active and adopted, and
+  refused without it (D2); its exec is then bound at `StartContainer`.
 - **`ExecStrictEligible` (informational).** A policy (not `off`) edited
   from Audit to Strict whose running containers on this node still run
   their Audit route after the refresh gets this condition; it does not
@@ -3081,7 +3234,11 @@ Not covered:
 
 - A pod that starts while node-agent is down is not enforced until node-agent
   is back and binds it. A restarted container of an existing pod is covered
-  through the pinned pod cgroup bindings.
+  through the pinned pod cgroup bindings. With the start gate enabled and
+  the runtime's `required_plugins` naming it (containerd 2.2 or later), the
+  runtime refuses container creates until the gate registers, so such a
+  pod's containers start only once the gate can judge them (see
+  [Real-runtime run](#real-runtime-run-a-restart-with-required_plugins)).
 - Another loader of the same gadget on the node (a surge pod, `ig run`) shares
   the pinned state. This assumes one node-agent per node at a time, as a
   DaemonSet runs it.
@@ -3371,14 +3528,28 @@ if the container is then an Audit container whose start-time bind is refused
 before its census row is rewritten, its exec is denied by the pod's fallback
 until that refresh. A failed Audit exec bind is recorded
 for that container: the pod stays listed `NotStartGated`, naming it, until
-that container binds, is removed, or the pod goes away or becomes
-Unselected. Another container's start does not clear it.
+that container (or a later instance of its name, after a restart) binds or
+fails again, that instance is removed, or the pod goes away or becomes
+Unselected. Another container's start does not clear it, nor does the
+removal of an earlier instance of the same name (the record is per container
+ID).
 
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
-"requires the exec restart fence". A Strict pod whose only enforcement is exec
-(no privilege, network or file section) stays refused (D1), with or without
-the fence. Pre-existing tasks are never adopted (owner OD-3(a)).
+"requires the exec restart fence". A Strict pod whose only Strict section is exec
+(no privilege, network or file section, and every gate-Strict policy of the pod
+is Strict for exec) is admitted while the fence is active and adopted, and
+refused without it (D2). It gets no pod mark: each container's exec route is
+bound at `StartContainer` (only a confirmed bind starts it; the pod is listed
+`NotStartGated` until every such container created so far has bound or been
+removed, counted per container ID: an earlier instance's removal does not
+clear its restarted replacement) and the fence covers it across a node-agent
+restart; before `StartContainer` the container runs nothing. Owner decision,
+2026-12-27: this reverses the earlier ruling that refused such a pod (D1)
+with or without the fence. A Strict pod with no section a pod mark holds whose
+strictness is not in exec (for example an enforce identity section that
+expands to nothing, next to an Audit exec policy; `StrictNotExec`) stays
+refused (D1). Pre-existing tasks are never adopted (owner OD-3(a)).
 
 The next full refresh classifies the container again with every other one:
 the prestart registry feeds its census until the API reports the container
@@ -3540,6 +3711,17 @@ in the gate's last error: after a refused `Configure` or `Synchronize`, the
 connection close that follows (for example "ttrpc: server closed") does not
 replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
+Observed example (the real-runtime run below, before its harness reported
+pod status): after a node-agent restart, a Strict pod that was already
+running, with privilege and exec sections, and whose API status was not
+Running yet, was not bound by the restarted agent's refresh ("not yet
+correlated with a running node pod"). Every `Synchronize` then failed on it
+with "privilege pod rc/slot-sg1: the pod cgroup's entry does not protect it
+as its plan asks, and a pending mark never replaces it", and the gate did
+not register for the 90 s the run waited. That pod holds registration, and
+with `required_plugins` every container create on the node, until the
+kubelet reports it Running and a refresh binds it.
+
 **A refused pod with no container does not block registration (FU-N4-1).**
 containerd's `required_plugins` check guards container creates only, not pod
 sandboxes. While the plugin is away (a node-agent restart, for example),
@@ -3696,7 +3878,7 @@ that is not `Off`:
 - while `Unavailable`: condition `StartGateUnavailable` `True`, naming the
   runtime, the last error (cut at 120 characters, with its time) and the
   gaps of a node
-  without the gate: an early fork or in-place restart is refused adoption (Strict then
+  without the gate: an early fork or in-place restart is refused adoption (`ExecForkedBeforeBind`; Strict then
   denies the container's execs, Audit misses them), pods created while
   node-agent is down run unenforced until bound, and the runtime's
   `required_plugins` cannot require the gate. Slot loss on a refused adoption
@@ -3709,6 +3891,17 @@ that is not `Off`:
   a stop report keeps its `AgentStopping` Ready. An Audit policy gets only the
   condition. The Strict demotion is node-wide: it does not wait for a pod to be
   selected, since the next pod created would start without the gate.
+- with the gate off (not built, or `sandboxPolicyStartGateEnabled` unset, the
+  default): a policy that is Strict for exec (enforce with exec rules, or an
+  exec rule or default overridden to enforce; a report whose caller did not
+  say counts as Strict) is `Degraded` with reason `ExecBoundAfterStart`,
+  whose message names the start gate: exec is bound after each container
+  starts, so a container that forks before its bind is refused and its execs
+  fail closed (it may crash-loop). Ready is unchanged. An Audit exec policy,
+  a policy with no Strict exec and an Off policy get nothing. A gate that is
+  configured but failed to enable is not off: it reports `Unavailable` above,
+  and never `ExecBoundAfterStart`. Owner decision 3 on SUB-10285; the gate
+  stays off by default.
 
 **Pods created or started ungated (`UngatedStart`).** A pod whose container the
 runtime created while the gate was not connected stays visible after the
@@ -3958,6 +4151,68 @@ that nothing untaints.
 |---|---|---|
 | `node_agent.sandbox_policy.start_gate.state` | `state`: `Connected`, `Connecting`, `Unavailable` | 1 for the current state, 0 for the others |
 | `node_agent.sandbox_policy.start_gate.disconnects.total` | none | Registered NRI connections the gate lost |
+
+### Real-runtime run: a restart with `required_plugins`
+
+`TestStartGateRestartE2EKernel` (see
+[sandbox-policy-kernel-e2e.md](sandbox-policy-kernel-e2e.md#nri-start-gate-across-a-node-agent-restart-teststartgaterestarte2ekernel))
+runs the gate on real containerd with NRI. It ran on an AL2023 VM
+(6.12.113, x86, 4 vCPU, containerd 2.3.7, runc 1.4.3, IG `a35c76099fea`).
+The agent was the real `Service` (shared exec engine, privilege section,
+active exec restart fence, the gate) with fake Kubernetes clients, so it is
+not the full node-agent. The policy was enforce: exec default allow with
+`/tmp/x/true` denied, plus a privilege section, without which a Strict exec
+policy is refused (D1). The pods were CRI pods under a kubelet pod cgroup,
+created with crictl (`pods.sh`), which retried a refused container create
+every 0.5 s, as the kubelet retries it.
+
+- **With `required_plugins` naming the gate** (the default validator
+  enabled, `required_plugins = ['10-kubescape-start-gate']`): the agent was
+  stopped (SIGTERM). A selected pod's sandbox was then created (Ready), and
+  each container create was refused with `validator "00-default-validator"
+  rejected container adjustment, reason: validation error: required plugin
+  "10-kubescape-start-gate" not present`: 40 refusals in the 21 s before
+  the gate registered. The restarted agent's first `Synchronize` failed (no
+  classification snapshot yet) and the gate registered on the retry 1 s
+  later, 6.1 s after the agent started. The next retried create went
+  through, and the container ran 0.4 s after the registration. The container's first exec of the denied path
+  failed with rc 126 and an enforced deny verdict (rule `deny-x`,
+  `matching_rule`); the allowed path ran. A pod created while the gate was
+  connected gave the same result.
+- **Without `required_plugins`** (containerd's default): with the agent
+  stopped, the pod started in 0.5 s and the denied path ran (rc 0, no
+  verdict). That is the gap stated above. In this run the restarted agent
+  then bound the running container (its init had no live child), and the
+  same exec was denied 15 s after the gate registered. A container whose
+  entrypoint had forked by then is refused adoption instead
+  (`ExecForkedBeforeBind`, see the gaps of a node without the gate).
+- **Latency for pods that no policy selects**: `crictl create` plus `start`
+  of a pod in a namespace with no policy, 30 runs per mode after one warm-up
+  pod, the readiness wait not counted. Two runs, median / p95 in ms:
+
+  | Mode | Run 1 | Run 2 |
+  |---|---|---|
+  | no agent | 74 / 145 | 66 / 129 |
+  | agent, gate off | 98 / 165 | 67 / 124 |
+  | agent, gate on, `required_plugins` | 83 / 131 | 66 / 124 |
+
+  The create step alone had a median of 15 to 16 ms in every mode; the
+  spread is in the start step and varies between runs more than between
+  modes. `crictl runp` had a median of 90 to 104 ms in every mode. No
+  latency from the gate was measurable at this resolution on this VM.
+
+After #1457 (exec-only Strict gating, pending and settle) was merged, all
+three cases were run again at the same IG pin, with the same results:
+40 refusals, the gate registered 6.1 s after the agent started (after the
+same "no classification snapshot yet" retry), and the first exec was
+refused (rc 126, enforced). Without `required_plugins` the pod started
+during the outage in 0.5 s and the denied path ran. Latency, create plus
+start median / p95: 61 / 115 ms with no agent, 65 / 106 ms with the gate
+off, 63 / 123 ms with the gate on.
+
+Not covered by this run: EKS nodes (kubelet, the node-agent DaemonSet and
+chart), arm64, and pods that a Strict policy selects whose entrypoint forks
+during the outage.
 
 ## Node-local fence provisioning (active fence)
 
@@ -4668,11 +4923,19 @@ builds the three gadget images, exports them, compiles the test binaries
   a renamed or removed case cannot leave it green.
 
 The VM's root file system is the runner's (vimto shares it read-only), so
-the commands the tests run in a container are the runner's. The job pins
-`ubuntu-24.04`: the tests match the GNU coreutils message for EPERM
-("Operation not permitted"), and the uutils coreutils of Ubuntu 26.04 print
-"Permission denied" for EPERM too. The job runs vimto with stdin from
-`/dev/null`: with the runner's stdin pipe, vimto never starts the command.
+the commands the tests run in a container are the runner's. The job runs on
+`ubuntu-latest`. The file suites do not read the message of a denied
+command: the coreutils differ between runners (the uutils of Ubuntu 26.04
+print EPERM as "Permission denied", as GNU coreutils print EACCES). A deny
+is a command that fails while the gadget makes an enforced deny verdict of
+a path the command names, or a pathless deny (a fault, the root barrier, an
+unresolved path) where the test then checks that verdict (`judgeDenied` in `pkg/ebpf/gadgets/enforce_file/runtime/denied_test.go`,
+checked by `TestJudgeDenied` in the unit tests). The program clears the path
+of a verdict when another task on the CPU overwrote its path scratch, so a
+named command whose only denies have no path is run again, up to 3 times;
+the commands the tests deny are safe to repeat. The job runs vimto with
+stdin from `/dev/null`: with the runner's stdin pipe, vimto never starts
+the command.
 
 The job sets `CI`, so a test whose fixture or kernel feature is missing fails
 instead of skipping (`skipOrFail` in each suite). The tests the VM cannot run
@@ -4998,9 +5261,9 @@ or inside the window, keeps the hold. Strict
 is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
-and its current use and share ("90 of 128" — the use may be below the share
+and its current use and share ("90 of 512" — the use may be below the share
 during the window); with several bindings at the limit, the use is labelled as
-the lead's ("ns/p/c uses 90 of 128, and N more"). When the TASK share is full and
+the lead's ("ns/p/c uses 90 of 512, and N more"). When the TASK share is full and
 some of the used slots are exited processes the container's own parent did not
 reap, the text adds "N of the used slots belong to exited processes that the
 container's own parent did not reap", or with several bindings "N used slots

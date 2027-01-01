@@ -24,6 +24,7 @@ To disable the STD OUT exporter, set the following environment variable:
 The SYSLOG exporter is used to send the alerts to a syslog server. This exporter is disabled by default.
 NOTE: The SYSLOG messages format is RFC 5424.
 Over UDP, each datagram is one message. Over TCP, each message has its length in front (octet counting, RFC 6587), so the receiver must accept octet-counted messages.
+In rule and malware alerts, a structured data value that is not valid UTF-8 (for example a process name) is sent as base64, and a `<name>_encoding="base64"` parameter marks it.
 
 To enable the SYSLOG exporter, set the following environment variables:
 - `SYSLOG_HOST`: The host of the syslog server. Example: `localhost:514`

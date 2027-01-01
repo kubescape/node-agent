@@ -178,7 +178,11 @@ func TestEveryOptionCanBeSetFromTheEnvironment(t *testing.T) {
 		if strings.HasPrefix(key, "sandboxPolicy") {
 			continue // the sandbox policy options depend on each other
 		}
-		for _, value := range values[field.Type] {
+		fieldValues := values[field.Type]
+		if key == "alertMetricLabels" {
+			fieldValues = []value{{AlertMetricLabelTargetNamespace + "," + AlertMetricLabelTargetContainer, []string{AlertMetricLabelTargetNamespace, AlertMetricLabelTargetContainer}}}
+		}
+		for _, value := range fieldValues {
 			t.Run(key+"="+value.env, func(t *testing.T) {
 				cfg := loadWithEnv(t, `{}`, map[string]string{strings.ToUpper(key): value.env})
 				assert.Equal(t, value.expected, reflect.ValueOf(cfg).Field(i).Interface())

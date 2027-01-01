@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/nri/pkg/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -218,23 +219,105 @@ func TestS8aNotSelectedAdmits(t *testing.T) {
 	}
 }
 
-// TestS8bStrictExecOnlyStaysRefused (owner ruling): a Strict pod whose only
-// enforcement is exec stays refused (D1) even with the fence active; no
-// bind is tried.
-func TestS8bStrictExecOnlyStaysRefused(t *testing.T) {
-	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+// TestS8bStrictExecOnlyUnderFence (owner decision 2026-12-27, reversing
+// the S8b ruling): a Strict pod whose only Strict section is exec is
+// admitted by every handler while the exec restart fence is active, and
+// its container starts only on a confirmed exec bind. Without the fence it
+// is refused (D2); with a gate-Strict policy that is not Strict for exec
+// (StrictNotExec) it stays refused (D1), with no bind tried.
+func TestS8bStrictExecOnlyUnderFence(t *testing.T) {
+	execOnly := noSections(withExec(sel(true)))
+	handlers := func(p *Plugin) []error {
+		errs := []error{p.RunPodSandbox(t.Context(), testPod("sb7"))}
+		_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
+		return append(errs, err, p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")))
+	}
 	var alerts []Alert
+
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
 	p := configured(t, g, &alerts)
-	errs := []error{p.RunPodSandbox(t.Context(), testPod("sb7"))}
-	_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
-	errs = append(errs, err, p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")))
-	for i, err := range errs {
-		if err == nil || !strings.Contains(err.Error(), "(D1)") {
-			t.Fatalf("handler %d: %v", i, err)
+	for i, err := range handlers(p) {
+		if err != nil {
+			t.Fatalf("fence active: handler %d: %v", i, err)
 		}
 	}
-	if g.count("BindExec") != 0 {
-		t.Fatalf("calls %v", g.calls)
+	if g.count("BindExec") != 1 {
+		t.Fatalf("fence active: calls %v, want one BindExec at StartContainer", g.calls)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("fence active: a confirmed bind left the pod listed: %+v", st)
+	}
+
+	// Two Strict exec containers (#1457 review): the pod stays listed until
+	// both binds confirm, not only the first one's.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	if err := p.RunPodSandbox(t.Context(), testPod("sb7")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer(name)); err != nil {
+			t.Fatalf("two containers: create %s: %v", name, err)
+		}
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); !listed || st.State != StateNotStartGated {
+		t.Fatalf("two containers: after a's bind, status %+v listed %v, want NotStartGated while b is pending", st, listed)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("two containers: after both binds the pod is still listed: %+v", st)
+	}
+	// A pending container that is removed before its start clears too.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	for _, name := range []string{"a", "b"} {
+		if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("two containers, b removed: the pod is still listed: %+v", st)
+	}
+
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{execOnly}, fenceActive: true, bindErr: errors.New("capacity")}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("fence active, bind failed: StartContainer %v, want a refusal", err)
+	}
+	if st, _ := statusOf(p, "pod-uid"); st.State != StateFaulted {
+		t.Fatalf("fence active, bind failed: status %+v, want Faulted", st)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		class sandboxpolicy.PodClassification
+		fence bool
+		want  string
+	}{
+		{name: "no fence", class: execOnly, want: "(D2)"},
+		{name: "strict beyond exec", class: func() sandboxpolicy.PodClassification { c := execOnly; c.StrictNotExec = true; return c }(), fence: true, want: "(D1)"},
+	} {
+		g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.class}, fenceActive: tc.fence, bind: ExecBindResult{Confirmed: true}}
+		p := configured(t, g, &alerts)
+		for i, err := range handlers(p) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: handler %d: %v, want %s", tc.name, i, err, tc.want)
+			}
+		}
+		if g.count("BindExec") != 0 {
+			t.Fatalf("%s: calls %v", tc.name, g.calls)
+		}
 	}
 }
 
@@ -592,5 +675,219 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 				t.Fatalf("BindExec called %d times: %v", n, g.calls)
 			}
 		})
+	}
+}
+
+// TestExecPendingPerInstance (#1457 review): a pending exec bind is tracked
+// per container instance (ID). Removing the last pending container clears
+// the pod's pending-only status (a recorded failure keeps it listed), and
+// the removal of an earlier instance of a restarted container's name clears
+// neither its replacement's pending bind nor its exec bind failure.
+func TestExecPendingPerInstance(t *testing.T) {
+	execOnly := noSections(withExec(sel(true)))
+	instance := func(name, id string) *api.Container { c := testContainer(name); c.Id = id; return c }
+	var alerts []Alert
+	setup := func(t *testing.T, class sandboxpolicy.PodClassification, bindErrs ...error) *Plugin {
+		t.Helper()
+		g := &fakeGate{classes: []sandboxpolicy.PodClassification{class}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, bindErrs: bindErrs}
+		p := configured(t, g, &alerts)
+		if err := p.RunPodSandbox(t.Context(), testPod("sb7")); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(t *testing.T, p *Plugin, c *api.Container) {
+		t.Helper()
+		_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), c)
+		must(t, err)
+	}
+	listed := func(p *Plugin) bool { _, ok := statusOf(p, "pod-uid"); return ok }
+
+	t.Run("start a, then remove b", func(t *testing.T) {
+		// Start A, then remove B before it starts: unlisted.
+		p := setup(t, execOnly)
+		create(t, p, testContainer("a"))
+		create(t, p, testContainer("b"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if !listed(p) {
+			t.Fatal("start a: unlisted while b is pending")
+		}
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")))
+		if st, ok := statusOf(p, "pod-uid"); ok {
+			t.Fatalf("b removed: the pod is still listed: %+v", st)
+		}
+
+	})
+	t.Run("failure recorded", func(t *testing.T) {
+		// The same with a recorded exec bind failure: still listed.
+		p := setup(t, execOnly)
+		create(t, p, testContainer("a"))
+		create(t, p, testContainer("b"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		p.setExecFailure("pod-uid", testContainer("c"), "capacity")
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("b")))
+		if !listed(p) {
+			t.Fatal("b removed with a failure recorded: unlisted")
+		}
+
+	})
+	t.Run("restarted b pending", func(t *testing.T) {
+		// A restarted b: the old instance's removal keeps the new one pending.
+		p := setup(t, execOnly)
+		create(t, p, instance("b", "c-b-1"))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		create(t, p, instance("b", "c-b-2"))
+		create(t, p, testContainer("a"))
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if !listed(p) {
+			t.Fatal("old b removed, a started: unlisted while the new b is pending")
+		}
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-2")))
+		if st, ok := statusOf(p, "pod-uid"); ok {
+			t.Fatalf("new b bound: the pod is still listed: %+v", st)
+		}
+
+	})
+	t.Run("restarted b failure", func(t *testing.T) {
+		// An Audit b whose two instances' binds failed: the old instance's
+		// removal keeps the new one's failure, so a's bind does not unlist it.
+		capacity := errors.New("capacity")
+		p := setup(t, noSections(withExec(sel(false))), capacity, capacity, nil)
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), instance("b", "c-b-2")))
+		must(t, p.RemoveContainer(t.Context(), testPod("sb7"), instance("b", "c-b-1")))
+		must(t, p.StartContainer(t.Context(), testPod("sb7"), testContainer("a")))
+		if st, ok := statusOf(p, "pod-uid"); !ok || !strings.Contains(st.Reason, "container b: ") {
+			t.Fatalf("old b removed: status %+v listed %v, want the new b's failure", st, ok)
+		}
+	})
+}
+
+// TestExecFailureNoteLeavesWithTheFailure (#1457 review): the shown reason
+// names only the exec bind failures recorded now. A's Audit bind failed; its
+// policy moved to Strict exec under the fence; the replacement A binds while
+// sibling B is pending: the pod stays listed NotStartGated with its own
+// reason and no longer names A's old failure, and goes once B is removed.
+func TestExecFailureNoteLeavesWithTheFailure(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(false)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, bindErrs: []error{errors.New("capacity")}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	pod := testPod("sb7")
+	old, replacement := testContainer("a"), testContainer("a")
+	replacement.Id = "c-a-2"
+	if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), pod, old); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := statusOf(p, "pod-uid"); !strings.Contains(st.Reason, "container a: ") {
+		t.Fatalf("Audit a failed: status %+v, want its failure named", st)
+	}
+	g.mu.Lock()
+	g.classes, g.classified = []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, 0
+	g.mu.Unlock()
+	for _, c := range []*api.Container{replacement, testContainer("b")} {
+		if _, _, err := p.CreateContainer(t.Context(), pod, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.StartContainer(t.Context(), pod, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated || st.Reason != reasonNoMarkSection {
+		t.Fatalf("replacement a bound, b pending: status %+v listed %v, want NotStartGated %q", st, ok, reasonNoMarkSection)
+	}
+	if err := p.RemoveContainer(t.Context(), pod, testContainer("b")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); ok {
+		t.Fatalf("b removed: the pod is still listed: %+v", st)
+	}
+}
+
+// TestExecPendingClearedByStartWithoutExec (CodeRabbit #1457): a Strict
+// exec-only container is pending from its CreateContainer; the policy then
+// swaps exec for a section a pod mark holds, and the container starts on
+// the marked path, which binds no exec. Its start ends its pending bind: the
+// pod is unlisted once no sibling is pending.
+func TestExecPendingClearedByStartWithoutExec(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d containers", n), func(t *testing.T) {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}, confs: conf(sandboxpolicy.PodSectionConfirmed, true)}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			pod := testPod("sb7")
+			if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			names := []string{"a", "b"}[:n]
+			for _, name := range names {
+				if _, _, err := p.CreateContainer(t.Context(), pod, testContainer(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.mu.Lock()
+			g.classes, g.classified = []sandboxpolicy.PodClassification{sel(true)}, 0
+			g.mu.Unlock()
+			for i, name := range names {
+				if err := p.StartContainer(t.Context(), pod, testContainer(name)); err != nil {
+					t.Fatal(err)
+				}
+				st, listed := statusOf(p, "pod-uid")
+				if last := i == n-1; listed == last {
+					t.Fatalf("%s started (last %v): status %+v listed %v", name, last, st, listed)
+				}
+			}
+			if g.count("BindExec") != 0 {
+				t.Fatalf("calls %v, want no exec bind", g.calls)
+			}
+		})
+	}
+}
+
+// TestExecPendingStartKeepsItsOwnStatus (CodeRabbit #1457): a pending exec
+// container whose policy became HTTP-only (no exec, no section a pod mark
+// holds, not gate-Strict) before its start is admitted as NotStartGated,
+// the status that classification gets directly. Ending the pending wait
+// keeps it; only a status the wait alone kept goes.
+func TestExecPendingStartKeepsItsOwnStatus(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	pod := testPod("sb7")
+	if err := p.RunPodSandbox(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.CreateContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	g.classes, g.classified = []sandboxpolicy.PodClassification{noSections(sel(false))}, 0
+	g.mu.Unlock()
+	if err := p.StartContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated || st.Reason != reasonNoMarkSection {
+		t.Fatalf("HTTP-only start: status %+v listed %v, want NotStartGated %q", st, ok, reasonNoMarkSection)
+	}
+	if len(p.execPending) != 0 {
+		t.Fatalf("pending %v, want the start to end the wait", p.execPending)
+	}
+	// Direct HTTP-only admission, for comparison: listed the same.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(sel(false))}}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), pod, testContainer("a")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := statusOf(p, "pod-uid"); !ok || st.State != StateNotStartGated {
+		t.Fatalf("direct HTTP-only start: status %+v listed %v", st, ok)
 	}
 }

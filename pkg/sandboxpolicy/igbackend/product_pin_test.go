@@ -55,7 +55,7 @@ func TestSectionPinsCoverProductArches(t *testing.T) {
 // recorded manifest digest (a build that recorded none) is refused before
 // the index is read.
 func TestSelectSharedManifestRefusesEmptyPin(t *testing.T) {
-	_, err := selectSharedManifest(context.Background(), nil, "enforce-exec-shared:g19pkg128", "", goruntime.GOARCH)
+	_, err := selectSharedManifest(context.Background(), nil, "enforce-exec-shared:g19pkg512", "", goruntime.GOARCH)
 	if err == nil || !strings.Contains(err.Error(), "no recorded manifest for "+goruntime.GOARCH) {
 		t.Fatalf("err %v, want a refusal naming the missing digest", err)
 	}

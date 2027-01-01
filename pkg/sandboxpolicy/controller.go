@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -55,6 +56,15 @@ type Options struct {
 	// hook canary does not prove to run. It is called at every status write
 	// of a Ready-capable section. Nil: no report.
 	HooksUnproven func(section string) HooksUnproven
+	// PodPresent reports whether the pod namespace/name with this UID still
+	// exists, with its labels and its namespace's labels, read from the API
+	// (an error: unknown, the record is kept). It must not answer from a
+	// cache: one that lags the binding snapshot can drop a refusal its policy
+	// still selects, or keep one it no longer does. It bounds forkRefusals: a
+	// refusal is kept only while its pod exists and its policy still selects
+	// its container. The integration always sets it when it has a Kubernetes
+	// client. Nil (tests, no client): no refusal is kept past its container.
+	PodPresent func(ctx context.Context, namespace, name string, uid types.UID) (podLabels, namespaceLabels map[string]string, present bool, err error)
 	// ExecFence coordinates the exec restart fence (nil: none).
 	ExecFence ExecFence
 	// ExecRestartFence: the exec restart fence is active on this node
@@ -173,6 +183,16 @@ type Controller struct {
 	bindings    map[string]Binding
 	active      map[string]installed
 	withdrawals map[string]installed
+
+	// forkRefusals: the containers whose exec binding IG refused as
+	// ForkedBeforeBind, per pod, container name and policy (value: the
+	// selection metadata).
+	// A crash-looping refused container has no binding between restarts;
+	// the record keeps its policy at ExecForkedBeforeBind meanwhile. It is
+	// dropped when that container binds without error, its policy is gone,
+	// or its pod is gone (PodPresent: a deleted pod, or a new pod of the
+	// same name, which has another UID).
+	forkRefusals map[forkRefusal]forkRecord
 	// supersededOff holds the running containers whose tombstone skipped
 	// its fence Off step for a replacement exec plan (reconcile), until
 	// that plan commits, the step is done, or the container is gone.
@@ -1088,7 +1108,7 @@ func (c *Controller) writeStatus(ctx context.Context, p desiredPolicy, report *a
 		}
 		c.lastExecReports[p.identity.UID] = report.DeepCopy()
 	}
-	return c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report)
+	return c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, p.hasExec()), p.execStrict()), p.gateClass()), report)
 }
 
 // errExecStatusNotReported: an exec policy whose report this controller has
@@ -1142,7 +1162,7 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 			// The census behind it is not current.
 			report.Status.Conditions = slices.DeleteFunc(report.Status.Conditions, func(c metav1.Condition) bool { return c.Type == ExecStrictEligible })
 		}
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, true), p.execStrict()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}
@@ -1268,7 +1288,7 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
-		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExecStrict(WithPolicyExec(ctx, p.hasExec()), p.execStrict()), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}
@@ -1346,33 +1366,38 @@ func parsePolicy(u *unstructured.Unstructured) desiredPolicy {
 	return p
 }
 
-// HTTPPolicy is a valid policy with an http section, as the gateway redirect
-// needs it: who it is, whether it binds anything, and its fail posture.
+// HTTPPolicy is a valid policy as the gateway redirect needs it: who it is,
+// whether it binds anything, its fail posture, and whether it has an http
+// section. A policy without one binds a prepared pod for observation.
 type HTTPPolicy struct {
 	Identity PolicyIdentity
 	// Off: spec.mode is "off".
 	Off bool
 	// Deny: http.onUnavailable is "deny".
-	Deny   bool
+	Deny bool
+	// HTTP: the policy has an http section.
+	HTTP   bool
 	policy desiredPolicy
 }
 
 // Selects reports whether the policy selects the container b belongs to.
 func (p HTTPPolicy) Selects(b Binding) bool { return p.policy.matches(b) }
 
-// HTTPPolicies returns the policies with an http section from the last
-// listing. A policy that does not decode or validate is left out: it binds
-// nothing.
+// HTTPPolicies returns the policies from the last listing, with or without an
+// http section. A policy that does not decode or validate is left out: it
+// binds nothing. A policy without an http section has posture allow.
 func (c *Controller) HTTPPolicies() []HTTPPolicy {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []HTTPPolicy
 	for _, object := range c.objects {
 		p := parsePolicy(object)
-		if p.err != nil || p.spec.HTTP == nil {
+		if p.err != nil {
 			continue
 		}
-		out = append(out, HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, Deny: p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny, policy: p})
+		h := HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, HTTP: p.spec.HTTP != nil, policy: p}
+		h.Deny = h.HTTP && p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny
+		out = append(out, h)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Identity.UID < out[j].Identity.UID })
 	return out
@@ -1739,6 +1764,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 	complete := true
+	touched := map[forkRefusal]bool{}
 	for key, binding := range c.bindings {
 		if c.bindingRetiring(key, binding) {
 			complete = false
@@ -1846,6 +1872,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// ended unknown.
 			backendErr = switchState(backendErr, state)
 		}
+		// The policies that failed before the backend (prepare, a held
+		// route): this pass says nothing about their refusal records.
+		notBound := maps.Clone(failedHere)
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			kept := keptAuditPolicies(old, hasOld, plan, backendErr)
@@ -1865,6 +1894,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				policyErrors[uid] = errors.Join(policyErrors[uid], backendErr)
 			}
 		}
+		c.noteForkRefusals(binding, selected, backendErr, notBound, touched)
 		for uid := range failedHere {
 			failedBindings[uid]++
 		}
@@ -1924,6 +1954,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
+	c.keptForkRefusals(ctx, policies, touched, policyErrors)
 	c.refreshStrictEligibility()
 	if c.writer != nil {
 		for _, p := range policies {
@@ -3110,4 +3141,101 @@ func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool
 	}
 	b, ok := (*m)[containerID]
 	return b, ok
+}
+
+// forkRefusalPassTimeout bounds all of one pass's PodPresent reads together
+// (keptForkRefusals).
+const forkRefusalPassTimeout = 2 * time.Second
+
+// forkRefusal is one container's exec refusal that a restart repeats
+// (Controller.forkRefusals).
+type forkRefusal struct {
+	pod       types.UID
+	container string
+	policy    types.UID
+}
+
+// forkRecord is a kept refusal: the binding's selection metadata (pod,
+// container, labels), against which the current policy is matched again
+// before the refusal is reported.
+type forkRecord struct {
+	binding Binding
+}
+
+// noteForkRefusals records the ForkedBeforeBind refusal of binding for each
+// selected exec policy, or drops its records when the binding had no error.
+// A policy in notBound (it failed to prepare, or its route is held) was not
+// bound by this pass: its record is neither refreshed nor dropped, and
+// keptForkRefusals rechecks it. touched collects the records this pass
+// refreshed.
+func (c *Controller) noteForkRefusals(binding Binding, selected []desiredPolicy, err error, notBound map[string]bool, touched map[forkRefusal]bool) {
+	var terminal *ExecBindingTerminalError
+	forked := errors.As(err, &terminal) && terminal.ForkedBeforeBind
+	for _, p := range selected {
+		if notBound[string(p.identity.UID)] {
+			continue
+		}
+		k := forkRefusal{pod: binding.PodUID, container: binding.ContainerName, policy: p.identity.UID}
+		touched[k] = true
+		switch {
+		case forked && p.hasExec() && c.options.PodPresent != nil:
+			if c.forkRefusals == nil {
+				c.forkRefusals = map[forkRefusal]forkRecord{}
+			}
+			c.forkRefusals[k] = forkRecord{binding: Binding{PodUID: binding.PodUID, Namespace: binding.Namespace, PodName: binding.PodName,
+				ContainerName: binding.ContainerName, Kind: binding.Kind, PodLabels: binding.PodLabels, NamespaceLabels: binding.NamespaceLabels}}
+		case err == nil:
+			delete(c.forkRefusals, k)
+		}
+	}
+}
+
+// keptForkRefusals drops the records whose policy or pod is gone, or whose
+// policy no longer selects the container, and reports each remaining one
+// this pass did not refresh (its container is between restarts) as its
+// policy's ExecForkedBeforeBind failure. A record this pass refreshed came
+// from a live binding of the snapshot: it is never dropped here.
+func (c *Controller) keptForkRefusals(ctx context.Context, policies []desiredPolicy, touched map[forkRefusal]bool, policyErrors map[string]error) {
+	desired := map[types.UID]bool{}
+	byUID := map[types.UID]desiredPolicy{}
+	// strict: the policy is Strict for exec now. A kept record reports the
+	// message of the policy's current mode, not of the mode at the refusal:
+	// a crash-looping container binds again only after its backoff.
+	strict := map[types.UID]bool{}
+	for _, p := range policies {
+		desired[p.identity.UID] = p.err == nil && p.hasExec() && p.spec.Mode != api.ModeOff
+		strict[p.identity.UID] = p.execStrict()
+		byUID[p.identity.UID] = p
+	}
+	// One deadline for the whole pass: during an API outage each kept record
+	// would otherwise hold the controller lock for its own PodPresent timeout.
+	// Once it expires the remaining reads fail at once (unknown: kept).
+	ctx, cancel := context.WithTimeout(ctx, forkRefusalPassTimeout)
+	defer cancel()
+	for k, rec := range c.forkRefusals {
+		if !desired[k.policy] || c.options.PodPresent == nil {
+			delete(c.forkRefusals, k)
+			continue
+		}
+		if touched[k] {
+			continue
+		}
+		b := rec.binding
+		podLabels, namespaceLabels, present, err := c.options.PodPresent(ctx, b.Namespace, b.PodName, k.pod)
+		if err == nil && !present {
+			delete(c.forkRefusals, k)
+			continue
+		}
+		// The policy (its containers, its selectors) may have moved away
+		// from the container meanwhile; no later bind would clear it then.
+		// Only labels read in this pass decide: on an error the refusal's
+		// own may be older than the policy edit, so the record is kept.
+		if b.PodLabels, b.NamespaceLabels = podLabels, namespaceLabels; err == nil && !byUID[k.policy].matches(b) {
+			delete(c.forkRefusals, k)
+			continue
+		}
+		uid := string(k.policy)
+		policyErrors[uid] = errors.Join(policyErrors[uid], &ExecBindingTerminalError{Audit: !strict[k.policy], ForkedBeforeBind: true,
+			Err: fmt.Errorf("container %s of pod %s has no exec binding now (restarting or exited); IG refused its last binding (AdoptionIdentity)", k.container, k.pod)})
+	}
 }

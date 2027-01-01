@@ -283,9 +283,15 @@ func contentIsDifferent(oldNode, newNode *FileNode) bool {
 	return !oldNode.Ctime.Equal(newNode.Ctime) && !attributesAreDifferent(oldNode, newNode)
 }
 
-// attributesAreDifferent checks if the permissions or the owner differ. The fanotify backend
-// reports both as chmod too.
+// attributesAreDifferent checks if the permissions, the owner or the hard links of a file differ. The
+// fanotify backend reports the permissions and the owner as chmod too.
 func attributesAreDifferent(oldNode, newNode *FileNode) bool {
+	// A new or removed hard link also changes the status change time, but is not a write. A file that
+	// replaces another one has its own links. The link count of a directory changes with its
+	// subdirectories, which are compared one by one.
+	if !newNode.IsDir && isSameFile(oldNode, newNode) && oldNode.Nlink != newNode.Nlink {
+		return true
+	}
 	return os.FileMode(oldNode.Mode)&^os.ModeType != os.FileMode(newNode.Mode)&^os.ModeType ||
 		oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
 }
@@ -296,9 +302,11 @@ func isSameFile(oldNode, newNode *FileNode) bool {
 		os.FileMode(oldNode.Mode).Type() == os.FileMode(newNode.Mode).Type()
 }
 
-// IsWrite checks if the change is a write to a file that stays, not a replaced file
+// IsWrite checks if the change is a write to a file that stays, not a replaced file. If only the
+// status change time is new, it can also be another change, which must not hide a later write.
 func (c *FileChange) IsWrite() bool {
-	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode)
+	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode) &&
+		(c.OldNode.Size != c.NewNode.Size || !c.OldNode.Mtime.Equal(c.NewNode.Mtime))
 }
 
 // ConvertToFimEvents converts file changes to FIM events
@@ -386,27 +394,55 @@ func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
 		return ""
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-	// or a symlink, or another file. A new file can have the inode of the deleted one.
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Ino != node.Inode || uint64(stat.Dev) != node.Device) {
-		return ""
-	}
-	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+	return hashFileIfUnchanged(node, file, file.Stat)
+}
+
+// hashFileIfUnchanged returns the SHA256 hash of the content read from file only if the open file
+// has the sampled identity and version before and after the read. The status change time catches a
+// same-size write with a restored modification time. The stat after the read catches a write during
+// the read, so that the hash never describes different content from the sampled metadata.
+func hashFileIfUnchanged(node *FileNode, file io.Reader, stat func() (os.FileInfo, error)) string {
+	info, err := stat()
+	if err != nil || !matchesSampledFile(node, info) {
 		return ""
 	}
 
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		logger.L().Debug("Could not read file for hashing",
-			helpers.String("path", filePath),
+			helpers.String("path", node.Path),
 			helpers.Error(err))
 		return ""
 	}
 
+	info, err = stat()
+	if err != nil || !matchesSampledFile(node, info) {
+		return ""
+	}
+
 	return fmt.Sprintf("%x", hash.Sum(nil))
+}
+
+// matchesSampledFile checks that info has the identity and version of the sampled node.
+func matchesSampledFile(node *FileNode, info os.FileInfo) bool {
+	if info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	// a symlink, another file or a new file in the inode of the deleted one
+	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Ino != node.Inode || uint64(stat.Dev) != node.Device {
+		return false
+	}
+
+	ctime, hasCtime := statusChangeTime(stat)
+	if hasCtime && !node.Ctime.IsZero() && !ctime.Equal(node.Ctime) {
+		return false
+	}
+
+	return true
 }
 
 // stripHostPath removes the hostPath prefix from a file path

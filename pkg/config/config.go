@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
@@ -41,6 +43,12 @@ const (
 const NodeNameEnvVar = "NODE_NAME"
 const PodNameEnvVar = "POD_NAME"
 const NamespaceEnvVar = "NAMESPACE_NAME"
+
+// Supported optional workload label names for alertMetricLabels.
+const (
+	AlertMetricLabelTargetNamespace = metricsmanager.AlertMetricLabelTargetNamespace
+	AlertMetricLabelTargetContainer = metricsmanager.AlertMetricLabelTargetContainer
+)
 
 // DefaultSyscallPollInterval is SyscallPollInterval's default, matching the pre-PR-#591
 // RuleManager alerting cadence (see pkg/containerwatcher/v2/tracers/syscall.go). Exported so
@@ -159,6 +167,7 @@ type Config struct {
 	SeccompProfileBackend          string                               `mapstructure:"seccompProfileBackend"`
 	EventBatchSize                 int                                  `mapstructure:"eventBatchSize"`
 	AlertDeduplication             AlertDeduplicationConfig             `mapstructure:"alertDeduplication"`
+	AlertMetricLabels              []string                             `mapstructure:"alertMetricLabels"`
 	DNSRuleForwarding              DNSRuleForwardingConfig              `mapstructure:"dnsRuleForwarding"`
 	EventDedup                     EventDedupConfig                     `mapstructure:"eventDedup"`
 	ExcludeJsonPaths               []string                             `mapstructure:"excludeJsonPaths"`
@@ -253,6 +262,12 @@ type SandboxPolicyEngineConfig struct {
 	SharedProfileFile   string `mapstructure:"sandboxPolicySharedProfileFile"`
 	SharedImageProcRoot string `mapstructure:"sandboxPolicySharedImageProcRoot"`
 	SharedImageHostRoot string `mapstructure:"sandboxPolicySharedImageHostRoot"`
+	// ExecBindingSlots is the number of exec binding slots the shared exec
+	// engine loads (sandboxPolicyExecBindingSlots, 1 to
+	// SandboxPolicyExecBindingSlotsMax, default the maximum): at most that many
+	// containers per node are exec-enforced. Read at engine start, so a change
+	// needs an agent restart.
+	ExecBindingSlots int `mapstructure:"sandboxPolicyExecBindingSlots"`
 	// SharedImages is deprecated: it was a kernel BTF sha256 to product image
 	// map. It is still decoded for older configurations, but the default
 	// build ignores it (the product image is compiled in) and reports it.
@@ -537,6 +552,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")
 	viper.SetDefault("sandboxPolicySharedImageProcRoot", "")
 	viper.SetDefault("sandboxPolicySharedImageHostRoot", "")
+	viper.SetDefault("sandboxPolicyExecBindingSlots", SandboxPolicyExecBindingSlotsMax)
 	// Ignored legacy keys, still parsed so older configurations load.
 	viper.SetDefault("sandboxPolicyControlRoot", "")
 	viper.SetDefault("sandboxPolicyMaxOwners", SandboxPolicyMaxOwnersDefault)
@@ -653,6 +669,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("hostSensorEnabled", false)
 	viper.SetDefault("hostSensorInterval", 5*time.Minute)
 	viper.SetDefault("hostSensorExcludedSensors", []string{})
+	// Alert metrics defaults (disabled by default to avoid unwanted label cardinality)
+	viper.SetDefault("alertMetricLabels", []string{})
 
 	viper.AutomaticEnv()
 	for _, key := range envOnlyKeys {
@@ -669,6 +687,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	}
 
 	if err := checkOpenEventsBufferBytesInteger(viper.Get("openEventsBufferBytes")); err != nil {
+		return Config{}, err
+	}
+	if err := checkExecBindingSlotsRaw(viper.Get("sandboxPolicyExecBindingSlots")); err != nil {
 		return Config{}, err
 	}
 
@@ -707,6 +728,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		logger.L().Warning(note)
 	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := ValidateExecBindingSlots(config.SandboxPolicyEngine.ExecBindingSlots); err != nil {
 		return Config{}, err
 	}
 	if config.EnableSandboxPolicy {
@@ -758,6 +782,12 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 			config.EventDedup.SlotsExponent)
 	}
 
+	normalizedAlertLabels, err := NormalizeAndValidateAlertMetricLabels(config.AlertMetricLabels)
+	if err != nil {
+		return Config{}, err
+	}
+	config.AlertMetricLabels = normalizedAlertLabels
+
 	if err := config.InitializeNamespaceFilter(); err != nil {
 		return Config{}, err
 	}
@@ -785,6 +815,28 @@ func (c *Config) normalizeLists() {
 			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
 		}
 	}
+}
+
+// NormalizeAndValidateAlertMetricLabels trims whitespace, deduplicates valid
+// entries preserving order, and rejects empty or unsupported label names.
+func NormalizeAndValidateAlertMetricLabels(labels []string) ([]string, error) {
+	if len(labels) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, 0, len(labels))
+	for _, raw := range labels {
+		label := strings.TrimSpace(raw)
+		switch label {
+		case AlertMetricLabelTargetNamespace, AlertMetricLabelTargetContainer:
+			if !slices.Contains(out, label) {
+				out = append(out, label)
+			}
+		default:
+			return nil, fmt.Errorf("invalid alertMetricLabels entry %q (valid values: %q, %q)",
+				raw, AlertMetricLabelTargetNamespace, AlertMetricLabelTargetContainer)
+		}
+	}
+	return out, nil
 }
 
 // restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
@@ -1031,6 +1083,31 @@ func checkOpenEventsBufferBytesInteger(raw any) error {
 	}
 	if f != math.Trunc(f) {
 		return fmt.Errorf("openEventsBufferBytes must be an integer, got %v", raw)
+	}
+	return nil
+}
+
+// checkExecBindingSlotsRaw refuses a sandboxPolicyExecBindingSlots that the
+// decoder would silently turn into an integer: a fractional number (32.9 ->
+// 32), a boolean (true -> 1) or a string that is not plain decimal (the
+// decoder reads "010" as octal 8). Integers and decimal strings pass to
+// ValidateExecBindingSlots.
+func checkExecBindingSlotsRaw(raw any) error {
+	switch v := raw.(type) {
+	case bool:
+		return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+	case float64:
+		if v != math.Trunc(v) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case float32:
+		if float64(v) != math.Trunc(float64(v)) {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be an integer, got %v", v)
+		}
+	case string:
+		if n, err := strconv.Atoi(v); err != nil || strconv.Itoa(n) != v {
+			return fmt.Errorf("sandboxPolicyExecBindingSlots must be a decimal integer, got %q", v)
+		}
 	}
 	return nil
 }

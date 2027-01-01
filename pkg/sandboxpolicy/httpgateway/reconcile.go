@@ -6,6 +6,7 @@ package httpgateway
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -212,6 +213,18 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 		}
 		r.BeforeBind(bound, departing)
 	}
+
+	// The lookup socket answers for a cgroup before its row is written: the kernel redirects a connection as soon
+	// as the row is live, and a lookup with no owner gives a record with lookup_error and no pod name (the posture
+	// decides; only a deny pod is blocked). The final owners replace these below.
+	r.mu.Lock()
+	early := maps.Clone(r.owners)
+	if early == nil {
+		early = map[uint64]Workload{}
+	}
+	maps.Copy(early, owners)
+	r.owners = early
+	r.mu.Unlock()
 
 	failed := map[uint32]bool{}
 	deleteFailed := map[uint64]bool{}

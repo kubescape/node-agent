@@ -47,11 +47,11 @@ func compact(n *yaml.Node) {
 		n.Style = 0
 		sortKeys(n)
 		for i := 0; i < len(n.Content); i += 2 {
-			n.Content[i].Style = 0
+			compactScalar(n.Content[i])
 			compact(n.Content[i+1])
 		}
 	case yaml.ScalarNode:
-		n.Style = 0
+		compactScalar(n)
 	case yaml.SequenceNode:
 		n.Style = 0
 		if len(n.Content) == 0 {
@@ -68,10 +68,21 @@ func compact(n *yaml.Node) {
 	}
 }
 
+func compactScalar(n *yaml.Node) {
+	// Kubernetes YAML readers resolve these plain YAML 1.1 strings as booleans.
+	switch n.Value {
+	case "y", "Y", "yes", "Yes", "YES", "on", "On", "ON",
+		"n", "N", "no", "No", "NO", "off", "Off", "OFF":
+		n.Style = yaml.DoubleQuotedStyle
+	default:
+		n.Style = 0
+	}
+}
+
 func flow(n *yaml.Node) {
 	switch n.Kind {
 	case yaml.ScalarNode:
-		n.Style = 0
+		compactScalar(n)
 	case yaml.MappingNode, yaml.SequenceNode:
 		n.Style = yaml.FlowStyle
 		if n.Kind == yaml.MappingNode {

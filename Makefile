@@ -30,7 +30,7 @@ TAG?=test
 # exported to tracers.tar. The agent image build records its manifest digests
 # from that tracers.tar in the agent binary (PRODUCT_LDFLAGS); no digest is
 # kept in this repository.
-PRODUCT_IMAGES=enforce-exec-shared:g19pkg128
+PRODUCT_IMAGES=enforce-exec-shared:g19pkg512
 IG_PRODUCT_REPO?=https://github.com/kubescape/inspektor-gadget.git
 # The commit of the inspektor-gadget replace pseudo-version in go.mod.
 ifeq ($(origin IG_PRODUCT_COMMIT),undefined)

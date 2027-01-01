@@ -47,7 +47,7 @@ func TestSandboxSharedImagesDecode(t *testing.T) {
 	assert.Equal(t, want, cfg.SandboxPolicyEngine.SharedImages)
 	product, err := SandboxSharedProductFrom(cfg.SandboxPolicyEngine)
 	require.NoError(t, err)
-	assert.Equal(t, SandboxSharedProduct{Engine: "shared", Images: want, ImageProcRoot: "/host/proc", ImageHostRoot: "/host"}, product)
+	assert.Equal(t, SandboxSharedProduct{Engine: "shared", Images: want, ImageProcRoot: "/host/proc", ImageHostRoot: "/host", ExecBindingSlots: SandboxPolicyExecBindingSlotsMax}, product)
 }
 
 func TestSandboxSharedProductFrom(t *testing.T) {

@@ -15,7 +15,7 @@ import (
 )
 
 // sharedProductProfile is the product object geometry compiled in.
-const sharedProductProfile = "g19pkg128"
+const sharedProductProfile = "g19pkg512"
 
 // productManifestAmd64 and productManifestArm64 are the linux/amd64 and
 // linux/arm64 manifest digests of the product image in the tracers.tar the
@@ -38,7 +38,9 @@ var compiledProductManifests = map[string]string{
 // running architecture's compiledProductManifests entry; an empty digest
 // (a build that recorded none, or an architecture without one) matches no
 // manifest, so the engine refuses there. Its profile is IG's SharedProfile
-// for sharedProductProfile. Configuration never replaces it.
+// for sharedProductProfile at its full binding count; sharedProductConfig
+// sizes it for sandboxPolicyExecBindingSlots. Configuration never replaces
+// the image.
 var compiledProductImage = igbackend.SharedProductImage{
 	Image:          "enforce-exec-shared:" + sharedProductProfile,
 	ManifestDigest: compiledProductManifests[goruntime.GOARCH],
@@ -55,6 +57,17 @@ func productProfile(profile string) *fullruntime.SharedProfile {
 		}
 	}
 	return nil
+}
+
+// productProfileWithBindings is IG's profile of the product image for
+// profile, sized for n binding slots.
+func productProfileWithBindings(profile string, n int) (fullruntime.SharedProfile, error) {
+	for _, image := range fullruntime.SharedProductImages() {
+		if image.Profile == profile {
+			return image.ProfileWithBindings(n)
+		}
+	}
+	return fullruntime.SharedProfile{}, fmt.Errorf("IG has no %s product image", profile)
 }
 
 // ProductManifestFlags reads the product image in store (the tracers.tar an

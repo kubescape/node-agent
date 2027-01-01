@@ -379,6 +379,32 @@ func TestGatewayProxySpecTerminating(t *testing.T) {
 	}
 }
 
+// A gateway pod none of whose containers has started is listed as starting too: its cgroup may not exist yet.
+func TestGatewayProxySpecStarting(t *testing.T) {
+	waiting := corev1.ContainerStatus{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}
+	starting := proxyTestPod("gw-new", "kubescape", "node-a", gatewayLabels, corev1.PodPending)
+	starting.Status.InitContainerStatuses = []corev1.ContainerStatus{waiting}
+	starting.Status.ContainerStatuses = []corev1.ContainerStatus{waiting}
+	initRan := proxyTestPod("gw-init", "kubescape", "node-a", gatewayLabels, corev1.PodPending)
+	initRan.Status.InitContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	restarted := proxyTestPod("gw-restarted", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	restarted.Status.ContainerStatuses = []corev1.ContainerStatus{{State: waiting.State, RestartCount: 1}}
+	running := proxyTestPod("gw-old", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	running.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	client := fake.NewSimpleClientset(starting, initRan, restarted, running, proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"), serviceCIDR("10.96.0.0/12"))
+	var reported []error
+	spec, err := testGatewayProxy(client, &reported).spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Cgroups) != 4 {
+		t.Errorf("cgroups %v, want all four pods", spec.Cgroups)
+	}
+	if !slices.Equal(spec.Starting, []string{"/kubepods/burstable/poduid-gw-new"}) {
+		t.Errorf("starting %v, want only the pod with no container started", spec.Starting)
+	}
+}
+
 func TestGatewayProxySpecConnector(t *testing.T) {
 	client := fake.NewSimpleClientset(proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning))
 	var reported []error
