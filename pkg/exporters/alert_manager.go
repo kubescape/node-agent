@@ -129,16 +129,16 @@ func (ame *AlertManagerExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	if process.Gid != nil {
 		gid = *process.Gid
 	}
-	sourceUrl := fmt.Sprintf("https://armosec.github.io/kubecop/alertviewer/?AlertMessage=%s&AlertRuleName=%s&AlertRuleID=%s&AlertFix=%s&AlertNamespace=%s&AlertPod=%s&AlertContainer=%s&AlertProcess=%s",
-		failedRule.GetRuleAlert().RuleDescription,
-		failedRule.GetBaseRuntimeAlert().AlertName,
-		failedRule.GetRuleId(),
-		failedRule.GetBaseRuntimeAlert().FixSuggestions,
-		failedRule.GetRuntimeAlertK8sDetails().Namespace,
-		failedRule.GetRuntimeAlertK8sDetails().PodName,
-		failedRule.GetRuntimeAlertK8sDetails().ContainerName,
-		fmt.Sprintf("%s (%d)", process.Comm, process.PID),
-	)
+	query := url.Values{}
+	query.Set("AlertMessage", failedRule.GetRuleAlert().RuleDescription)
+	query.Set("AlertRuleName", failedRule.GetBaseRuntimeAlert().AlertName)
+	query.Set("AlertRuleID", failedRule.GetRuleId())
+	query.Set("AlertFix", failedRule.GetBaseRuntimeAlert().FixSuggestions)
+	query.Set("AlertNamespace", failedRule.GetRuntimeAlertK8sDetails().Namespace)
+	query.Set("AlertPod", failedRule.GetRuntimeAlertK8sDetails().PodName)
+	query.Set("AlertContainer", failedRule.GetRuntimeAlertK8sDetails().ContainerName)
+	query.Set("AlertProcess", fmt.Sprintf("%s (%d)", process.Comm, process.PID))
+	sourceUrl := "https://armosec.github.io/kubecop/alertviewer/?" + query.Encode()
 	summary := fmt.Sprintf("Rule '%s' in '%s' namespace '%s' failed", failedRule.GetBaseRuntimeAlert().AlertName, failedRule.GetRuntimeAlertK8sDetails().PodName, failedRule.GetRuntimeAlertK8sDetails().Namespace)
 	myAlert := models.PostableAlert{
 		StartsAt: strfmt.DateTime(time.Now()),
