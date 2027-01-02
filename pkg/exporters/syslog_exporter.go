@@ -99,8 +99,12 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 }
 
 // parseSyslogAddress splits an address into protocol and host. A tcp:// or
-// udp:// scheme wins over defaultProtocol.
+// udp:// scheme wins over defaultProtocol. The address of a unix socket is
+// used as it is, since the socket name may itself contain "://".
 func parseSyslogAddress(address, defaultProtocol string) (string, string, error) {
+	if strings.HasPrefix(defaultProtocol, "unix") {
+		return defaultProtocol, address, nil
+	}
 	scheme, host, found := strings.Cut(address, "://")
 	if !found {
 		return defaultProtocol, address, nil
