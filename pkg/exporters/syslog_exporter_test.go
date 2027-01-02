@@ -166,6 +166,24 @@ func TestInitSyslogExporter_Address(t *testing.T) {
 	}
 }
 
+func TestInitSyslogExporter_UnixSocketAddress(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(dir+"/syslog:", 0o755))
+	path := dir + "/syslog://sock"
+	listener, err := net.ListenPacket("unixgram", path)
+	require.NoError(t, err)
+	defer listener.Close()
+	t.Setenv("SYSLOG_PROTOCOL", "unixgram")
+
+	exporter := InitSyslogExporter(path)
+	require.NotNil(t, exporter)
+	require.NotNil(t, exporter.conn)
+	defer exporter.conn.Close()
+
+	assert.Equal(t, "unixgram", exporter.protocol)
+	assert.Equal(t, path, exporter.host)
+}
+
 func TestParseSyslogAddress_UnsupportedScheme(t *testing.T) {
 	for _, address := range []string{"unix:///dev/log", "unixgram:///dev/log", "://127.0.0.1:514", "http://127.0.0.1:514", "https://user:s3cret@127.0.0.1:514"} {
 		_, _, err := parseSyslogAddress(address, "udp")
