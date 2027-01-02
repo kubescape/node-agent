@@ -65,8 +65,7 @@ func (l *processLibrary) getProcessEnv(pid ref.Val) ref.Val {
 	return types.NewDynamicMap(types.DefaultTypeAdapter, result)
 }
 
-// processEnvOrEmpty converts an exited process to an empty environment after
-// caching, so a missing process does not cache an empty map for a reused PID.
+// processEnvOrEmpty converts an exited process to an empty environment.
 // This avoids expected evaluation errors; it cannot recover the exited process's
 // environment, so environment-based rules may miss short-lived commands.
 func processEnvOrEmpty(result ref.Val) ref.Val {
