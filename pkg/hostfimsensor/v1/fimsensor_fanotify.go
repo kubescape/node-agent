@@ -3,6 +3,7 @@
 package hostfimsensor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,8 +24,9 @@ import (
 type HostFimSensorFanotify struct {
 	hostPath       string
 	running        bool
-	listeners      []*fanotifyListener
+	listeners      []fanotifyWatch
 	readers        sync.WaitGroup
+	stopWatches    chan struct{}
 	pathConfigs    []HostFimPathConfig
 	batchConfig    HostFimBatchConfig
 	dedupConfig    HostFimDedupConfig
@@ -32,6 +34,17 @@ type HostFimSensorFanotify struct {
 	batchCollector *batchCollector
 	dedupCache     *dedupCache
 }
+
+// fanotifyWatch keeps the configured path even while it is missing.
+type fanotifyWatch struct {
+	path       string
+	eventTypes fanotify.EventType
+	listener   *fanotifyListener
+}
+
+// watchCheckInterval bounds the delay before noticing a replacement. Files can
+// change in the interval before the successor is marked.
+const watchCheckInterval = time.Second
 
 // NewHostFimSensorFanotify creates a new fanotify-based FIM sensor
 func NewHostFimSensorFanotify(hostPath string, pathConfigs []HostFimPathConfig, exporter exporters.Exporter) HostFimSensor {
@@ -72,32 +85,29 @@ func (h *HostFimSensorFanotify) Start() (err error) {
 		}
 	}()
 
-	// Create listeners for each path configuration
+	// Create listeners before starting readers, so a failed initialization
+	// closes every mark and lets the caller select the periodic fallback.
 	for _, pathConfig := range h.pathConfigs {
 		fullPath := filepath.Join(h.hostPath, pathConfig.Path)
-
-		// Check if path exists
-		if _, err := os.Stat(fullPath); os.IsNotExist(err) {
-			logger.L().Warning("FIM path does not exist, skipping", helpers.String("path", fullPath))
-			continue
-		}
-
 		eventTypes := h.getFanotifyEventTypes(pathConfig)
 		if eventTypes == 0 {
 			logger.L().Warning("FIM path has no event type enabled, skipping", helpers.String("path", fullPath))
 			continue
 		}
 
-		// A listener for the directory, because the kernel does not report created, deleted or
-		// moved files for a mount.
+		watch := fanotifyWatch{path: fullPath, eventTypes: eventTypes}
 		listener, err := newFanotifyListener(fullPath, eventTypes)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			h.closeListeners()
 			return fmt.Errorf("failed to create fanotify listener for path %s: %w", fullPath, err)
 		}
-
-		h.listeners = append(h.listeners, listener)
-		logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
+		if err != nil {
+			logger.L().Warning("FIM path is missing; monitoring will start when it appears", helpers.String("path", fullPath))
+		} else {
+			watch.listener = listener
+			logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
+		}
+		h.listeners = append(h.listeners, watch)
 	}
 
 	// Initialize batch collector
@@ -110,8 +120,9 @@ func (h *HostFimSensorFanotify) Start() (err error) {
 		h.dedupCache.start()
 	}
 
-	for _, listener := range h.listeners {
-		h.readers.Go(func() { listener.run(h.handleEvent) })
+	h.stopWatches = make(chan struct{})
+	for _, watch := range h.listeners {
+		h.readers.Go(func() { h.watchPath(watch) })
 	}
 
 	h.running = true
@@ -283,14 +294,123 @@ func (h *HostFimSensorFanotify) handleEvent(event fanotify.Event) {
 	h.batchCollector.addEvent(fimEvent)
 }
 
-// closeListeners closes the listeners and waits until they no longer read
-func (h *HostFimSensorFanotify) closeListeners() {
-	for _, listener := range h.listeners {
-		listener.close()
+// watchPath owns each mark and its reader. Reopen the configured path after
+// a replacement even when the old object generates no further events.
+func (h *HostFimSensorFanotify) watchPath(watch fanotifyWatch) {
+	current := watch.listener
+	var done chan struct{}
+	start := func(listener *fanotifyListener) chan struct{} {
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			listener.run(h.handleEvent)
+		}()
+		return finished
 	}
-	h.readers.Wait()
-	for _, listener := range h.listeners {
-		listener.release()
+	if current != nil {
+		done = start(current)
+	}
+	updates := make(chan *fanotifyListener)
+	go watch.replacements(h.stopWatches, updates)
+	for {
+		select {
+		case <-h.stopWatches:
+			if current != nil {
+				current.close()
+				<-done
+				current.release()
+			}
+			return
+		case next := <-updates:
+			nextDone := start(next)
+			if current != nil {
+				current.retire()
+				<-done
+				current.close()
+				current.release()
+			}
+			current, done = next, nextDone
+			logger.L().Info("FIM monitoring restored for configured path", helpers.String("path", watch.path))
+		}
+	}
+}
+
+// A stat or open on an unavailable mount can block in the kernel. Keep
+// those probes independent of the readers that Stop must join. The probe
+// owns each new listener until the supervisor accepts it.
+func (watch fanotifyWatch) replacements(stop <-chan struct{}, updates chan<- *fanotifyListener) {
+	var current os.FileInfo
+	if watch.listener != nil {
+		current = watch.listener.info
+	}
+	ticker := time.NewTicker(watchCheckInterval)
+	defer ticker.Stop()
+	warned := current == nil
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			info, err := os.Stat(watch.path)
+			// Stop may have returned while the filesystem was unavailable.
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err == nil && current != nil && os.SameFile(info, current) {
+				warned = false
+				continue
+			}
+			if !warned {
+				logger.L().Warning("FIM path changed or became unavailable; retrying the configured path", helpers.String("path", watch.path))
+				warned = true
+			}
+			next, err := newFanotifyListener(watch.path, watch.eventTypes)
+			if err != nil {
+				continue
+			}
+			select {
+			case <-stop:
+				next.close()
+				next.release()
+				return
+			default:
+			}
+			// The path may have changed again while the new mark was made.
+			info, err = os.Stat(watch.path)
+			if err != nil || !os.SameFile(info, next.info) {
+				next.close()
+				next.release()
+				continue
+			}
+			select {
+			case updates <- next:
+				current = next.info
+				warned = false
+			case <-stop:
+				next.close()
+				next.release()
+				return
+			}
+		}
+	}
+}
+
+// closeListeners ends all watch supervisors and joins their readers.
+func (h *HostFimSensorFanotify) closeListeners() {
+	if h.stopWatches != nil {
+		close(h.stopWatches)
+		h.readers.Wait()
+		h.stopWatches = nil
+	} else {
+		// Start failed before the reader goroutines were launched.
+		for _, watch := range h.listeners {
+			if watch.listener != nil {
+				watch.listener.close()
+				watch.listener.release()
+			}
+		}
 	}
 	h.listeners = nil
 }

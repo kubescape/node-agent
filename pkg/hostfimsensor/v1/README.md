@@ -143,7 +143,9 @@ To use the fanotify implementation, the following requirements must be met:
 
 #### Renamed and Replaced Paths
 
-Fanotify watches the directory that is at a configured path when node-agent starts. If that directory is renamed, its events have the new path. If another directory or file is put at the configured path, node-agent logs a warning at the next event of the old one, and does not monitor the new one until it restarts. Many programs replace a file instead of writing to it, so configure the directory of a file and not the file.
+Fanotify monitors the object at each configured path. It checks the path every second and replaces its mark when a file, directory or symlink target changes. It retries missing paths and logs when monitoring is restored. Changes to a replacement before it is marked can be missed. Many programs replace a file instead of writing to it, so configuring its parent directory can reduce that gap.
+
+The old mark stops accepting changes after the new reader starts. Its reader finishes processing queued events before closing. Shutdown joins the readers without waiting for a periodic path check blocked on a mount. A blocked check exits when the filesystem call returns and releases any unused replacement.
 
 node-agent keeps each configured path open. If a filesystem is mounted at such a path, and `/host` is mounted with `HostToContainer`, the host cannot unmount that filesystem while FIM runs.
 
