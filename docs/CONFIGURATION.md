@@ -437,7 +437,7 @@ The exporter collapses repeated slashes and resolves `.` and `..` in the prefix 
 }
 ```
 
-The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default. If the address has another scheme or the host cannot be resolved, node-agent stops at the start. With `SYSLOG_PROTOCOL` set to `unix` or `unixgram`, the address is the path of the socket, used as it is.
+The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default. If the address has another scheme or the host cannot be resolved, node-agent stops at the start. With `SYSLOG_PROTOCOL` set to `unix` or `unixgram`, no scheme is read: the address is the path of the socket, used as it is, even if it starts with `tcp://` or `udp://`. This also applies to `syslogExporterURL` of the FIM exporter.
 
 #### Stdout Exporter
 
