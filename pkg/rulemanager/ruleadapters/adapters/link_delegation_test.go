@@ -4,10 +4,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/armotypes/common"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -24,12 +28,85 @@ var linkAdapterFiles = map[string]string{
 
 // packageDir is the directory of this package's sources. It comes from the
 // test's own path rather than the working directory, so a compiled test
-// binary run from elsewhere still finds them.
+// binary run from elsewhere still finds them. With -trimpath the recorded
+// path is the import path, so resolve it against the module root found from
+// the working directory, and fall back to the working directory (the package
+// directory under `go test`).
 func packageDir(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	require.True(t, ok)
-	return filepath.Dir(file)
+
+	if filepath.IsAbs(file) {
+		dir := filepath.Dir(file)
+		if hasLinkAdapterSources(dir) {
+			return dir
+		}
+	} else if dir, ok := trimmedPackageDir(file); ok {
+		return dir
+	}
+
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.True(t, hasLinkAdapterSources(wd), "cannot locate adapter sources from %q or %q", file, wd)
+	return wd
+}
+
+func hasLinkAdapterSources(dir string) bool {
+	for file := range linkAdapterFiles {
+		if info, err := os.Stat(filepath.Join(dir, file)); err != nil || info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func trimmedPackageDir(file string) (string, bool) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", false
+	}
+	root, ok := findModuleRoot(wd)
+	if !ok {
+		return "", false
+	}
+	modulePath, ok := modulePathFromGoMod(filepath.Join(root, "go.mod"))
+	if !ok {
+		return "", false
+	}
+	rel, ok := strings.CutPrefix(filepath.ToSlash(file), modulePath+"/")
+	if !ok {
+		return "", false
+	}
+	dir := filepath.Dir(filepath.Join(root, filepath.FromSlash(rel)))
+	return dir, hasLinkAdapterSources(dir)
+}
+
+func findModuleRoot(dir string) (string, bool) {
+	for {
+		if info, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !info.IsDir() {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+func modulePathFromGoMod(path string) (string, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			return strings.Trim(fields[1], `"`), true
+		}
+	}
+	return "", false
 }
 
 // TestLinkAdaptersDelegateToSharedHelper checks, on the syntax tree, that the
@@ -97,6 +174,32 @@ func paramNames(fields *ast.FieldList) []string {
 	return names
 }
 
+func populatedFailure() *types.GenericRuleFailure {
+	return &types.GenericRuleFailure{
+		BaseRuntimeAlert: armotypes.BaseRuntimeAlert{
+			InfectedPID: 42,
+			Arguments: map[string]any{
+				"oldPath": "/etc/hosts",
+				"newPath": "/tmp/hosts-link",
+			},
+			Identifiers: &common.Identifiers{
+				Process: &common.ProcessEntity{Name: "ln"},
+				File:    &common.FileEntity{Name: "hosts", Directory: "/etc"},
+			},
+		},
+		RuntimeProcessDetails: armotypes.ProcessTree{
+			ProcessTree: armotypes.Process{Comm: "ln", PID: 42, Path: "/bin/ln"},
+			ContainerID: "existing-container",
+		},
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
+			PodName:   "existing-pod",
+			PodLabels: map[string]string{"app": "existing"},
+		},
+		RuleID: "R0001",
+		Extra:  map[string]any{"existing": "value"},
+	}
+}
+
 // TestLinkAdaptersMatchSharedHelper checks that both adapters set exactly the
 // failure metadata setLinkFailureMetadata sets for the same event, and leave
 // the failure alone for an event that is not a link event.
@@ -131,9 +234,9 @@ func TestLinkAdaptersMatchSharedHelper(t *testing.T) {
 			adapter.SetFailureMetadata(got, &events.EnrichedEvent{Event: ev}, nil)
 			assert.Equal(t, want, got)
 
-			untouched := &types.GenericRuleFailure{}
+			untouched := populatedFailure()
 			adapter.SetFailureMetadata(untouched, &events.EnrichedEvent{Event: &events.ProcfsEvent{}}, nil)
-			assert.Equal(t, &types.GenericRuleFailure{}, untouched)
+			assert.Equal(t, populatedFailure(), untouched)
 		})
 	}
 }
