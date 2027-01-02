@@ -908,3 +908,49 @@ func TestQueuedRemovalDuringIncompleteEvaluation(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteHandlerNotifiesBoundPodRemoval(t *testing.T) {
+	c := testCache()
+	c.AddHandler(t.Context(), testBinding("selected", "1", "app"))
+
+	boundPod := testPod("web", "A", "app")
+	boundPod.ResourceVersion = "10"
+	c.AddHandler(t.Context(), boundPod)
+	assertBindings(t, c, "web", "selected")
+
+	unboundPod := testPod("other", "U", "none")
+	unboundPod.ResourceVersion = "11"
+	c.AddHandler(t.Context(), unboundPod)
+	assertBindings(t, c, "other")
+
+	events := make(chan rulebindingmanager.RuleBindingNotify, 4)
+	c.AddNotifier(&events)
+
+	// Deleting an unbound pod must not emit a Removed notification.
+	c.DeleteHandler(t.Context(), unboundPod)
+	// Deleting a bound pod without pendingRemoval must emit Removed.
+	c.DeleteHandler(t.Context(), boundPod)
+
+	select {
+	case n := <-events:
+		assert.Equal(t, rulebindingmanager.Removed, n.Action)
+		assert.Equal(t, "web", n.Pod.Name)
+		require.NotNil(t, n.StillBound)
+		assert.False(t, n.StillBound())
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing Removed notification for deleted bound pod")
+	}
+
+	assertBindings(t, c, "web")
+	assert.False(t, c.allPods.Contains("default/web"))
+
+	// Re-deleting an already deleted pod must not emit another notification.
+	c.DeleteHandler(t.Context(), boundPod)
+	c.RefreshRuleBindingsRules()
+	select {
+	case n := <-events:
+		assert.Empty(t, n.Pod.Name, "unexpected extra notification for already deleted pod")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for refresh sentinel")
+	}
+}

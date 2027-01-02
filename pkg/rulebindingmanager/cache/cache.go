@@ -4,6 +4,7 @@ import (
 	"context"
 	stdmaps "maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -48,23 +49,31 @@ type podState struct {
 	eventPending    bool // only a listing has shown this state so far, its event is still to come
 	incomplete      bool // at least one selector could not be evaluated
 	pendingRemoval  bool // listeners last saw a binding, but the current empty result is incomplete
+	evaluating      int  // in-flight binding evaluations that may release mutex for Kubernetes I/O
 }
 
 type RBCache struct {
-	config            config.Config
-	nodeName          string
-	k8sClient         k8sclient.K8sClientInterface
-	allPods           mapset.Set[string]                                    // pods whose recorded state was checked against all bindings (also pods without rules)
-	podToRBNames      maps.SafeMap[string, mapset.Set[string]]              // podID -> []rule binding names
-	podToState        maps.SafeMap[string, podState]                        // podID -> state that the memberships of the pod are derived from
-	rbNameToRB        maps.SafeMap[string, typesv1.RuntimeAlertRuleBinding] // rule binding name -> rule binding
-	rbNameToRules     maps.SafeMap[string, []rulemanagertypesv1.Rule]       // rule binding name -> []created rules
-	rbNameToPods      maps.SafeMap[string, mapset.Set[string]]              // rule binding name -> podIDs
-	ruleCreator       rulecreator.RuleCreator
-	watchResources    []watcher.WatchResource
-	notifiers         []*chan rulebindingmanager.RuleBindingNotify
-	mutex             sync.RWMutex
+	config         config.Config
+	nodeName       string
+	k8sClient      k8sclient.K8sClientInterface
+	allPods        mapset.Set[string]                                    // pods whose recorded state was checked against all bindings (also pods without rules)
+	podToRBNames   maps.SafeMap[string, mapset.Set[string]]              // podID -> []rule binding names
+	podToState     maps.SafeMap[string, podState]                        // podID -> state that the memberships of the pod are derived from
+	rbNameToRB     maps.SafeMap[string, typesv1.RuntimeAlertRuleBinding] // rule binding name -> rule binding
+	rbNameToRules  maps.SafeMap[string, []rulemanagertypesv1.Rule]       // rule binding name -> []created rules
+	rbNameToPods   maps.SafeMap[string, mapset.Set[string]]              // rule binding name -> podIDs
+	ruleCreator    rulecreator.RuleCreator
+	watchResources []watcher.WatchResource
+	notifiers      []*chan rulebindingmanager.RuleBindingNotify
+	mutex          sync.RWMutex
+	// Serializes binding handlers. Unlike mutex, it may be held during
+	// Kubernetes list and get calls, so mutex itself is released around them.
+	handlerMu sync.Mutex
+	// True while a binding handler holds mutex. Tests call internal
+	// methods without that lock, so I/O must not unlock an unlocked mutex.
+	stateHeld         atomic.Bool
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
+	rulesGeneration   atomic.Uint64
 	notificationQueue chan pendingNotification
 	notificationLost  bool // protected by mutex
 }
@@ -230,9 +239,30 @@ func (c *RBCache) processNotifications() {
 	}
 }
 
+func (c *RBCache) releaseStateForIO() bool {
+	if !c.stateHeld.Load() {
+		return false
+	}
+	c.stateHeld.Store(false)
+	c.mutex.Unlock()
+	return true
+}
+
+func (c *RBCache) reacquireStateAfterIO(released bool) {
+	if !released {
+		return
+	}
+	c.mutex.Lock()
+	c.stateHeld.Store(true)
+}
+
 func (c *RBCache) removeIfUnbound(id string, remove func()) bool {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 	return c.removeIfUnboundLocked(id, remove)
 }
 
@@ -252,14 +282,34 @@ func (c *RBCache) retainPodLocked(id string) bool {
 		return true
 	}
 	state := c.podToState.Get(id)
-	if state.incomplete && !state.pendingRemoval {
-		// A newer evaluation started after this removal was
-		// queued. If it stays unbound, the retry must notify
-		// the listener again for the skipped removal.
+	if (state.incomplete || state.evaluating > 0) && !state.pendingRemoval {
+		// A newer evaluation is in flight or incomplete after this removal
+		// was queued. Keep the pod retained until evaluation commits; if it
+		// stays unbound, the handler must notify the listener again.
 		state.pendingRemoval = true
 		c.podToState.Set(id, state)
 	}
 	return state.pendingRemoval
+}
+
+func (c *RBCache) beginPodEvaluation(podName string) {
+	state, ok := c.podToState.Load(podName)
+	if !ok {
+		return
+	}
+	state.evaluating++
+	c.podToState.Set(podName, state)
+}
+
+func (c *RBCache) endPodEvaluation(podName string) {
+	state, ok := c.podToState.Load(podName)
+	if !ok {
+		return
+	}
+	if state.evaluating > 0 {
+		state.evaluating--
+	}
+	c.podToState.Set(podName, state)
 }
 
 // ----------------- watcher.WatchResources methods -----------------
@@ -273,6 +323,10 @@ func (c *RBCache) WatchResources() []watcher.WatchResource {
 // ------------------ rulebindingmanager.RuleBindingCache methods -----------------------
 
 func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.Rule {
+	// A fill stores its result only if no invalidation happened while the
+	// rules were being read, so it cannot restore rules from before a
+	// deletion or replacement. Warm lookups do not take the lock.
+	generation := c.rulesGeneration.Load()
 	if c.config.IgnoreRuleBindings {
 		podID := utils.CreateK8sPodID(namespace, name)
 		rules, ok := c.rulesForPod.Get(podID)
@@ -280,7 +334,15 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 			return rules
 		}
 		rules = c.getRules()
-		c.rulesForPod.Add(podID, rules)
+		// Binding handlers hold this lock across Kubernetes list calls.
+		// Store the fill only when the lock is free, so a lookup does not
+		// wait behind those requests. Skipping the store leaves the entry uncached.
+		if c.mutex.TryLock() {
+			if c.rulesGeneration.Load() == generation {
+				c.rulesForPod.Add(podID, rules)
+			}
+			c.mutex.Unlock()
+		}
 		return rules
 	}
 
@@ -305,14 +367,28 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 		}
 	}
 
-	c.rulesForPod.Add(podID, rulesSlice)
+	// Invalidations bump the generation under the write lock, so checking
+	// and storing under the same lock cannot interleave with one.
+	// Binding handlers hold this lock across Kubernetes list calls.
+	// Store the fill only when the lock is free, so a lookup does not
+	// wait behind those requests. Skipping the store leaves the entry uncached.
+	if c.mutex.TryLock() {
+		if c.rulesGeneration.Load() == generation {
+			c.rulesForPod.Add(podID, rulesSlice)
+		}
+		c.mutex.Unlock()
+	}
 
 	return rulesSlice
 }
 
 func (c *RBCache) AddNotifier(n *chan rulebindingmanager.RuleBindingNotify) {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 	// HasBinding can be published by a refresh or repair before the first
 	// binding. SafeMap.Load checks for nil before taking its read lock.
 	// Allocate the backing map before exposing that callback.
@@ -325,8 +401,14 @@ func (c *RBCache) AddNotifier(n *chan rulebindingmanager.RuleBindingNotify) {
 // ------------------ watcher.Watcher methods -----------------------
 
 func (c *RBCache) AddHandler(ctx context.Context, obj runtime.Object) {
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 
 	var rbs []rulebindingmanager.RuleBindingNotify
 
@@ -353,8 +435,14 @@ func (c *RBCache) AddHandler(ctx context.Context, obj runtime.Object) {
 }
 
 func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 
 	var rbs []rulebindingmanager.RuleBindingNotify
 
@@ -381,8 +469,14 @@ func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
 }
 
 func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 
 	var rbs []rulebindingmanager.RuleBindingNotify
 
@@ -393,7 +487,7 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 		}
 		if !c.isOutdated(pod) {
 			name := uniqueName(pod)
-			if c.podToState.Get(name).pendingRemoval {
+			if c.podToRBNames.Has(name) || c.podToState.Get(name).pendingRemoval {
 				// There will be no later evaluation to notify the watcher.
 				rbs = append(rbs, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
 			}
@@ -407,8 +501,14 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 }
 
 func (c *RBCache) RefreshRuleBindingsRules() {
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	c.stateHeld.Store(true)
+	defer func() {
+		c.stateHeld.Store(false)
+		c.mutex.Unlock()
+	}()
 
 	// When rule bindings are ignored, ListRulesForPod resolves rules directly from
 	// the rule creator (CreateAllRules), so there are no per-binding rules to rebuild.
@@ -419,6 +519,10 @@ func (c *RBCache) RefreshRuleBindingsRules() {
 			rb := c.rbNameToRB.Get(rbName)
 			c.rbNameToRules.Set(rbName, c.createRules(rb.Spec.Rules))
 		}
+		// Drop cached per-pod rules built from the previous rule definitions,
+		// and stop a fill that read them from storing them afterwards.
+		c.rulesForPod.Purge()
+		c.rulesGeneration.Add(1)
 		logger.L().Info("RBCache - refreshed rule bindings rules", helpers.Int("ruleBindings", len(c.rbNameToRB.Keys())))
 	}
 
@@ -471,7 +575,9 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 	var namespaces *corev1.NamespaceList
 	// if ruleBinding.GetNamespace() == "" {
+	released := c.releaseStateForIO()
 	namespaces, err = c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(context.Background(), metav1.ListOptions{LabelSelector: nsSelectorStr})
+	c.reacquireStateAfterIO(released)
 	if err != nil {
 		logger.L().Warning("RBCache - failed to list namespaces", helpers.String("ruleBiding", rbName), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
 		return rbs
@@ -486,7 +592,9 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 			LabelSelector: podSelectorStr,
 			FieldSelector: "spec.nodeName=" + c.nodeName,
 		}
+		released := c.releaseStateForIO()
 		pods, err := c.k8sClient.GetKubernetesClient().CoreV1().Pods(ns.GetName()).List(context.Background(), lp)
+		c.reacquireStateAfterIO(released)
 		if err != nil {
 			logger.L().Warning("RBCache - failed to list pods", helpers.String("ruleBiding", rbName), helpers.String("podSelector", podSelectorStr), helpers.Error(err))
 			return rbs
@@ -503,6 +611,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 			c.rbNameToPods.Get(rbName).Add(podName)
 			c.rulesForPod.Remove(podName)
+			c.rulesGeneration.Add(1)
 			if !c.allPods.Contains(podName) {
 				rbs = append(rbs, c.evaluatePod(context.Background(), &pod)...)
 			}
@@ -556,6 +665,7 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 		}
 		rbNames.Remove(rbName)
 		c.rulesForPod.Remove(podName)
+		c.rulesGeneration.Add(1)
 
 		if rbNames.Cardinality() != 0 {
 			// if this pod is still bound to other rule bindings, continue
@@ -574,7 +684,9 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 			continue
 		}
 		namespace, name := uniqueNameToName(podName)
+		released := c.releaseStateForIO()
 		n, err := RuleBindingNotifierImplWithK8s(c.k8sClient, rulebindingmanager.Removed, namespace, name)
+		c.reacquireStateAfterIO(released)
 		if err != nil {
 			logger.L().Warning("RBCache - failed to create notifier", helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 			continue
@@ -587,8 +699,27 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 }
 
 func (c *RBCache) modifiedRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
-	rbsD := c.deleteRuleBinding(uniqueName(ruleBinding))
+	rbName := uniqueName(ruleBinding)
+	var transitioning []string
+	if pods, ok := c.rbNameToPods.Load(rbName); ok {
+		transitioning = pods.ToSlice()
+		for _, podName := range transitioning {
+			c.beginPodEvaluation(podName)
+		}
+	}
+	rbsD := c.deleteRuleBinding(rbName)
 	rbsA := c.addRuleBinding(ruleBinding)
+	for _, podName := range transitioning {
+		c.endPodEvaluation(podName)
+		if state, ok := c.podToState.Load(podName); ok {
+			if c.podToRBNames.Has(podName) {
+				state.pendingRemoval = false
+			} else {
+				state.pendingRemoval = state.incomplete
+			}
+			c.podToState.Set(podName, state)
+		}
+	}
 
 	return diff(rbsD, rbsA)
 }
@@ -610,7 +741,7 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 	}
 	events := c.evaluatePod(ctx, pod)
 	state := c.podToState.Get(podName)
-	lostBindings := wasBound && !c.podToRBNames.Has(podName)
+	lostBindings := (wasBound || state.pendingRemoval) && !c.podToRBNames.Has(podName)
 	// Keep the listener's last known membership while a selector is unresolved.
 	// Never retain the old pod's rules, which belong to its previous UID.
 	state.pendingRemoval = lostBindings && state.incomplete
@@ -626,10 +757,16 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindingmanager.RuleBindingNotify {
 	var rbs []rulebindingmanager.RuleBindingNotify
 	var excluded []string
+	var attach []string
 	podName := uniqueName(pod)
 
 	complete := true
+	c.beginPodEvaluation(podName)
+	defer c.endPodEvaluation(podName)
 
+	// Decide namespace matches before changing memberships, and do not hold
+	// mutex during the namespace list. End-of-life checks can then read a
+	// stable binding state without waiting for that list.
 	for _, rb := range c.rbNameToRB.Values() {
 		// if rb.GetNamespace() != "" && rb.GetNamespace() != pod.GetNamespace() {
 		// 	// rule binding is not in the same namespace as the pod
@@ -667,7 +804,9 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 		nsSelectorStr := nsSelector.String()
 		if len(nsSelectorStr) != 0 {
 			// get related namespaces
+			released := c.releaseStateForIO()
 			namespaces, err := c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: nsSelectorStr})
+			c.reacquireStateAfterIO(released)
 			if err != nil {
 				complete = false
 				logger.L().Warning("RBCache - failed to list namespaces", helpers.String("ruleBiding", uniqueName(&rb)), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
@@ -679,6 +818,10 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 			}
 		}
 
+		attach = append(attach, rbName)
+	}
+
+	for _, rbName := range attach {
 		// selectors match, add the rule binding to the pod
 		if rbNames, ok := c.podToRBNames.Load(podName); !ok {
 			c.podToRBNames.Set(podName, mapset.NewSet[string](rbName))
@@ -709,6 +852,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 	// Even a partial evaluation can change the rules. Retry incomplete
 	// checks on the next event, even if the pod's labels stay the same.
 	c.rulesForPod.Remove(podName)
+	c.rulesGeneration.Add(1)
 	if state, ok := c.podToState.Load(podName); ok {
 		state.incomplete = !complete
 		c.podToState.Set(podName, state)
@@ -768,12 +912,16 @@ func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 		eventPending:    listed,
 		incomplete:      known.incomplete && known.uid == pod.GetUID(),
 		pendingRemoval:  known.pendingRemoval,
+		evaluating:      known.evaluating,
 	})
 }
 
 func (c *RBCache) deletePod(uniqueName string) {
 	c.allPods.Remove(uniqueName)
 	c.podToState.Delete(uniqueName)
+	if c.rulesForPod != nil {
+		c.rulesForPod.Remove(uniqueName)
+	}
 
 	// selectors match, add the rule binding to the pod
 	if rbNames, ok := c.podToRBNames.Load(uniqueName); ok {
@@ -785,6 +933,9 @@ func (c *RBCache) deletePod(uniqueName string) {
 		})
 	}
 	c.podToRBNames.Delete(uniqueName)
+	// Bump after the memberships are gone, so a reader that saw the old
+	// memberships also saw the old generation.
+	c.rulesGeneration.Add(1)
 }
 
 func (c *RBCache) createRules(rulesForPod []typesv1.RuntimeAlertRuleBindingRule) []rulemanagertypesv1.Rule {

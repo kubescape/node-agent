@@ -368,6 +368,12 @@ func (cw *ContainerWatcher) unregisterIfUnbound(container *containercollection.C
 
 // unregisterIfUnboundLocked requires admissionMu and returns false if a repair must retry this EOL.
 func (cw *ContainerWatcher) unregisterIfUnboundLocked(container *containercollection.Container, removal *rulebindingmanager.RuleBindingNotify) bool {
+	remove := func() {
+		if cw.cfg.EnableRuntimeDetection {
+			cw.rememberEOL(container)
+		}
+		cw.removeContainer(container)
+	}
 	if current := cw.containerCollection.GetContainer(container.Runtime.ContainerID); current != container {
 		// Every caller gets here after the end of profiling. A namespace
 		// exclusion can remove the container first: keep the EOL for its return.
@@ -407,6 +413,40 @@ func (cw *ContainerWatcher) unregisterIfUnboundLocked(container *containercollec
 			cw.ruleManagedPods.Add(k8sPodID)
 		}
 		if cw.ruleManagedPods.Contains(k8sPodID) {
+			// The mark can be stale when the Removed notification for a deleted
+			// pod was dropped. Check the cache before keeping the container.
+			// removeIfUnbound runs the removal while it holds the cache lock, so a
+			// binding cannot commit between the check and the removal. The decision
+			// uses the cache result, not the mark, because a delivered Removed may
+			// clear the mark in between.
+			if removal == nil && removeIfUnbound != nil {
+				// Record the end of profiling before releasing bindingMu.
+				// If the cache still sees a binding, an unbind delivered
+				// before this call takes bindingMu again must find this
+				// container and unregister it.
+				cw.deferEOLLocked(k8sPodID, container)
+				cw.bindingMu.Unlock()
+				removed := removeIfUnbound(k8sPodID, func() {
+					cw.bindingMu.Lock()
+					cw.ruleManagedPods.Remove(k8sPodID)
+					deferred := cw.deferredEOL[k8sPodID]
+					delete(cw.deferredEOL, k8sPodID)
+					cw.bindingMu.Unlock()
+					remove()
+					for sibling := range deferred {
+						if sibling != container && cw.containerCollection.GetContainer(sibling.Runtime.ContainerID) == sibling {
+							if cw.cfg.EnableRuntimeDetection {
+								cw.rememberEOL(sibling)
+							}
+							cw.removeContainer(sibling)
+						}
+					}
+				})
+				if removed {
+					return true
+				}
+				cw.bindingMu.Lock()
+			}
 			cw.deferEOLLocked(k8sPodID, container)
 			cw.bindingMu.Unlock()
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (in ruleManagedPods)",
@@ -429,12 +469,6 @@ func (cw *ContainerWatcher) unregisterIfUnboundLocked(container *containercollec
 		// meaning rule bindings exist but don't apply to this pod - proceed with unregistration
 	}
 
-	remove := func() {
-		if cw.cfg.EnableRuntimeDetection {
-			cw.rememberEOL(container)
-		}
-		cw.removeContainer(container)
-	}
 	if repair || removeIfUnbound != nil {
 		// A rebind can commit after the optimistic check. Serialize the
 		// final decision and removal without holding bindingMu across
