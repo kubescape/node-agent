@@ -149,6 +149,9 @@ func (ame *AlertManagerExporter) SendRuleAlert(failedRule types.RuleFailure) {
 			"message":     failedRule.GetRuleAlert().RuleDescription,
 			"description": failedRule.GetRuleAlert().RuleDescription,
 			"fix":         failedRule.GetBaseRuntimeAlert().FixSuggestions,
+			// Keep availability out of the labels used for routing and deduplication.
+			"uid_available": strconv.FormatBool(process.Uid != nil),
+			"gid_available": strconv.FormatBool(process.Gid != nil),
 		},
 		GeneratorURL: strfmt.URI(sourceUrl),
 		Labels: map[string]string{

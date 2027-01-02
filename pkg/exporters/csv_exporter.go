@@ -19,10 +19,11 @@ import (
 
 // CsvExporter is an exporter that sends alerts to csv
 type CsvExporter struct {
-	CsvRulePath    string
-	CsvMalwarePath string
-	CsvFimPath     string
-	fimMu          sync.Mutex
+	CsvRulePath     string
+	CsvMalwarePath  string
+	CsvFimPath      string
+	emptyMissingIDs bool
+	fimMu           sync.Mutex
 }
 
 // InitCsvExporter initializes a new CsvExporter
@@ -66,10 +67,18 @@ func InitCsvExporter(csvRulePath, csvMalwarePath, csvFimPath string) *CsvExporte
 	}
 
 	return &CsvExporter{
-		CsvRulePath:    csvRulePath,
-		CsvMalwarePath: csvMalwarePath,
-		CsvFimPath:     csvFimPath,
+		CsvRulePath:     csvRulePath,
+		CsvMalwarePath:  csvMalwarePath,
+		CsvFimPath:      csvFimPath,
+		emptyMissingIDs: strings.EqualFold(os.Getenv("EXPORTER_CSV_RULE_EMPTY_MISSING_IDS"), "true"),
 	}
+}
+
+func (ce *CsvExporter) formatProcessID(id *uint32) string {
+	if id == nil && ce.emptyMissingIDs {
+		return ""
+	}
+	return fmt.Sprintf("%d", ptr.Deref(id, 0))
 }
 
 // SendRuleAlert sends an alert to csv
@@ -86,9 +95,9 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	defer csvFile.Close()
 
 	csvWriter := csv.NewWriter(csvFile)
-	defer csvWriter.Flush()
 
-	csvWriter.Write([]string{
+	process := failedRule.GetRuntimeProcessDetails().ProcessTree
+	if err := csvWriter.Write([]string{
 		failedRule.GetBaseRuntimeAlert().AlertName,
 		failedRule.GetRuleAlert().RuleDescription,
 		failedRule.GetBaseRuntimeAlert().FixSuggestions,
@@ -96,13 +105,21 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		failedRule.GetRuntimeAlertK8sDetails().ContainerName,
 		failedRule.GetRuntimeAlertK8sDetails().Namespace,
 		failedRule.GetRuntimeAlertK8sDetails().ContainerID,
-		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PID),
-		failedRule.GetRuntimeProcessDetails().ProcessTree.Comm,
-		fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Uid, 0)),
-		fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
-		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PPID),
+		fmt.Sprintf("%d", process.PID),
+		process.Comm,
+		ce.formatProcessID(process.Uid),
+		ce.formatProcessID(process.Gid),
+		fmt.Sprintf("%d", process.PPID),
 		failedRule.GetBaseRuntimeAlert().Timestamp.String(),
-	})
+	}); err != nil {
+		logrus.Errorf("failed to write rule alert to csv: %v", err)
+		return
+	}
+
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		logrus.Errorf("failed to flush rule alert to csv: %v", err)
+	}
 }
 
 func writeRuleHeaders(csvPath string) {

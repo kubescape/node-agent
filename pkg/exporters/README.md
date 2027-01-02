@@ -9,6 +9,24 @@ The following exporters are available:
 - CSV
 - HTTP endpoint
 
+### Process identity in rule alerts
+
+The process UID and GID may be unavailable independently. Check each ID before
+using it. For example, UID `0` with `uid_available=true` means the process ran
+as root. With `uid_available=false`, the same number is a placeholder.
+
+- Alertmanager keeps the numeric `uid` and `gid` labels. Read `uid_available`
+  and `gid_available` from the individual alert's **annotations**. Availability
+  does not affect routing or distinguish alerts with identical labels.
+- Syslog keeps `uid` and `gid` and adds `uid_available` and `gid_available` to
+  the same structured data element. Allow these extra parameters in strict parsers.
+- Both exporters use the strings `true` and `false`. Older senders omit these
+  fields, so a zero from an older sender is ambiguous.
+- CSV keeps the same columns and writes `0` for a missing ID by default.
+  If the reader accepts empty fields, set `EXPORTER_CSV_RULE_EMPTY_MISSING_IDS=true`
+  before starting the agent. Missing IDs then have empty cells and observed zero
+  stays `0`. Start a new file when switching modes so older rows remain identifiable.
+
 ### Alertmanager
 The Alertmanager exporter is used to send alerts to the Alertmanager. The Alertmanager will then send the alerts to the configured receivers.
 This exporter supports multiple Alertmanagers. The alerts will be sent to all configured Alertmanagers.
