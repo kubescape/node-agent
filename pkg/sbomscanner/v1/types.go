@@ -102,5 +102,9 @@ type SBOMScannerClient interface {
 	// undeliverable).
 	ScanHostFilesystem(ctx context.Context, req HostScanRequest) (*HostScanResult, error)
 	Ready() bool
+	// SeenReady reports whether any health check has passed since the client was
+	// created, the one NewSBOMScannerClient waits for included. It tells a
+	// sidecar that went away from one that has not come up yet.
+	SeenReady() bool
 	Close() error
 }

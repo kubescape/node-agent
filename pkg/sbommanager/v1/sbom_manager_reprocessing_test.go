@@ -115,8 +115,9 @@ func (f *fakeScannerClient) CreateSBOM(_ context.Context, _ sbomscanner.ScanRequ
 func (f *fakeScannerClient) ScanHostFilesystem(_ context.Context, _ sbomscanner.HostScanRequest) (*sbomscanner.HostScanResult, error) {
 	return nil, f.err
 }
-func (f *fakeScannerClient) Ready() bool  { return true }
-func (f *fakeScannerClient) Close() error { return nil }
+func (f *fakeScannerClient) Ready() bool     { return true }
+func (f *fakeScannerClient) SeenReady() bool { return true }
+func (f *fakeScannerClient) Close() error    { return nil }
 
 func newFailureRetries() *expirable.LRU[string, int] {
 	return expirable.NewLRU[string, int](maxFailureRetryEntries, nil, failureRetryTTL)
@@ -359,8 +360,9 @@ func (a *alternatingScannerClient) CreateSBOM(_ context.Context, _ sbomscanner.S
 func (a *alternatingScannerClient) ScanHostFilesystem(_ context.Context, _ sbomscanner.HostScanRequest) (*sbomscanner.HostScanResult, error) {
 	return nil, errors.New("not used")
 }
-func (a *alternatingScannerClient) Ready() bool  { return true }
-func (a *alternatingScannerClient) Close() error { return nil }
+func (a *alternatingScannerClient) Ready() bool     { return true }
+func (a *alternatingScannerClient) SeenReady() bool { return true }
+func (a *alternatingScannerClient) Close() error    { return nil }
 
 // Test_processContainerWithMetadata_MixedFailureCategoriesShareBudget is the regression test for
 // issue #856. Before the fix, generic failures and scanner crashes each had an independent
@@ -549,8 +551,9 @@ func (a *genericThenCrashScannerClient) CreateSBOM(_ context.Context, _ sbomscan
 func (a *genericThenCrashScannerClient) ScanHostFilesystem(_ context.Context, _ sbomscanner.HostScanRequest) (*sbomscanner.HostScanResult, error) {
 	return nil, errors.New("not used")
 }
-func (a *genericThenCrashScannerClient) Ready() bool  { return true }
-func (a *genericThenCrashScannerClient) Close() error { return nil }
+func (a *genericThenCrashScannerClient) Ready() bool     { return true }
+func (a *genericThenCrashScannerClient) SeenReady() bool { return true }
+func (a *genericThenCrashScannerClient) Close() error    { return nil }
 
 // Test_processContainerWithMetadata_MixedFailureCategoriesPinIncomplete is the regression test
 // for the review blocker on PR #857: a contentless image (hadContent == false, no prior
