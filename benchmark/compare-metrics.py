@@ -50,10 +50,13 @@ def load_json(directory: Path, name: str) -> dict | None:
 
 
 def compute_resource_stats(df: pd.DataFrame) -> dict:
-    """Filter to node-agent pods and compute avg/peak/p95."""
-    samples = pd.to_numeric(df.loc[df["Pod"].str.contains("node-agent", na=False), "Value"], errors="coerce")
-    if samples.empty or not samples.map(math.isfinite).all():
+    """Compute avg/peak/p95 over one total per node-agent pod and scrape."""
+    rows = df.loc[df["Pod"].str.contains("node-agent", na=False)]
+    samples = pd.to_numeric(rows["Value"], errors="coerce")
+    if samples.empty or rows["Time"].isna().any() or not samples.map(math.isfinite).all():
         return {"avg": math.nan, "peak": math.nan, "p95": math.nan}
+    # Older memory CSVs contain one row per container at the same pod and time.
+    samples = samples.groupby([rows["Pod"], rows["Time"]], sort=False).sum()
     return {"avg": samples.mean(), "peak": samples.max(), "p95": samples.quantile(0.95)}
 
 
