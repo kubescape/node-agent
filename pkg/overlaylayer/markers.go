@@ -1,4 +1,5 @@
-package syftutil
+// Package overlaylayer discovers image layers and reads overlay filesystem markers.
+package overlaylayer
 
 import (
 	"io/fs"
@@ -6,7 +7,7 @@ import (
 	"path/filepath"
 )
 
-// layerMarkers holds the overlayfs markers found in one image layer's
+// Markers holds the overlayfs markers found in one image layer's
 // directory. containerd's overlay snapshotter writes them when it unpacks a
 // layer, translating the OCI ".wh.<name>" and ".wh..wh..opq" tar entries:
 //
@@ -19,42 +20,43 @@ import (
 // The kernel applies them when it mounts the container's root filesystem.
 // NodeResolver reads the layer directories one by one, so it has to apply
 // them itself.
-type layerMarkers struct {
-	whiteouts map[string]struct{}
-	opaque    map[string]struct{}
+// Keys are absolute image paths. The zero value has no markers.
+type Markers struct {
+	Whiteouts map[string]struct{}
+	Opaque    map[string]struct{}
 }
 
-// isWhiteout reports whether p is a whiteout marker of this layer. A marker
+// IsWhiteout reports whether p is a whiteout marker of this layer. A marker
 // is not a file of the image.
-func (m layerMarkers) isWhiteout(p string) bool {
-	_, ok := m.whiteouts[cleanPath(p)]
+func (m Markers) IsWhiteout(p string) bool {
+	_, ok := m.Whiteouts[cleanPath(p)]
 	return ok
 }
 
-// hides reports whether these markers remove p from the layers underneath:
+// Hides reports whether these markers remove p from the layers underneath:
 // p or one of its parent directories is whited out, or a parent directory
 // is opaque.
-func (m layerMarkers) hides(p string) bool {
-	if len(m.whiteouts) == 0 && len(m.opaque) == 0 {
+func (m Markers) Hides(p string) bool {
+	if len(m.Whiteouts) == 0 && len(m.Opaque) == 0 {
 		return false
 	}
 	p = cleanPath(p)
-	if _, ok := m.whiteouts[p]; ok {
+	if _, ok := m.Whiteouts[p]; ok {
 		return true
 	}
 	for dir := p; dir != "/"; {
 		dir = path.Dir(dir)
-		if _, ok := m.whiteouts[dir]; ok {
+		if _, ok := m.Whiteouts[dir]; ok {
 			return true
 		}
-		if _, ok := m.opaque[dir]; ok {
+		if _, ok := m.Opaque[dir]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// scanLayerMarkers walks one layer directory and collects its whiteouts and
+// ScanMarkers walks one layer directory and collects its whiteouts and
 // opaque directories, as image paths ("/usr/local/lib/node_modules/npm").
 //
 // Any walk error fails the scan: a directory that can't be read may hold
@@ -62,13 +64,13 @@ func (m layerMarkers) hides(p string) bool {
 // the SBOM.
 //
 // root is used as given and never resolved. Overlay lowerdirs reach this
-// point already resolved to the real layer directory (getMountedVolumes),
+// point already resolved to the real layer directory (Lookup.MountedVolumes),
 // and the /proc/<pid>/root fallback for non-overlay snapshotters is a procfs
 // magic link that path-based resolution would turn into the agent's own "/".
-func scanLayerMarkers(root string) (layerMarkers, error) {
-	m := layerMarkers{
-		whiteouts: map[string]struct{}{},
-		opaque:    map[string]struct{}{},
+func ScanMarkers(root string) (Markers, error) {
+	m := Markers{
+		Whiteouts: map[string]struct{}{},
+		Opaque:    map[string]struct{}{},
 	}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -82,11 +84,11 @@ func scanLayerMarkers(root string) (layerMarkers, error) {
 		switch {
 		case d.Type()&fs.ModeCharDevice != 0:
 			if isWhiteoutDevice(p) {
-				m.whiteouts[imagePath] = struct{}{}
+				m.Whiteouts[imagePath] = struct{}{}
 			}
 		case d.IsDir():
 			if isOpaqueDir(p) {
-				m.opaque[imagePath] = struct{}{}
+				m.Opaque[imagePath] = struct{}{}
 			}
 		}
 		return nil

@@ -88,8 +88,8 @@ func Test_ContainerCallback_StartsNoRescanLoop(t *testing.T) {
 	cfg := hostCfg("node-1")
 	cfg.HostSBOMRescanInterval = 5 * time.Millisecond
 	sm, _, _ := newHostSbomManager(t, cfg, t.TempDir())
-	sm.appFs = afero.NewMemMapFs()
-	sm.procDir = "/proc"
+	sm.layers.FS = afero.NewMemMapFs()
+	sm.layers.ProcDir = "/proc"
 
 	var hostScans atomic.Int32
 	sm.hostScanFn = func(string) { hostScans.Add(1) }

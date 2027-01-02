@@ -1,6 +1,6 @@
 //go:build linux
 
-package syftutil
+package overlaylayer
 
 import "golang.org/x/sys/unix"
 
