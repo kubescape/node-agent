@@ -3,9 +3,12 @@ package exporters
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
+	"github.com/prometheus/alertmanager/api/v2/client/alert"
+	"github.com/prometheus/alertmanager/api/v2/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,6 +56,43 @@ func TestAlertManagerExporterURL(t *testing.T) {
 			default:
 				t.Fatal("alert was not sent")
 			}
+		})
+	}
+}
+
+func TestAlertManagerRejectsRedirects(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var forwarded atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				forwarded.Add(1)
+			}))
+			defer target.Close()
+
+			var posts atomic.Int32
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					forwarded.Add(1)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v2/alerts" {
+					posts.Add(1)
+				}
+				location := target.URL
+				if status == http.StatusFound {
+					location = "/redirected"
+				}
+				http.Redirect(w, r, location, status)
+			}))
+			defer receiver.Close()
+
+			exporter := InitAlertManagerExporter(receiver.URL)
+			require.NotNil(t, exporter)
+			response, err := exporter.client.Alert.PostAlerts(alert.NewPostAlertsParams().WithAlerts(models.PostableAlerts{&models.PostableAlert{}}))
+			assert.Error(t, err)
+			assert.Nil(t, response)
+			assert.EqualValues(t, 1, posts.Load())
+			assert.Zero(t, forwarded.Load())
 		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/cenkalti/backoff/v5"
+	httptransport "github.com/go-openapi/runtime/client"
 	"github.com/go-openapi/strfmt"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -44,7 +46,12 @@ func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 		logger.L().Error("InitAlertManagerExporter - alertmanager exporter disabled", helpers.Error(err))
 		return nil
 	}
-	amClient := client.NewHTTPClientWithConfig(nil, cfg)
+	// Leave 3xx responses to the generated client, which only accepts 200.
+	// Following a redirect can turn an alert POST into a GET or forward its body.
+	transport := httptransport.NewWithClient(cfg.Host, cfg.BasePath, cfg.Schemes, &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	})
+	amClient := client.New(transport, nil)
 	hostName, err := os.Hostname()
 	if err != nil {
 		panic(fmt.Sprintf("failed to get hostname: %v", err))
