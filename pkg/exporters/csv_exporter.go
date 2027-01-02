@@ -86,9 +86,14 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	defer csvFile.Close()
 
 	csvWriter := csv.NewWriter(csvFile)
-	defer csvWriter.Flush()
+	defer func() {
+		csvWriter.Flush()
+		if err := csvWriter.Error(); err != nil {
+			logrus.Errorf("failed to write rule alert to csv: %v", err)
+		}
+	}()
 
-	csvWriter.Write([]string{
+	if err := csvWriter.Write([]string{
 		failedRule.GetBaseRuntimeAlert().AlertName,
 		failedRule.GetRuleAlert().RuleDescription,
 		failedRule.GetBaseRuntimeAlert().FixSuggestions,
@@ -102,7 +107,9 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
 		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PPID),
 		failedRule.GetBaseRuntimeAlert().Timestamp.String(),
-	})
+	}); err != nil {
+		logrus.Errorf("failed to write rule alert to csv: %v", err)
+	}
 }
 
 func writeRuleHeaders(csvPath string) {
@@ -145,8 +152,13 @@ func (ce *CsvExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResu
 	defer csvFile.Close()
 
 	csvWriter := csv.NewWriter(csvFile)
-	defer csvWriter.Flush()
-	csvWriter.Write([]string{
+	defer func() {
+		csvWriter.Flush()
+		if err := csvWriter.Error(); err != nil {
+			logrus.Errorf("failed to write malware alert to csv: %v", err)
+		}
+	}()
+	if err := csvWriter.Write([]string{
 		malwareResult.GetBasicRuntimeAlert().AlertName,
 		malwareResult.GetMalwareRuntimeAlert().MalwareDescription,
 		malwareResult.GetRuntimeProcessDetails().ProcessTree.Cmdline,
@@ -160,7 +172,9 @@ func (ce *CsvExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResu
 		malwareResult.GetTriggerEvent().GetContainerID(),
 		malwareResult.GetTriggerEvent().GetContainerImage(),
 		malwareResult.GetTriggerEvent().GetContainerImageDigest(),
-	})
+	}); err != nil {
+		logrus.Errorf("failed to write malware alert to csv: %v", err)
+	}
 }
 
 // Write Malware Headers
