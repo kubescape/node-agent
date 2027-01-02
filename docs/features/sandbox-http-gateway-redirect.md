@@ -24,7 +24,11 @@ ancestors. Cilium's socket load balancer (and GKE Dataplane V2) attaches at
 the cgroup root, so at the pods cgroup the redirect runs first and sees the
 ClusterIP the pod asked for, not the backend that the load balancer picks.
 node-agent learns the pods cgroup from the cgroup path of a running pod
-container. A connection from a process outside the pods cgroup (a node shell,
+container. The container collection drops containers of excluded namespaces
+(for example `kube-system`), so a fresh node can have no such container. Then
+node-agent lists the node's pods and searches the host cgroup v2 tree, at most
+4 levels deep, for the pod cgroup of any of them. It keeps the first layout it
+finds. A connection from a process outside the pods cgroup (a node shell,
 a systemd service) is never seen.
 
 A task is covered when its own cgroup has an entry in the `bindings` map, or
@@ -563,7 +567,11 @@ listener is the node's first internal IPv6 address that is not link-local, on
 the same port; the gateway must listen there too.
 
 The programs attach at the pods cgroup, which node-agent learns from a running
-pod container; until it knows it, the start is retried. Links that an earlier
+pod container, or else from a pod cgroup of any pod of the node on the host
+(see above); until it knows it, the start is retried. The retry error names a failed
+pod listing (for example `Forbidden`), apart from a node with no matching pod cgroup yet. Only the redirect start
+creates the pin directory that the gateway pod mounts, so until then the
+gateway pod waits. Links that an earlier
 version pinned at another cgroup (the cgroup root) are replaced: the new link
 is attached first, then the old one is detached, so there is no moment with
 neither. A connection made in the microseconds both run can lose its

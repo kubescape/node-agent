@@ -172,6 +172,11 @@ func main() {
 			_ = otelShutdown(shutdownCtx)
 		}
 	}
+	// Resolve the callback at exit. A panic before health startup still
+	// flushes telemetry. Once health starts, the callback also joins it.
+	finishShutdown := flushOTEL
+	defer func() { finishShutdown() }()
+
 	var fimManager *fimmanager.FIMManager
 	var fimStopOnce sync.Once
 	var fimStopDone chan struct{}
@@ -187,9 +192,8 @@ func main() {
 			}()
 		})
 	}
-	// Flush telemetry after the FIM drain so final exporter diagnostics are
+	// Drain FIM before the final telemetry flush so exporter diagnostics are
 	// included. The drain starts at the shutdown signal and overlaps cleanup.
-	defer flushOTEL()
 	defer func() {
 		stopFIM()
 		if fimStopDone != nil {
@@ -260,8 +264,7 @@ func main() {
 	// watcher is stuck: the node keeps working, but containers are no longer
 	// detected until node-agent restarts.
 	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
-	stopHealth, finishHealth := startHealthShutdown(ctx, healthManager.Start)
-	defer finishHealth()
+	stopHealth, finishShutdown := startHealthShutdown(ctx, healthManager.Start, flushOTEL)
 
 	// Create clients
 	logger.L().Info("Kubernetes mode is true")
@@ -635,6 +638,11 @@ func main() {
 		}
 	}
 	if cfg.EnableSandboxPolicy {
+		if gc, err := sandboxpolicy.NewNodeStatusGC(k8sClient.K8SConfig, cfg.NamespaceName, cfg.NodeName); err != nil {
+			logger.L().Ctx(ctx).Warning("sandbox node status cleanup disabled", helpers.Error(err))
+		} else {
+			go gc.Run(ctx)
+		}
 		sandboxStarted = mainHandler.OnCollectionReady(func() {
 			var service *sandboxintegration.Service
 			defer func() {
@@ -829,15 +837,14 @@ const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
 
 // startHealthShutdown starts the health server on a cancelable child context.
 // stopHealth cancels it without waiting for in-flight HTTP requests to drain,
-// so the shutdown path can start sandbox cleanup immediately. finishHealth
-// cancels the server if still running and waits for it to stop; main defers it
-// before registering the remaining cleanup defers so they run while the health
-// server drains, and the join still completes before exit.
-func startHealthShutdown(ctx context.Context, start func(context.Context) <-chan struct{}) (stopHealth, finishHealth func()) {
+// so sandbox cleanup can start immediately. After other cleanup, flush
+// telemetry while the server drains, then join the server before exit.
+func startHealthShutdown(ctx context.Context, start func(context.Context) <-chan struct{}, flush func()) (stopHealth, finish func()) {
 	healthCtx, cancel := context.WithCancel(ctx)
 	stopped := start(healthCtx)
 	return cancel, func() {
 		cancel()
+		flush()
 		<-stopped
 	}
 }

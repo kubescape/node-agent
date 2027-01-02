@@ -184,3 +184,57 @@ func TestRebindAfterDeferredCleanup(t *testing.T) {
 		return cw.containerCollection.GetContainer("current") == nil && shared.GetSharedContainerData("current") == nil
 	}, time.Second, time.Millisecond, "the next unbind must clean up the restored instance")
 }
+
+func TestReconcileAfterHistoryEviction(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	cw.admissionMu.Lock()
+	cw.rememberEOL(makeTestContainer("current", "default", "web", "app", 1))
+	cw.removedAfterEOL.Resize(1)
+	cw.rememberEOL(makeTestContainer("other", "default", "other", "app", 2))
+	cw.admissionMu.Unlock()
+	require.False(t, cw.removedAfterEOL.Contains("current"))
+	cw.ruleManagedPods.Add("default/deleted")
+	events := *cw.ruleBindingPodNotify
+	done := make(chan struct{})
+	go func() { defer close(done); cw.startRunningContainers() }()
+	defer func() { close(events); <-done }()
+	// No finished IDs remain for web. Only the cache knows the current UID.
+	pod.Status = corev1.PodStatus{}
+	events <- rulebindingmanager.RuleBindingNotify{Reconcile: func(known []string) ([]rulebindingmanager.RuleBindingNotify, bool) {
+		if len(known) != 1 || known[0] != "default/deleted" {
+			t.Errorf("unexpected managed pods %v", known)
+		}
+		return []rulebindingmanager.RuleBindingNotify{
+			rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, pod),
+			rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "deleted"}}),
+		}, true
+	}}
+	require.Eventually(t, func() bool {
+		return cw.containerCollection.GetContainer("current") != nil && !cw.ruleManagedPods.Contains("default/deleted")
+	}, 3*time.Second, time.Millisecond)
+}
+
+func TestEmptyBindingReconciliation(t *testing.T) {
+	cw, _ := newRebindWatcher(t)
+	container := makeTestContainer("current", "default", "web", "app", 1)
+	cw.containerCollection.AddContainer(container)
+	ready := false
+	guarded := false
+	repair := rulebindingmanager.RuleBindingNotify{
+		Reconcile:  func([]string) ([]rulebindingmanager.RuleBindingNotify, bool) { return nil, ready },
+		HasBinding: func(string) bool { return false },
+		RemoveIfUnbound: func(_ string, remove func()) bool {
+			guarded = true
+			remove()
+			return true
+		},
+	}
+	require.False(t, cw.reconcileBindings(&repair, nil))
+	require.False(t, cw.ruleBindingsInitialized)
+	ready = true
+	require.True(t, cw.reconcileBindings(&repair, nil))
+	cw.unregisterContainer(container)
+	require.Nil(t, cw.containerCollection.GetContainer("current"), "an empty snapshot must allow unbound containers to finish profiling")
+	require.NotNil(t, cw.hasBinding)
+	require.True(t, guarded, "EOL must still check for a concurrent rebind")
+}

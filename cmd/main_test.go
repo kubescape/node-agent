@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,7 +137,7 @@ func TestStartHealthShutdownStopsWithoutWaitingForDrain(t *testing.T) {
 		}()
 		return stopped
 	}
-	stopHealth, finishHealth := startHealthShutdown(context.Background(), start)
+	stopHealth, finishHealth := startHealthShutdown(context.Background(), start, func() {})
 	healthCtx := <-started
 
 	stopReturned := make(chan struct{})
@@ -168,6 +171,77 @@ func TestStartHealthShutdownStopsWithoutWaitingForDrain(t *testing.T) {
 	case <-joined:
 	case <-time.After(3 * time.Second):
 		t.Fatal("finishHealth did not return after the health server stopped")
+	}
+}
+
+func TestTelemetryFlushDuringHealthDrain(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	requestDone := make(chan error, 1)
+	go func() {
+		resp, err := server.Client().Get(server.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+		requestDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-requestDone:
+		t.Fatalf("health request ended before reaching handler: %v", err)
+	case <-ctx.Done():
+		t.Fatal("health request did not reach handler")
+	}
+
+	stopped := make(chan struct{})
+	var drainErr error
+	start := func(healthCtx context.Context) <-chan struct{} {
+		go func() {
+			<-healthCtx.Done()
+			drainErr = server.Config.Shutdown(ctx)
+			close(stopped)
+		}()
+		return stopped
+	}
+	flushed := make(chan struct{})
+	stop, finish := startHealthShutdown(ctx, start, func() { close(flushed) })
+	stop()
+	joined := make(chan struct{})
+	go func() {
+		finish()
+		close(joined)
+	}()
+	select {
+	case <-flushed:
+	case <-ctx.Done():
+		t.Fatal("telemetry flush waited for the held health request")
+	}
+	select {
+	case <-joined:
+		t.Fatal("shutdown returned with a health request in flight")
+	default:
+	}
+	unblock()
+	select {
+	case <-joined:
+	case <-ctx.Done():
+		t.Fatal("shutdown did not finish after releasing the request")
+	}
+	if drainErr != nil {
+		t.Fatal(drainErr)
+	}
+	if err := <-requestDone; err != nil {
+		t.Fatal(err)
 	}
 }
 

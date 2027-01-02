@@ -1,6 +1,7 @@
 package containerwatcher
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -308,4 +309,154 @@ func TestDeferredEOLRebindDuringDrain(t *testing.T) {
 	cw.addRunningContainers(&removed)
 	require.Empty(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}))
 	require.Empty(t, cw.deferredEOL)
+}
+
+// Hold the cache after the snapshot, before the watcher applies its removal.
+func TestRepairRemovalWhileEvaluating(t *testing.T) {
+	cw, _ := newRebindWatcher(t)
+	cw.ruleManagedPods.Add("default/web")
+	entered, release := make(chan struct{}), make(chan struct{})
+	creator := &waitingRuleCreator{wait: func() { close(entered); <-release }}
+	cache := rbcache.NewCache(cw.cfg, cw.k8sClient, creator)
+	// Force a real repair by missing a refresh. The second subscriber
+	// receives its refresh only after the first subscriber times out.
+	slow := make(chan rulebindingmanager.RuleBindingNotify)
+	fence := make(chan rulebindingmanager.RuleBindingNotify, 1)
+	cache.AddNotifier(&slow)
+	cache.AddNotifier(&fence)
+	cache.RefreshRuleBindingsRules()
+	receive(t, fence, "refresh timeout")
+	var repair rulebindingmanager.RuleBindingNotify
+	select {
+	case repair = <-slow:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing repair")
+	}
+	require.NotNil(t, repair.Reconcile)
+	snapshot, ok := repair.Reconcile(cw.ruleManagedPods.ToSlice())
+	require.True(t, ok)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, rulebindingmanager.Removed, snapshot[0].Action)
+	repair.Reconcile = func([]string) ([]rulebindingmanager.RuleBindingNotify, bool) { return snapshot, true }
+	binding := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubescape.io/v1", "kind": "RuntimeRuleAlertBinding",
+		"metadata": map[string]any{"name": "fixture"},
+		"spec":     map[string]any{"rules": []any{map[string]any{"ruleID": "fixture"}}},
+	}}
+	finished := make(chan struct{})
+	go func() { defer close(finished); cache.AddHandler(t.Context(), binding) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	cw.collectionCtx = ctx
+	done := make(chan struct{})
+	go func() { defer close(done); cw.startRunningContainers() }()
+	defer func() {
+		cancel()
+		close(release)
+		receive(t, finished, "evaluation")
+		receive(t, done, "watcher")
+	}()
+	receive(t, entered, "evaluation")
+	events := *cw.ruleBindingPodNotify
+	select {
+	case events <- repair:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not receive repair")
+	}
+	select {
+	case events <- rulebindingmanager.RuleBindingNotify{Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "pod"}}}:
+	case <-time.After(time.Second):
+		t.Fatal("repair blocked the notification loop on cache evaluation")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watcher cancellation blocked on cache evaluation")
+	}
+	require.True(t, cw.ruleManagedPods.Contains("default/web"))
+	require.True(t, cw.ruleManagedPods.Contains("other/pod"))
+}
+
+func TestRepairRemovalFinalGuard(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	const id = "default/web"
+	cw.ruleManagedPods.Add(id)
+	for _, name := range []string{"first", "second"} {
+		c := makeTestContainer(name, "default", "web", name, 1)
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+	}
+	require.Len(t, cw.deferredEOL[id], 2)
+	event := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+	event.RemoveIfUnbound = func(string, func()) bool { t.Fatal("repair used blocking guard"); return false }
+	busy, rebound := true, false
+	event.TryRemoveIfUnbound = func(remove func()) (bool, bool) {
+		if remove == nil {
+			return true, true
+		}
+		if busy {
+			return false, false
+		}
+		if rebound {
+			return false, true
+		}
+		remove()
+		return true, true
+	}
+	repair := rulebindingmanager.RuleBindingNotify{Reconcile: func(known []string) ([]rulebindingmanager.RuleBindingNotify, bool) {
+		require.Contains(t, known, id)
+		return []rulebindingmanager.RuleBindingNotify{event}, true
+	}}
+	require.False(t, cw.reconcileBindings(&repair, nil), "final guard contention must retry")
+	require.Len(t, cw.deferredEOL[id], 2)
+	busy, rebound = false, true
+	require.True(t, cw.reconcileBindings(&repair, nil), "a committed rebind needs no retry")
+	require.Len(t, cw.deferredEOL[id], 2)
+	rebound = false
+	require.True(t, cw.reconcileBindings(&repair, nil))
+	require.False(t, cw.ruleManagedPods.Contains(id))
+	require.Empty(t, cw.deferredEOL)
+	require.Empty(t, cw.containerCollection.GetContainersBySelector(&containercollection.ContainerSelector{}))
+}
+
+func TestRepairRemovalAdmissionContention(t *testing.T) {
+	cw, pod := newRebindWatcher(t)
+	const id = "default/web"
+	cw.ruleManagedPods.Add(id)
+	c := makeTestContainer("current", "default", "web", "app", 1)
+	cw.containerCollection.AddContainer(c)
+	cw.unregisterContainer(c)
+
+	event := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, pod)
+	event.TryRemoveIfUnbound = func(remove func()) (bool, bool) {
+		if remove != nil {
+			remove()
+		}
+		return true, true
+	}
+	repair := rulebindingmanager.RuleBindingNotify{Reconcile: func(known []string) ([]rulebindingmanager.RuleBindingNotify, bool) {
+		return []rulebindingmanager.RuleBindingNotify{event}, true
+	}}
+
+	// An ordinary removal can hold admissionMu while waiting on the cache.
+	cw.admissionMu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- cw.reconcileBindings(&repair, nil) }()
+	select {
+	case ready := <-done:
+		cw.admissionMu.Unlock()
+		require.False(t, ready, "a busy admission lock must leave the repair pending")
+	case <-time.After(time.Second):
+		cw.admissionMu.Unlock()
+		<-done
+		t.Fatal("repair waited for the admission lock")
+	}
+	require.True(t, cw.ruleManagedPods.Contains(id))
+	require.Contains(t, cw.deferredEOL[id], c)
+	require.Same(t, c, cw.containerCollection.GetContainer("current"))
+
+	require.True(t, cw.reconcileBindings(&repair, nil))
+	require.False(t, cw.ruleManagedPods.Contains(id))
+	require.Empty(t, cw.deferredEOL)
+	require.Nil(t, cw.containerCollection.GetContainer("current"))
 }
