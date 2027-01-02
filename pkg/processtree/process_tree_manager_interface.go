@@ -11,6 +11,9 @@ type ProcessTreeManager interface {
 	GetContainerProcessTree(containerID string, pid uint32, useCache bool) (armotypes.Process, error)
 	ReportEvent(eventType utils.EventType, event utils.K8sEvent) error
 	GetPidList() []uint32
+	// GetContainerIDForPid returns the container that owns pid, or an empty
+	// string when the process is not in any known container.
+	GetContainerIDForPid(pid uint32) string
 	// GetProcessBootTimeNs returns the process's creation time as nanoseconds
 	// since boot (CLOCK_BOOTTIME), sourced exclusively from /proc/<pid>/stat
 	// field 22 — either the periodic scan or the on-demand read performed when a

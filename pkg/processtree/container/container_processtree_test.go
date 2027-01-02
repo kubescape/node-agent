@@ -2,6 +2,7 @@ package containerprocesstree
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/goradd/maps"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/prometheus/procfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,6 +100,55 @@ func TestContainerProcessTreeImpl_ContainerCallback_AddContainer(t *testing.T) {
 	assert.Equal(t, containerPID, storedPID)
 }
 
+func TestContainerProcessTreeImpl_ContainerCallback_StoresInitPID(t *testing.T) {
+	cpt := NewContainerProcessTree().(*containerProcessTreeImpl)
+	self := uint32(os.Getpid())
+	parent := uint32(os.Getppid())
+	require.NotEqual(t, self, parent)
+	const containerID = "callback-init-pid-container"
+
+	cpt.ContainerCallback(containercollection.PubSubEvent{
+		Type: containercollection.EventTypeAddContainer,
+		Container: &containercollection.Container{
+			Runtime: containercollection.RuntimeMetadata{
+				BasicRuntimeMetadata: eventtypes.BasicRuntimeMetadata{
+					ContainerID:  containerID,
+					ContainerPID: self,
+				},
+			},
+		},
+	})
+
+	cpt.mutex.RLock()
+	shimPID, hasShim := cpt.containerIdToShimPid[containerID]
+	shimStartTimeNs, hasShimStartTime := cpt.containerIdToShimStartTimeNs[containerID]
+	initPID, hasInit := cpt.containerIdToInitPid[containerID]
+	initStartTimeNs, hasInitStartTime := cpt.containerIdToInitStartTimeNs[containerID]
+	cpt.mutex.RUnlock()
+	require.True(t, hasShim, "callback must record the shim pid")
+	require.True(t, hasShimStartTime, "callback must record the shim process identity")
+	require.True(t, hasInit, "callback must record the container init pid")
+	require.True(t, hasInitStartTime, "callback must record the init process identity")
+	assert.Equal(t, parent, shimPID)
+	assert.Equal(t, self, initPID)
+
+	proc, err := procfs.NewProc(os.Getpid())
+	require.NoError(t, err)
+	stat, err := proc.Stat()
+	require.NoError(t, err)
+	require.NotZero(t, stat.Starttime)
+	assert.Equal(t, stat.Starttime*10_000_000, initStartTimeNs,
+		"init identity must be /proc field 22 ticks converted to boot-relative nanoseconds")
+
+	shimProc, err := procfs.NewProc(int(parent))
+	require.NoError(t, err)
+	shimStat, err := shimProc.Stat()
+	require.NoError(t, err)
+	require.NotZero(t, shimStat.Starttime)
+	assert.Equal(t, shimStat.Starttime*10_000_000, shimStartTimeNs,
+		"shim identity must be /proc field 22 ticks converted to boot-relative nanoseconds")
+}
+
 func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T) {
 	cpt := NewContainerProcessTree().(*containerProcessTreeImpl)
 
@@ -105,6 +156,9 @@ func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T
 	containerID := "test-container-123"
 	containerPID := uint32(100)
 	cpt.containerIdToShimPid[containerID] = containerPID
+	cpt.containerIdToShimStartTimeNs[containerID] = 1_000_000_000
+	cpt.containerIdToInitPid[containerID] = 200
+	cpt.containerIdToInitStartTimeNs[containerID] = 2_000_000_000
 
 	// Create container remove event
 	event := containercollection.PubSubEvent{
@@ -123,6 +177,12 @@ func TestContainerProcessTreeImpl_ContainerCallback_RemoveContainer(t *testing.T
 
 	// Verify the container was removed
 	_, exists := cpt.containerIdToShimPid[containerID]
+	assert.False(t, exists)
+	_, exists = cpt.containerIdToShimStartTimeNs[containerID]
+	assert.False(t, exists)
+	_, exists = cpt.containerIdToInitPid[containerID]
+	assert.False(t, exists)
+	_, exists = cpt.containerIdToInitStartTimeNs[containerID]
 	assert.False(t, exists)
 }
 
@@ -924,4 +984,197 @@ func TestContainerProcessTreeImpl_GetPidBranch_CarriesStartTime(t *testing.T) {
 	child, ok := result.ChildrenMap[armotypes.CommPID{Comm: "nginx-worker", PID: 101}]
 	assert.True(t, ok)
 	assert.Equal(t, workerStart, child.StartTime, "branch leaf must carry the source node's StartTime")
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid(t *testing.T) {
+	cpt := &containerProcessTreeImpl{containerIdToShimPid: map[string]uint32{
+		"container-1": 50,
+		"container-2": 60,
+	}}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "init"},
+		50:  {PID: 50, PPID: 1, Comm: "shim-1"},
+		100: {PID: 100, PPID: 50, Comm: "nginx"},
+		101: {PID: 101, PPID: 100, Comm: "worker"},
+		60:  {PID: 60, PPID: 1, Comm: "shim-2"},
+		200: {PID: 200, PPID: 60, Comm: "redis"},
+		201: {PID: 201, PPID: 200, Comm: "redis-child"},
+		300: {PID: 300, PPID: 1, Comm: "unrelated"},
+	})
+
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(101, fullTree, nil))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(200, fullTree, nil))
+	assert.Equal(t, "container-2", cpt.GetContainerIDForPid(201, fullTree, nil))
+	assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree, nil))
+	assert.Empty(t, cpt.GetContainerIDForPid(999, fullTree, nil))
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_SharedShim(t *testing.T) {
+	cpt := &containerProcessTreeImpl{
+		containerIdToShimPid: map[string]uint32{
+			armotypes.HostContainerID: 0,
+			"container-a":             50,
+			"container-b":             50,
+		},
+		containerIdToShimStartTimeNs: map[string]uint64{
+			"container-a": 700_000_000,
+			"container-b": 700_000_000,
+		},
+		containerIdToInitPid: map[string]uint32{
+			"container-a": 100,
+			"container-b": 200,
+		},
+		containerIdToInitStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+			"container-b": 2_000_000_000,
+		},
+	}
+	startTimeNs := func(pid uint32) uint64 {
+		switch pid {
+		case 50:
+			return 700_000_000
+		case 100:
+			return 1_000_000_000
+		case 200:
+			return 2_000_000_000
+		default:
+			return 0
+		}
+	}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "init"},
+		50:  {PID: 50, PPID: 1, Comm: "shared-shim"},
+		100: {PID: 100, PPID: 50, Comm: "init-a"},
+		101: {PID: 101, PPID: 100, Comm: "child-a"},
+		200: {PID: 200, PPID: 50, Comm: "init-b"},
+		201: {PID: 201, PPID: 200, Comm: "child-b"},
+		300: {PID: 300, PPID: 50, Comm: "shim-direct"},
+	})
+
+	for range 20 {
+		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(100, fullTree, startTimeNs))
+		assert.Equal(t, "container-a", cpt.GetContainerIDForPid(101, fullTree, startTimeNs))
+		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(200, fullTree, startTimeNs))
+		assert.Equal(t, "container-b", cpt.GetContainerIDForPid(201, fullTree, startTimeNs))
+		assert.Empty(t, cpt.GetContainerIDForPid(300, fullTree, startTimeNs),
+			"a shim-direct process under a shared shim has no unique owner and must not fall back to the host")
+	}
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_RejectsReusedInitPID(t *testing.T) {
+	cpt := &containerProcessTreeImpl{
+		containerIdToShimPid: map[string]uint32{
+			"container-a": 50,
+			"container-b": 60,
+		},
+		containerIdToInitPid: map[string]uint32{
+			"container-a": 100,
+			"container-b": 200,
+		},
+		containerIdToInitStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+			"container-b": 2_000_000_000,
+		},
+	}
+	startTimeNs := func(pid uint32) uint64 {
+		switch pid {
+		case 100:
+			return 3_000_000_000
+		case 200:
+			return 2_000_000_000
+		default:
+			return 0
+		}
+	}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "init"},
+		50:  {PID: 50, PPID: 1, Comm: "old-shim"},
+		60:  {PID: 60, PPID: 1, Comm: "shim-b"},
+		200: {PID: 200, PPID: 60, Comm: "init-b"},
+		100: {PID: 100, PPID: 200, Comm: "reused-init"},
+	})
+
+	assert.Equal(t, "container-b", cpt.GetContainerIDForPid(100, fullTree, startTimeNs),
+		"a reused init PID must not be accepted as container-a's init")
+	assert.Equal(t, "container-b", cpt.GetContainerIDForPid(200, fullTree, startTimeNs))
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_RejectsReusedShimPID(t *testing.T) {
+	cpt := &containerProcessTreeImpl{
+		containerIdToShimPid: map[string]uint32{
+			armotypes.HostContainerID: 0,
+			"container-a":             50,
+		},
+		containerIdToShimStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+		},
+		containerIdToInitPid: map[string]uint32{
+			"container-a": 100,
+		},
+		containerIdToInitStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+		},
+	}
+	startTimeNs := func(pid uint32) uint64 {
+		if pid == 50 {
+			return 2_000_000_000
+		}
+		return 0
+	}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:  {PID: 1, PPID: 0, Comm: "init"},
+		50: {PID: 50, PPID: 1, Comm: "reused-shim"},
+		51: {PID: 51, PPID: 50, Comm: "replacement-child"},
+	})
+
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(51, fullTree, startTimeNs),
+		"a reused shim PID must not be accepted as container-a's shim")
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(50, fullTree, startTimeNs))
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_AllowsUnknownShimStartTime(t *testing.T) {
+	cpt := &containerProcessTreeImpl{
+		containerIdToShimPid: map[string]uint32{
+			armotypes.HostContainerID: 0,
+			"container-a":             50,
+		},
+		containerIdToShimStartTimeNs: map[string]uint64{
+			"container-a": 1_000_000_000,
+		},
+	}
+	unknownStartTimeNs := func(uint32) uint64 { return 0 }
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:  {PID: 1, PPID: 0, Comm: "init"},
+		50: {PID: 50, PPID: 1, Comm: "shim"},
+		51: {PID: 51, PPID: 50, Comm: "container-child"},
+	})
+
+	assert.Equal(t, "container-a", cpt.GetContainerIDForPid(51, fullTree, unknownStartTimeNs),
+		"an unknown shim start time must preserve the unique-owner fallback")
+}
+
+func TestContainerProcessTreeImpl_GetContainerIDForPid_PrefersContainerOverHost(t *testing.T) {
+	cpt := &containerProcessTreeImpl{containerIdToShimPid: map[string]uint32{
+		armotypes.HostContainerID: 0,
+		"container-1":             50,
+	}}
+
+	fullTree := createSafeMapFromData(map[uint32]*armotypes.Process{
+		1:   {PID: 1, PPID: 0, Comm: "systemd"},
+		2:   {PID: 2, PPID: 1, Comm: "sshd"},
+		50:  {PID: 50, PPID: 1, Comm: "shim-1"},
+		100: {PID: 100, PPID: 50, Comm: "nginx"},
+	})
+
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(50, fullTree, nil))
+	assert.Equal(t, "container-1", cpt.GetContainerIDForPid(100, fullTree, nil))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(2, fullTree, nil))
+	assert.Equal(t, armotypes.HostContainerID, cpt.GetContainerIDForPid(1, fullTree, nil))
 }

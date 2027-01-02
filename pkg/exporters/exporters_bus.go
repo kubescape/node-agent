@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 
 	"github.com/kubescape/go-logger"
@@ -28,7 +29,11 @@ type ExporterBus struct {
 // InitExporters initializes all exporters. Every call creates new exporter
 // instances, so runtime alerts and FIM, which each get their own bus, never
 // share a connection or its lock; see SyslogExporter.
-func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager) *ExporterBus {
+func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager, processTreeManager ...processtree.ProcessTreeManager) *ExporterBus {
+	var ptm processtree.ProcessTreeManager
+	if len(processTreeManager) > 0 {
+		ptm = processTreeManager[0]
+	}
 	var exporters []Exporter
 	alertManagerRefused := false
 	for _, url := range exportersConfig.AlertManagerExporterUrls {
@@ -65,7 +70,7 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 		}
 	}
 	if exportersConfig.HTTPExporterConfig != nil {
-		httpExporter, err := NewHTTPExporter(*exportersConfig.HTTPExporterConfig, clusterName, nodeName, cloudMetadata, clusterUID, alertSourcePlatform, metrics)
+		httpExporter, err := newHTTPExporter(*exportersConfig.HTTPExporterConfig, clusterName, nodeName, cloudMetadata, clusterUID, alertSourcePlatform, metrics, ptm)
 		if err == nil {
 			exporters = append(exporters, httpExporter)
 		} else {

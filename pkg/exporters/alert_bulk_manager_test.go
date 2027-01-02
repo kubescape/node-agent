@@ -6,8 +6,40 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func testProcessIdentity(pid uint32) processIdentityKey {
+	return processIdentityKey{pid: pid, startTimeNs: uint64(pid) * 1_000_000_000}
+}
+
+func testProcessTreeManager(pids ...uint32) *processtree.ProcessTreeManagerMock {
+	ptm := processtree.NewProcessTreeManagerMock()
+	for _, pid := range pids {
+		ptm.SetProcessBootTimeNs(pid, testProcessIdentity(pid).startTimeNs)
+	}
+	return ptm
+}
+
+type switchingStartTimeManager struct {
+	*processtree.ProcessTreeManagerMock
+	mu     sync.Mutex
+	calls  int
+	before uint64
+	after  uint64
+}
+
+func (m *switchingStartTimeManager) GetProcessBootTimeNs(pid uint32) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.calls == 1 {
+		return m.before
+	}
+	return m.after
+}
 
 func createTestAlert(containerID string, alertName string) armotypes.RuntimeAlert {
 	return armotypes.RuntimeAlert{
@@ -34,11 +66,12 @@ func createTestProcessTree(pid uint32) armotypes.ProcessTree {
 
 func TestContainerBulk_AddAlert(t *testing.T) {
 	bulk := &containerBulk{
-		containerID:     "container-123",
-		alerts:          make([]armotypes.RuntimeAlert, 0),
-		cloudServices:   make([]string, 0),
-		maxSize:         50,
-		timeoutDuration: 10 * time.Second,
+		containerID:        "container-123",
+		alerts:             make([]armotypes.RuntimeAlert, 0),
+		cloudServices:      make([]string, 0),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+		processTreeManager: testProcessTreeManager(100),
 	}
 
 	alert := createTestAlert("container-123", "test-alert-1")
@@ -57,11 +90,12 @@ func TestContainerBulk_AddAlert(t *testing.T) {
 
 func TestContainerBulk_AddMultipleAlerts(t *testing.T) {
 	bulk := &containerBulk{
-		containerID:     "container-123",
-		alerts:          make([]armotypes.RuntimeAlert, 0),
-		cloudServices:   make([]string, 0),
-		maxSize:         50,
-		timeoutDuration: 10 * time.Second,
+		containerID:        "container-123",
+		alerts:             make([]armotypes.RuntimeAlert, 0),
+		cloudServices:      make([]string, 0),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+		processTreeManager: testProcessTreeManager(100, 200),
 	}
 
 	// Add first alert
@@ -82,7 +116,7 @@ func TestContainerBulk_AddMultipleAlerts(t *testing.T) {
 	// since both test processes have PPID 1 and parent doesn't exist
 	assert.Equal(t, 3, len(bulk.processMap), "Should have 3 processes in map (2 processes + synthetic root)")
 	// Verify synthetic root exists
-	syntheticRoot, hasSynthetic := bulk.processMap[1]
+	syntheticRoot, hasSynthetic := bulk.processMap[syntheticRootKey]
 	assert.True(t, hasSynthetic, "Should have synthetic root with PID 1")
 	assert.Equal(t, "container-root", syntheticRoot.Comm, "Synthetic root should be named container-root")
 	// Verify both processes are children of synthetic root
@@ -91,11 +125,12 @@ func TestContainerBulk_AddMultipleAlerts(t *testing.T) {
 
 func TestContainerBulk_ChainMerging(t *testing.T) {
 	bulk := &containerBulk{
-		containerID:     "container-123",
-		alerts:          make([]armotypes.RuntimeAlert, 0),
-		cloudServices:   make([]string, 0),
-		maxSize:         50,
-		timeoutDuration: 10 * time.Second,
+		containerID:        "container-123",
+		alerts:             make([]armotypes.RuntimeAlert, 0),
+		cloudServices:      make([]string, 0),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+		processTreeManager: testProcessTreeManager(1, 10, 100, 101),
 	}
 
 	// Create a chain: PID 1 (init) -> PID 10 (bash) -> PID 100 (curl)
@@ -161,7 +196,7 @@ func TestContainerBulk_ChainMerging(t *testing.T) {
 	assert.Equal(t, uint32(1), bulk.rootProcess.PID, "Root should still be PID 1")
 
 	// Verify bash (PID 10) has two children (PID 100 and PID 101)
-	bash := bulk.processMap[10]
+	bash := bulk.processMap[testProcessIdentity(10)]
 	assert.NotNil(t, bash, "Bash process should exist")
 	assert.Equal(t, 2, len(bash.ChildrenMap), "Bash should have 2 children")
 	assert.NotNil(t, bash.ChildrenMap[armotypes.CommPID{PID: 100}], "Should have curl child")
@@ -170,11 +205,12 @@ func TestContainerBulk_ChainMerging(t *testing.T) {
 
 func TestContainerBulk_ProcessEnrichment(t *testing.T) {
 	bulk := &containerBulk{
-		containerID:     "container-123",
-		alerts:          make([]armotypes.RuntimeAlert, 0),
-		cloudServices:   make([]string, 0),
-		maxSize:         50,
-		timeoutDuration: 10 * time.Second,
+		containerID:        "container-123",
+		alerts:             make([]armotypes.RuntimeAlert, 0),
+		cloudServices:      make([]string, 0),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+		processTreeManager: testProcessTreeManager(100),
 	}
 
 	// First chain with minimal info
@@ -208,10 +244,189 @@ func TestContainerBulk_ProcessEnrichment(t *testing.T) {
 	// Verify process was enriched, not duplicated
 	assert.Equal(t, 1, len(bulk.processMap), "Should still have 1 process (enriched, not duplicated)")
 
-	process := bulk.processMap[100]
+	process := bulk.processMap[testProcessIdentity(100)]
 	assert.Equal(t, "bash", process.Comm)
 	assert.Equal(t, "/bin/bash", process.Path, "Path should be enriched")
 	assert.Equal(t, "bash -c 'echo test'", process.Cmdline, "Cmdline should be enriched")
+}
+
+func TestContainerBulk_PIDReuseDetectedAsConflict(t *testing.T) {
+	ptm := processtree.NewProcessTreeManagerMock()
+	ptm.SetProcessBootTimeNs(100, 1_000_000_000)
+	bulk := &containerBulk{
+		containerID:        "container-123",
+		processTreeManager: ptm,
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+	}
+
+	bulk.addAlert(createTestAlert("container-123", "alert-1"), armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "old", Path: "/old",
+	}}, nil)
+
+	assert.False(t, bulk.wouldConflict(armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "same", Path: "/same",
+	}}), "the same incarnation can share a bulk")
+
+	ptm.SetProcessBootTimeNs(100, 2_000_000_000)
+	assert.True(t, bulk.wouldConflict(armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "new", Path: "/new",
+	}}), "a reused pid with a new start time must move to a new bulk")
+}
+
+func TestContainerBulk_UnknownStartTimeDetectedAsConflict(t *testing.T) {
+	bulk := &containerBulk{
+		containerID:        "container-123",
+		processTreeManager: processtree.NewProcessTreeManagerMock(),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+	}
+
+	bulk.addAlert(createTestAlert("container-123", "alert-1"), armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 200, PPID: 0, Comm: "old", Path: "/old",
+	}}, nil)
+	assert.True(t, bulk.wouldConflict(armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 200, PPID: 0, Comm: "new", Path: "/new",
+	}}), "unknown start times must never share a PID-keyed output tree")
+}
+
+func TestContainerBulk_UnknownStartTimeLinksWithinChain(t *testing.T) {
+	bulk := &containerBulk{
+		containerID:        "container-123",
+		processTreeManager: processtree.NewProcessTreeManagerMock(),
+		maxSize:            50,
+		timeoutDuration:    10 * time.Second,
+	}
+
+	bulk.addAlert(createTestAlert("container-123", "alert-1"), armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID:  10,
+		PPID: 0,
+		Comm: "bash",
+		ChildrenMap: map[armotypes.CommPID]*armotypes.Process{
+			{PID: 100}: {PID: 100, PPID: 10, Comm: "curl"},
+		},
+	}}, nil)
+
+	if assert.NotNil(t, bulk.rootProcess) {
+		assert.Equal(t, uint32(10), bulk.rootProcess.PID)
+		assert.Contains(t, bulk.rootProcess.ChildrenMap, armotypes.CommPID{PID: 100})
+	}
+	assert.Len(t, bulk.processMap, 2, "nodes in one chain still link when their start times are unknown")
+}
+
+func nextQueuedBulk(t *testing.T, queue chan *bulkQueueItem) *bulkQueueItem {
+	t.Helper()
+	select {
+	case item := <-queue:
+		return item
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for queued bulk")
+		return nil
+	}
+}
+
+func TestAlertBulkManager_AddAlertSeparatesPIDReuse(t *testing.T) {
+	ptm := processtree.NewProcessTreeManagerMock()
+	ptm.SetProcessBootTimeNs(100, 1_000_000_000)
+	manager := NewAlertBulkManager(50, 10, 0, 0, 0, 0, func(string, []armotypes.RuntimeAlert, armotypes.ProcessTree, []string) error {
+		return nil
+	}, ptm)
+	defer manager.Stop()
+
+	manager.AddAlert(createTestAlert("container-123", "alert-1"), armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "old", Path: "/old",
+	}}, nil)
+	ptm.SetProcessBootTimeNs(100, 2_000_000_000)
+	manager.AddAlert(createTestAlert("container-123", "alert-2"), armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "new", Path: "/new",
+	}}, nil)
+	manager.FlushAll()
+
+	first := nextQueuedBulk(t, manager.sendQueue)
+	second := nextQueuedBulk(t, manager.sendQueue)
+	assert.Equal(t, "alert-1", first.alerts[0].AlertName)
+	assert.Equal(t, "old", first.processTree.ProcessTree.Comm, "previous incarnation keeps its flushed process tree")
+	assert.Equal(t, "alert-2", second.alerts[0].AlertName)
+	assert.Equal(t, "new", second.processTree.ProcessTree.Comm, "reused pid is delivered in a separate bulk")
+}
+
+func TestAlertBulkManager_UsesSameIdentitySnapshotForConflictAndMerge(t *testing.T) {
+	base := processtree.NewProcessTreeManagerMock()
+	for _, pid := range []uint32{100, 101, 102} {
+		base.SetProcessBootTimeNs(pid, 1_000_000_000)
+	}
+	manager := NewAlertBulkManager(50, 10, 0, 0, 0, 0, func(string, []armotypes.RuntimeAlert, armotypes.ProcessTree, []string) error {
+		return nil
+	}, base)
+	defer manager.Stop()
+
+	firstTree := armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "root",
+		ChildrenMap: map[armotypes.CommPID]*armotypes.Process{
+			{PID: 101}: {PID: 101, PPID: 100, Comm: "old-child"},
+		},
+	}}
+	secondTree := armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 100, PPID: 0, Comm: "root",
+		ChildrenMap: map[armotypes.CommPID]*armotypes.Process{
+			{PID: 102}: {PID: 102, PPID: 100, Comm: "new-child"},
+		},
+	}}
+	manager.AddAlert(createTestAlert("container-123", "alert-1"), firstTree, nil)
+
+	switcher := &switchingStartTimeManager{
+		ProcessTreeManagerMock: base,
+		before:                 1_000_000_000,
+		after:                  2_000_000_000,
+	}
+	manager.Lock()
+	manager.processTreeManager = switcher
+	manager.bulks["container-123"].processTreeManager = switcher
+	manager.Unlock()
+
+	manager.AddAlert(createTestAlert("container-123", "alert-2"), secondTree, nil)
+	manager.FlushAll()
+
+	bulk := nextQueuedBulk(t, manager.sendQueue)
+	require.Len(t, bulk.alerts, 2)
+	require.Equal(t, uint32(100), bulk.processTree.ProcessTree.PID, "the merge must use the identity resolved for the conflict check")
+	assert.Contains(t, bulk.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 101})
+	assert.Contains(t, bulk.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 102})
+}
+
+func TestAlertBulkManager_UnknownStartTimeFlushesConflictingTrees(t *testing.T) {
+	manager := NewAlertBulkManager(50, 10, 0, 0, 0, 0, func(string, []armotypes.RuntimeAlert, armotypes.ProcessTree, []string) error {
+		return nil
+	}, processtree.NewProcessTreeManagerMock())
+	defer manager.Stop()
+
+	firstTree := armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 10, PPID: 0, Comm: "root",
+		ChildrenMap: map[armotypes.CommPID]*armotypes.Process{
+			{PID: 100}: {PID: 100, PPID: 10, Comm: "old-child"},
+		},
+	}}
+	secondTree := armotypes.ProcessTree{ProcessTree: armotypes.Process{
+		PID: 10, PPID: 0, Comm: "root",
+		ChildrenMap: map[armotypes.CommPID]*armotypes.Process{
+			{PID: 101}: {PID: 101, PPID: 10, Comm: "new-child"},
+		},
+	}}
+
+	manager.AddAlert(createTestAlert("container-123", "alert-1"), firstTree, nil)
+	manager.AddAlert(createTestAlert("container-123", "alert-2"), secondTree, nil)
+	manager.FlushAll()
+
+	first := nextQueuedBulk(t, manager.sendQueue)
+	second := nextQueuedBulk(t, manager.sendQueue)
+	assert.Equal(t, "alert-1", first.alerts[0].AlertName)
+	assert.Equal(t, uint32(10), first.processTree.ProcessTree.PID)
+	assert.Contains(t, first.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 100})
+	assert.NotContains(t, first.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 101})
+	assert.Equal(t, "alert-2", second.alerts[0].AlertName)
+	assert.Equal(t, uint32(10), second.processTree.ProcessTree.PID)
+	assert.Contains(t, second.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 101})
+	assert.NotContains(t, second.processTree.ProcessTree.ChildrenMap, armotypes.CommPID{PID: 100})
 }
 
 func TestContainerBulk_ShouldFlushSize(t *testing.T) {
@@ -911,7 +1126,7 @@ func TestContainerBulk_MultipleIndependentRoots(t *testing.T) {
 		maxSize:         10,
 		timeoutDuration: 10 * time.Second,
 		alerts:          make([]armotypes.RuntimeAlert, 0),
-		processMap:      make(map[uint32]*armotypes.Process),
+		processMap:      make(map[processIdentityKey]*armotypes.Process),
 	}
 
 	// Add first alert with process chain starting from PID 1000

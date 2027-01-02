@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/dnsmanager"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/objectcache"
+	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	typesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -37,26 +38,37 @@ type FileHashCache struct {
 	MD5Hash  string
 }
 
-type RuleFailureCreator struct {
-	adapterFactory   *EventRuleAdapterFactory
-	containerIdToPid *maps.SafeMap[string, uint32]
-	dnsManager       dnsmanager.DNSResolver
-	enricher         types.Enricher
-	hashCache        *expirable.LRU[string, *FileHashCache]
-	alertPlatform    armotypes.AlertSourcePlatform
-	agentVersion     string
+type hashCacheKey struct {
+	hostPath    string
+	startTimeNs uint64
 }
 
-func NewRuleFailureCreator(enricher types.Enricher, dnsManager dnsmanager.DNSResolver, adapterFactory *EventRuleAdapterFactory, alertPlatform armotypes.AlertSourcePlatform, agentVersion string, containerIdToPid *maps.SafeMap[string, uint32]) *RuleFailureCreator {
-	hashCache := expirable.NewLRU[string, *FileHashCache](hashCacheMaxSize, nil, hashCacheTTL)
+type RuleFailureCreator struct {
+	adapterFactory     *EventRuleAdapterFactory
+	containerIdToPid   *maps.SafeMap[string, uint32]
+	dnsManager         dnsmanager.DNSResolver
+	enricher           types.Enricher
+	hashCache          *expirable.LRU[hashCacheKey, *FileHashCache]
+	processTreeManager processtree.ProcessTreeManager
+	alertPlatform      armotypes.AlertSourcePlatform
+	agentVersion       string
+}
+
+func NewRuleFailureCreator(enricher types.Enricher, dnsManager dnsmanager.DNSResolver, adapterFactory *EventRuleAdapterFactory, alertPlatform armotypes.AlertSourcePlatform, agentVersion string, containerIdToPid *maps.SafeMap[string, uint32], processTreeManager ...processtree.ProcessTreeManager) *RuleFailureCreator {
+	var ptm processtree.ProcessTreeManager
+	if len(processTreeManager) > 0 {
+		ptm = processTreeManager[0]
+	}
+	hashCache := expirable.NewLRU[hashCacheKey, *FileHashCache](hashCacheMaxSize, nil, hashCacheTTL)
 	return &RuleFailureCreator{
-		adapterFactory:   adapterFactory,
-		containerIdToPid: containerIdToPid,
-		dnsManager:       dnsManager,
-		enricher:         enricher,
-		hashCache:        hashCache,
-		alertPlatform:    alertPlatform,
-		agentVersion:     agentVersion,
+		adapterFactory:     adapterFactory,
+		containerIdToPid:   containerIdToPid,
+		dnsManager:         dnsManager,
+		enricher:           enricher,
+		hashCache:          hashCache,
+		processTreeManager: ptm,
+		alertPlatform:      alertPlatform,
+		agentVersion:       agentVersion,
 	}
 }
 
@@ -219,6 +231,20 @@ func (r *RuleFailureCreator) setCloudServices(ruleFailure *types.GenericRuleFail
 
 }
 
+func (r *RuleFailureCreator) hostPathPID(processTree armotypes.Process, triggerEvent utils.EnrichEvent) uint32 {
+	if processTree.Path == "" {
+		return processTree.PID
+	}
+
+	pidToUse := processTree.PID
+	if triggerEvent != nil {
+		if containerPID := r.containerIdToPid.Get(triggerEvent.GetContainerID()); containerPID != 0 {
+			pidToUse = containerPID
+		}
+	}
+	return pidToUse
+}
+
 func (r *RuleFailureCreator) getHostPath(processTree armotypes.Process, triggerEvent utils.EnrichEvent) (string, error) {
 	if processTree.Path == "" {
 		path, err := utils.GetPathFromPid(processTree.PID)
@@ -228,13 +254,33 @@ func (r *RuleFailureCreator) getHostPath(processTree armotypes.Process, triggerE
 		return filepath.Join("/proc", fmt.Sprintf("/%d/root/%s", processTree.PID, path)), nil
 	}
 
-	pidToUse := processTree.PID
-	if triggerEvent != nil {
-		if containerPID := r.containerIdToPid.Get(triggerEvent.GetContainerID()); containerPID != 0 {
-			pidToUse = containerPID
+	return filepath.Join("/proc", fmt.Sprintf("/%d/root/%s", r.hostPathPID(processTree, triggerEvent), processTree.Path)), nil
+}
+
+// cachedFileHashes returns the hashes for hostPath, reusing a cached entry only
+// when the pid that owns hostPath still refers to the same process incarnation.
+// An unknown start time bypasses the cache instead of matching a previous one.
+func (r *RuleFailureCreator) cachedFileHashes(hostPath string, pid uint32) (sha1Hash, md5Hash string, ok bool) {
+	var key hashCacheKey
+	cacheable := false
+	if r.processTreeManager != nil {
+		if startTimeNs := r.processTreeManager.GetProcessBootTimeNs(pid); startTimeNs != 0 {
+			key = hashCacheKey{hostPath: hostPath, startTimeNs: startTimeNs}
+			cacheable = true
+			if cached, found := r.hashCache.Get(key); found {
+				return cached.SHA1Hash, cached.MD5Hash, true
+			}
 		}
 	}
-	return filepath.Join("/proc", fmt.Sprintf("/%d/root/%s", pidToUse, processTree.Path)), nil
+
+	sha1Hash, md5Hash, err := utils.CalculateFileHashes(hostPath)
+	if err != nil {
+		return "", "", false
+	}
+	if cacheable {
+		r.hashCache.Add(key, &FileHashCache{SHA1Hash: sha1Hash, MD5Hash: md5Hash})
+	}
+	return sha1Hash, md5Hash, true
 }
 
 func (r *RuleFailureCreator) setBaseRuntimeAlert(ruleFailure *types.GenericRuleFailure) {
@@ -266,19 +312,9 @@ func (r *RuleFailureCreator) setBaseRuntimeAlert(ruleFailure *types.GenericRuleF
 
 	if size != 0 && size < maxFileSize { //&& hostPath != "" {
 		if baseRuntimeAlert.MD5Hash == "" || baseRuntimeAlert.SHA1Hash == "" {
-			if cached, found := r.hashCache.Get(hostPath); found {
-				baseRuntimeAlert.MD5Hash = cached.MD5Hash
-				baseRuntimeAlert.SHA1Hash = cached.SHA1Hash
-			} else {
-				sha1hash, md5hash, err := utils.CalculateFileHashes(hostPath)
-				if err == nil {
-					baseRuntimeAlert.MD5Hash = md5hash
-					baseRuntimeAlert.SHA1Hash = sha1hash
-					r.hashCache.Add(hostPath, &FileHashCache{
-						SHA1Hash: sha1hash,
-						MD5Hash:  md5hash,
-					})
-				}
+			if sha1hash, md5hash, ok := r.cachedFileHashes(hostPath, r.hostPathPID(processTree, triggerEvent)); ok {
+				baseRuntimeAlert.MD5Hash = md5hash
+				baseRuntimeAlert.SHA1Hash = sha1hash
 			}
 		}
 	}

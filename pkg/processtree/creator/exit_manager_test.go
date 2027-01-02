@@ -43,6 +43,9 @@ func (m *mockContainerProcessTree) GetShimPIDForProcess(pid uint32, fullTree *ma
 func (m *mockContainerProcessTree) GetPidByContainerID(containerID string) (uint32, error) {
 	return 0, nil
 }
+func (m *mockContainerProcessTree) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process], processStartTimeNs func(uint32) uint64) string {
+	return ""
+}
 
 // Mock reparenting logic
 type mockReparentingLogic struct{}

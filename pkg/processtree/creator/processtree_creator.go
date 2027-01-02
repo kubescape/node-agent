@@ -183,6 +183,22 @@ func (pt *processTreeCreatorImpl) GetPidBranch(containerTree any, containerID st
 	return ct.GetPidBranch(containerID, targetPID, &pt.processMap)
 }
 
+// GetContainerIDForPid walks ancestry under the creator's lock, so exit cleanup
+// cannot reparent nodes mid-walk.
+func (pt *processTreeCreatorImpl) GetContainerIDForPid(containerTree any, pid uint32) string {
+	pt.mutex.RLock()
+	defer pt.mutex.RUnlock()
+
+	ct, ok := containerTree.(containerprocesstree.ContainerProcessTree)
+	if !ok {
+		return ""
+	}
+
+	return ct.GetContainerIDForPid(pid, &pt.processMap, func(pid uint32) uint64 {
+		return pt.pidStartTimeNs[pid]
+	})
+}
+
 // UpdatePPID handles PPID updates using the new reparenting strategy
 func (pt *processTreeCreatorImpl) UpdatePPID(proc *armotypes.Process, event conversion.ProcessEvent) {
 	if event.PPID != proc.PPID && event.PPID != 0 {

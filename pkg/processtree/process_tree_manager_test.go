@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/goradd/maps"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	"github.com/kubescape/node-agent/pkg/config"
@@ -134,9 +135,11 @@ func TestManager_GetContainerProcessTree_CarriesStartTime(t *testing.T) {
 
 	// The boot-relative identity for the same process, from the side map.
 	assert.Equal(t, uint64(2_220_000_000), mgr.GetProcessBootTimeNs(self))
+	assert.Equal(t, containerID, mgr.GetContainerIDForPid(self))
+	assert.Equal(t, containerID, mgr.GetContainerIDForPid(shim))
 
 	impl := mgr.(*ProcessTreeManagerImpl)
-	key := treeCacheKey{containerID: containerID, pid: self}
+	key := treeCacheKey{containerID: containerID, pid: self, startTimeNs: 2_220_000_000}
 	impl.containerProcessTreeCache.Add(key, armotypes.Process{Comm: "cached"})
 	cached, err := mgr.GetContainerProcessTree(containerID, self, true)
 	require.NoError(t, err)
@@ -144,6 +147,80 @@ func TestManager_GetContainerProcessTree_CarriesStartTime(t *testing.T) {
 	bypassed, err := mgr.GetContainerProcessTree(containerID, self, false)
 	require.NoError(t, err)
 	require.Equal(t, "nginx", bypassed.Comm)
+}
+
+type branchStubContainerTree struct{}
+
+func (branchStubContainerTree) ContainerCallback(containercollection.PubSubEvent) {}
+func (branchStubContainerTree) GetPidBranch(containerID string, targetPID uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) (armotypes.Process, error) {
+	node, ok := fullTree.Load(targetPID)
+	if !ok {
+		return armotypes.Process{}, fmt.Errorf("process %d not found", targetPID)
+	}
+	return armotypes.Process{
+		PID: node.PID, PPID: node.PPID, Comm: node.Comm,
+		Cmdline: node.Cmdline, Path: node.Path, StartTime: node.StartTime,
+	}, nil
+}
+func (branchStubContainerTree) IsProcessUnderAnyContainerSubtree(uint32, *maps.SafeMap[uint32, *armotypes.Process]) bool {
+	return true
+}
+func (branchStubContainerTree) IsProcessUnderContainer(uint32, string, *maps.SafeMap[uint32, *armotypes.Process]) bool {
+	return true
+}
+func (branchStubContainerTree) GetPidByContainerID(string) (uint32, error) {
+	return 0, fmt.Errorf("not found")
+}
+func (branchStubContainerTree) GetShimPIDForProcess(uint32, *maps.SafeMap[uint32, *armotypes.Process]) (uint32, bool) {
+	return 0, false
+}
+func (branchStubContainerTree) GetContainerIDForPid(uint32, *maps.SafeMap[uint32, *armotypes.Process], func(uint32) uint64) string {
+	return ""
+}
+
+func TestManager_GetContainerProcessTree_CacheKeyedByStartTime(t *testing.T) {
+	containerTree := branchStubContainerTree{}
+	creator := processtreecreator.NewProcessTreeCreator(containerTree, config.Config{})
+	mgr := NewProcessTreeManager(creator, containerTree, config.Config{})
+
+	const containerID = "reuse-container"
+	require.NoError(t, mgr.ReportEvent(utils.ProcfsEventType, &events.ProcfsEvent{
+		PID: 100, Comm: "old", StartTimeNs: 1_000_000_000, ContainerID: containerID,
+	}))
+	first, err := mgr.GetContainerProcessTree(containerID, 100, true)
+	require.NoError(t, err)
+	require.Equal(t, "old", first.Comm)
+
+	require.NoError(t, mgr.ReportEvent(utils.ProcfsEventType, &events.ProcfsEvent{
+		PID: 100, Comm: "new", StartTimeNs: 2_000_000_000, ContainerID: containerID,
+	}))
+	second, err := mgr.GetContainerProcessTree(containerID, 100, true)
+	require.NoError(t, err)
+	assert.Equal(t, "new", second.Comm, "a new start time for the same pid must not hit the previous incarnation's cached branch")
+}
+
+func TestManager_GetContainerProcessTree_UnknownStartTimeBypassesCache(t *testing.T) {
+	containerTree := branchStubContainerTree{}
+	creator := processtreecreator.NewProcessTreeCreator(containerTree, config.Config{})
+	mgr := NewProcessTreeManager(creator, containerTree, config.Config{})
+
+	const containerID = "unknown-start-container"
+	require.NoError(t, mgr.ReportEvent(utils.ProcfsEventType, &events.ProcfsEvent{
+		PID: 200, Comm: "old", StartTimeNs: 0, ContainerID: containerID,
+	}))
+	first, err := mgr.GetContainerProcessTree(containerID, 200, true)
+	require.NoError(t, err)
+	require.Equal(t, "old", first.Comm)
+
+	require.NoError(t, mgr.ReportEvent(utils.ProcfsEventType, &events.ProcfsEvent{
+		PID: 200, Comm: "new", StartTimeNs: 0, ContainerID: containerID,
+	}))
+	second, err := mgr.GetContainerProcessTree(containerID, 200, true)
+	require.NoError(t, err)
+	assert.Equal(t, "new", second.Comm, "an unknown start time must not match a cached entry")
+
+	impl := mgr.(*ProcessTreeManagerImpl)
+	assert.Zero(t, impl.containerProcessTreeCache.Len(), "branches with an unknown start time must not be cached")
 }
 
 func TestManager_GetContainerProcessTree_FailedRefreshDropsCachedBranch(t *testing.T) {

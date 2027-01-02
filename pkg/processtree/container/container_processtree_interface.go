@@ -13,4 +13,5 @@ type ContainerProcessTree interface {
 	IsProcessUnderContainer(pid uint32, containerID string, fullTree *maps.SafeMap[uint32, *armotypes.Process]) bool
 	GetPidByContainerID(containerID string) (uint32, error)
 	GetShimPIDForProcess(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process]) (uint32, bool)
+	GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process], processStartTimeNs func(uint32) uint64) string
 }

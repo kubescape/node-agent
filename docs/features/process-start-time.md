@@ -180,6 +180,59 @@ One builder deliberately still strips it: `utils.CreateProcessTree`
 (`pkg/utils/process.go`), used by the malware manager, so malware alerts carry a
 zero start time. Tracked separately.
 
+## Consumers and the zero start time
+
+These caches and maps store state about a process, and a PID alone is reused by
+the kernel. They include `GetProcessBootTimeNs(pid)` in their key:
+
+- **Process tree cache** (`pkg/processtree/process_tree_manager.go`) uses
+  `(containerID, pid, startTimeNs)`.
+- **File hash cache** (`pkg/rulemanager/ruleadapters/creator.go`) uses
+  `(hostPath, startTimeNs)` for the PID that appears in `hostPath`.
+- **Alert bulk process map** (`pkg/exporters/alert_bulk_manager.go`) uses
+  `(pid, startTimeNs)`. Nodes within one alert chain still link to each other
+  when their start times are unknown. Each alert's identities are resolved once
+  and reused for conflict detection, chain merging and external-parent lookup.
+- **Container init and shim ownership**
+  (`pkg/processtree/container/container_processtree.go`) records the init and
+  shim processes' boot-relative start times when the container is registered
+  and compares known values with the creator's side map before accepting an
+  init subtree or shim fallback, so a recycled init or shim PID is not
+  attributed to the previous container.
+
+A zero start time means unknown. It never matches another incarnation: the tree
+and hash caches bypass lookup and storage for it, and the alert bulk map assigns
+each unknown occurrence a fresh internal key. This avoids preferring a stale
+entry over the live process, at the cost of re-reading or re-caching for
+processes whose start time was never captured. The cache TTLs, hash-cache size
+cap, and per-bulk lifecycle still bound memory in that case.
+
+Limits that remain:
+
+- Start time is read from the manager's side map when the cache is consulted. If
+  that entry was already removed after exit cleanup, the lookup is zero and
+  falls into the unknown path. If the PID was already reused and its side-map
+  entry overwritten, the lookup returns the newer start time; an alert built for
+  the previous incarnation can therefore be associated with the newer one.
+- Alert bulk trees are serialized as `armotypes.Process` with PID-keyed
+  `ChildrenMap` entries, so two incarnations of one PID cannot appear in the
+  same merged output tree. When a later alert chain contains a PID already in
+  the bulk under a different incarnation key, the existing bulk is flushed
+  before the new alert is added, delivering the incarnations in separate
+  bulks.
+- The container shim check rejects only a known, nonzero mismatch against the
+  creator's side map. Host shims in Kubernetes mode normally have no recorded
+  creator-side start time, so the unique-owner shim fallback remains
+  unprotected for them until the container-removal callback clears the entry.
+- Procfs-feeder synthetic exits resolve their container ID from the process tree
+  so per-container cleanup receives them. A process outside every known
+  container still produces an exit with an empty container ID. So does a process
+  directly below a shim shared by several containers when it is below none of
+  their inits: the owner is ambiguous, so no container is guessed and the host
+  fallback is skipped. The enricher still reports the process-tree event for
+  cleanup but builds no container process branch when the container ID is empty,
+  and the event handler counts the event as `missing_container_id`.
+
 ## A note on the wire
 
 `armotypes.Process.StartTime` is a `time.Time` tagged `omitempty`, and Go's
@@ -198,9 +251,9 @@ docker run --rm -v "$PWD":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -w /src \
   -e GOFLAGS=-mod=mod golang:1.27 go test ./pkg/processtree/... ./pkg/utils/...
 ```
 
-The tick conversion is defined once per package (feeder and creator). Both are
-pinned in tests against an independently read field 22 times a literal `10^7`,
-so if the two ever drift, a test fails deterministically. Weaker forms of that
-check are not enough: `ns % 10^7 == 0` only catches a 10× error when
+The tick conversion is defined once per package (feeder, creator and container).
+Each is pinned in tests against an independently read field 22 times a literal
+`10^7`, so if the three ever drift, a test fails deterministically. Weaker forms
+of that check are not enough: `ns % 10^7 == 0` only catches a 10× error when
 `ticks % 10 != 0`, and comparing the wall-clock value against "now" loses
 sensitivity on a freshly booted machine.

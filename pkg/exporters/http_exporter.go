@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"go.opentelemetry.io/otel"
 
@@ -84,13 +85,20 @@ type HTTPAlertsListSpec struct {
 
 // NewHTTPExporter creates a new HTTPExporter instance
 func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metricsOpt ...metricsmanager.MetricsManager) (*HTTPExporter, error) {
+	var metrics metricsmanager.MetricsManager = metricsmanager.NewMetricsNoop()
+	if len(metricsOpt) > 0 && metricsOpt[0] != nil {
+		metrics = metricsOpt[0]
+	}
+	return newHTTPExporter(config, clusterName, nodeName, cloudMetadata, clusterUID, alertSourcePlatform, metrics, nil)
+}
+
+func newHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager, processTreeManager processtree.ProcessTreeManager) (*HTTPExporter, error) {
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
-	var metrics metricsmanager.MetricsManager = metricsmanager.NewMetricsNoop()
-	if len(metricsOpt) > 0 && metricsOpt[0] != nil {
-		metrics = metricsOpt[0]
+	if metrics == nil {
+		metrics = metricsmanager.NewMetricsNoop()
 	}
 
 	httpClient, err := NewHTTPClient(&config, defaultTimeout)
@@ -121,6 +129,7 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 			config.BulkRetryBaseDelayMs,
 			config.BulkRetryMaxDelayMs,
 			exporter.sendBulkWrapper,
+			processTreeManager,
 		)
 		bulkManager.deliveryMetrics = exporter.deliveryMetrics
 		bulkManager.Start()

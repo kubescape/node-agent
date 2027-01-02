@@ -2,6 +2,7 @@ package containerprocesstree
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -13,14 +14,26 @@ import (
 	"github.com/prometheus/procfs"
 )
 
+// nsPerTick converts /proc/<pid>/stat field 22 (clock ticks since boot) to
+// boot-relative nanoseconds. USER_HZ is 100, so this is exact: 1e9 / 100.
+// The procfs feeder and creator define the same constant for their procfs
+// reads; each is unexported in its package and all three must stay in agreement.
+const nsPerTick = uint64(10_000_000)
+
 type containerProcessTreeImpl struct {
-	containerIdToShimPid map[string]uint32
-	mutex                sync.RWMutex
+	containerIdToShimPid         map[string]uint32
+	containerIdToShimStartTimeNs map[string]uint64
+	containerIdToInitPid         map[string]uint32
+	containerIdToInitStartTimeNs map[string]uint64
+	mutex                        sync.RWMutex
 }
 
 func NewContainerProcessTree() ContainerProcessTree {
 	return &containerProcessTreeImpl{
-		containerIdToShimPid: make(map[string]uint32),
+		containerIdToShimPid:         make(map[string]uint32),
+		containerIdToShimStartTimeNs: make(map[string]uint64),
+		containerIdToInitPid:         make(map[string]uint32),
+		containerIdToInitStartTimeNs: make(map[string]uint64),
 	}
 }
 
@@ -40,12 +53,19 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 		}
 
 		containerPID := notif.Container.ContainerPid()
-		if process, err := c.getProcessFromProc(int(containerPID)); err == nil {
+		if process, initStartTimeNs, err := c.getProcessFromProc(int(containerPID)); err == nil {
 			shimPID := process.PPID
+			shimStartTimeNs := uint64(0)
+			if _, startTimeNs, shimErr := c.getProcessFromProc(int(shimPID)); shimErr == nil {
+				shimStartTimeNs = startTimeNs
+			}
 			c.mutex.Lock()
 			c.containerIdToShimPid[containerID] = shimPID
+			c.containerIdToShimStartTimeNs[containerID] = shimStartTimeNs
+			c.containerIdToInitPid[containerID] = containerPID
+			c.containerIdToInitStartTimeNs[containerID] = initStartTimeNs
 			c.mutex.Unlock()
-			logger.L().Info("ContainerProcessTree.ContainerCallback - added container", helpers.String("containerID", containerID), helpers.Interface("shimPID", shimPID))
+			logger.L().Info("ContainerProcessTree.ContainerCallback - added container", helpers.String("containerID", containerID), helpers.Interface("shimPID", shimPID), helpers.Interface("initPID", containerPID))
 		} else {
 			logger.L().Warning("ContainerProcessTree.ContainerCallback - failed to get container process info",
 				helpers.String("containerID", containerID),
@@ -54,6 +74,9 @@ func (c *containerProcessTreeImpl) ContainerCallback(notif containercollection.P
 	case containercollection.EventTypeRemoveContainer:
 		c.mutex.Lock()
 		delete(c.containerIdToShimPid, containerID)
+		delete(c.containerIdToShimStartTimeNs, containerID)
+		delete(c.containerIdToInitPid, containerID)
+		delete(c.containerIdToInitStartTimeNs, containerID)
 		c.mutex.Unlock()
 		logger.L().Info("ContainerProcessTree.ContainerCallback - removed container", helpers.String("containerID", containerID))
 	}
@@ -125,6 +148,94 @@ func (c *containerProcessTreeImpl) GetShimPIDForProcess(pid uint32, fullTree *ma
 		}
 	}
 	return 0, false
+}
+
+func (c *containerProcessTreeImpl) GetContainerIDForPid(pid uint32, fullTree *maps.SafeMap[uint32, *armotypes.Process], processStartTimeNs func(uint32) uint64) string {
+	targetNode, ok := fullTree.Load(pid)
+	if !ok {
+		return ""
+	}
+
+	type containerOwner struct {
+		id              string
+		shimPID         uint32
+		shimStartTimeNs uint64
+		initPID         uint32
+		initStartTimeNs uint64
+	}
+
+	c.mutex.RLock()
+	owners := make([]containerOwner, 0, len(c.containerIdToShimPid))
+	for containerID, shimPID := range c.containerIdToShimPid {
+		owners = append(owners, containerOwner{
+			id:              containerID,
+			shimPID:         shimPID,
+			shimStartTimeNs: c.containerIdToShimStartTimeNs[containerID],
+			initPID:         c.containerIdToInitPid[containerID],
+			initStartTimeNs: c.containerIdToInitStartTimeNs[containerID],
+		})
+	}
+	c.mutex.RUnlock()
+
+	// A shim can host more than one container. Resolve against each container's
+	// init subtree first, in a stable order, and use the shared shim only as a
+	// fallback for processes not below any known init.
+	sort.Slice(owners, func(i, j int) bool { return owners[i].id < owners[j].id })
+
+	var hostID string
+	for _, owner := range owners {
+		if utils.IsHost(owner.id) {
+			hostID = owner.id
+			continue
+		}
+		if owner.initPID == 0 || owner.initStartTimeNs == 0 || processStartTimeNs == nil {
+			continue
+		}
+		if processStartTimeNs(owner.initPID) != owner.initStartTimeNs {
+			continue
+		}
+		initNode, ok := fullTree.Load(owner.initPID)
+		if !ok {
+			continue
+		}
+		if c.isProcessInSubtree(targetNode, initNode, fullTree) {
+			return owner.id
+		}
+	}
+
+	var shimOwner string
+	matchingShimOwners := 0
+	for _, owner := range owners {
+		if utils.IsHost(owner.id) {
+			continue
+		}
+		if owner.shimStartTimeNs != 0 && processStartTimeNs != nil {
+			if known := processStartTimeNs(owner.shimPID); known != 0 && known != owner.shimStartTimeNs {
+				continue
+			}
+		}
+		shimNode, ok := fullTree.Load(owner.shimPID)
+		if !ok {
+			continue
+		}
+		if c.isProcessInSubtree(targetNode, shimNode, fullTree) {
+			shimOwner = owner.id
+			matchingShimOwners++
+		}
+	}
+	if matchingShimOwners == 1 {
+		return shimOwner
+	}
+	if matchingShimOwners > 1 {
+		return ""
+	}
+
+	if hostID != "" {
+		if hostRoot, ok := fullTree.Load(1); ok && c.isProcessInSubtree(targetNode, hostRoot, fullTree) {
+			return hostID
+		}
+	}
+	return ""
 }
 
 func (c *containerProcessTreeImpl) GetPidByContainerID(containerID string) (uint32, error) {
@@ -277,20 +388,20 @@ func (c *containerProcessTreeImpl) buildBranchToShim(targetNode *armotypes.Proce
 
 // getProcessFromProc retrieves process information from the /proc filesystem
 // for a given PID. This is a simplified version of the process manager's implementation.
-func (c *containerProcessTreeImpl) getProcessFromProc(pid int) (*armotypes.Process, error) {
+func (c *containerProcessTreeImpl) getProcessFromProc(pid int) (*armotypes.Process, uint64, error) {
 	proc, err := procfs.NewProc(pid)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get process info: %v", err)
+		return nil, 0, fmt.Errorf("failed to get process info: %v", err)
 	}
 
 	stat, err := proc.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get process stat: %v", err)
+		return nil, 0, fmt.Errorf("failed to get process stat: %v", err)
 	}
 
 	return &armotypes.Process{
 		PID:  uint32(pid),
 		PPID: uint32(stat.PPID),
 		Comm: stat.Comm,
-	}, nil
+	}, stat.Starttime * nsPerTick, nil
 }

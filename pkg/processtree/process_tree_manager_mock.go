@@ -7,8 +7,9 @@ import (
 
 // ProcessTreeManagerMock implements the ProcessTreeManager interface for testing
 type ProcessTreeManagerMock struct {
-	pidList    []uint32
-	bootTimeNs map[uint32]uint64
+	pidList          []uint32
+	bootTimeNs       map[uint32]uint64
+	containerIDByPID map[uint32]string
 }
 
 var _ ProcessTreeManager = (*ProcessTreeManagerMock)(nil)
@@ -48,6 +49,19 @@ func (m *ProcessTreeManagerMock) ReportEvent(eventType utils.EventType, event ut
 // GetPidList returns the mock PID list
 func (m *ProcessTreeManagerMock) GetPidList() []uint32 {
 	return m.pidList
+}
+
+// GetContainerIDForPid returns the container ID configured for pid, or empty.
+func (m *ProcessTreeManagerMock) GetContainerIDForPid(pid uint32) string {
+	return m.containerIDByPID[pid]
+}
+
+// SetContainerIDForPid sets the container ID the mock reports for a pid.
+func (m *ProcessTreeManagerMock) SetContainerIDForPid(pid uint32, containerID string) {
+	if m.containerIDByPID == nil {
+		m.containerIDByPID = make(map[uint32]string)
+	}
+	m.containerIDByPID[pid] = containerID
 }
 
 // GetProcessBootTimeNs returns the configured start time for a pid, or 0 for an
