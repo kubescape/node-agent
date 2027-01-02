@@ -13,6 +13,21 @@ const (
 	FimEventTypeMove   FimEventType = "move"
 )
 
+// Metadata status describes whether fanotify metadata can be attributed to
+// the event's original object. An empty status means the source did not provide it.
+const (
+	FileMetadataUnverified  = "unverified"
+	FileMetadataUnavailable = "unavailable"
+)
+
+// FileMetadataStatusOf keeps existing FimEvent implementations compatible.
+func FileMetadataStatusOf(event FimEvent) string {
+	if provider, ok := event.(interface{ GetFileMetadataStatus() string }); ok {
+		return provider.GetFileMetadataStatus()
+	}
+	return ""
+}
+
 type FimEvent interface {
 	GetPath() string
 	GetEventType() FimEventType
@@ -45,16 +60,17 @@ type FimEventImpl struct {
 	Mode      uint32
 
 	// Enhanced fields for richer event context
-	FileSize    int64
-	FileInode   uint64
-	FileDevice  uint64
-	FileMtime   time.Time
-	FileCtime   time.Time
-	ProcessPid  uint32
-	ProcessName string
-	ProcessArgs []string
-	HostName    string
-	AgentId     string
+	FileSize           int64
+	FileInode          uint64
+	FileDevice         uint64
+	FileMtime          time.Time
+	FileCtime          time.Time
+	FileMetadataStatus string `json:"fileMetadataStatus,omitempty"`
+	ProcessPid         uint32
+	ProcessName        string
+	ProcessArgs        []string
+	HostName           string
+	AgentId            string
 }
 
 func (f *FimEventImpl) GetPath() string {
@@ -124,4 +140,9 @@ func (f *FimEventImpl) GetHostName() string {
 
 func (f *FimEventImpl) GetAgentId() string {
 	return f.AgentId
+}
+
+// GetFileMetadataStatus reports the attribution status when the source has one.
+func (f *FimEventImpl) GetFileMetadataStatus() string {
+	return f.FileMetadataStatus
 }
