@@ -7,6 +7,7 @@ This document provides a comprehensive reference for all NodeAgent configuration
 - [Overview](#overview)
 - [Configuration Methods](#configuration-methods)
 - [Environment Variables](#environment-variables)
+- [Upgrading NodeAgent: Environment Variables](#upgrading-nodeagent-environment-variables)
 - [Configuration File Options](#configuration-file-options)
   - [Core Settings](#core-settings)
   - [Feature Toggles](#feature-toggles)
@@ -127,6 +128,346 @@ the same API credentials. Correlation is automatic via shared `k8s.node.name`, `
 Until the operator PR ships, node-agent ACs 1–9 are independent and all pass without K8s event
 correlation. The ARMO back office dashboard renders correctly using node-agent signals only; K8s event
 correlation is an upgrade, not a dependency.
+
+---
+
+## Upgrading NodeAgent: Environment Variables
+
+Earlier releases had options with no default value. When such a key was omitted from `config.json`,
+Viper did not know it and ignored an environment variable with that name. NodeAgent now binds these
+options to their environment variables, so a variable that was already present in a deployment and
+ignored until now takes effect after the upgrade.
+
+The affected keys (the options without a default) are:
+`applicationProfileServiceEnabled`, `runtimeDetectionEnabled`, `malwareDetectionEnabled`,
+`networkServiceEnabled`, `nodeProfileServiceEnabled`, `sbomGenerationEnabled`,
+`seccompServiceEnabled`, `httpDetectionEnabled`, `prometheusExporterEnabled`, `excludeJsonPaths`,
+`excludeNamespaces`, `includeNamespaces`, `storageRPCBudget`, and the tracer switches `dBpf`,
+`dCapSys`, `dDns`, `dExec`, `dExit`, `dFork`, `dHardlink`, `dHttp`, `dIouring`, `dKmod`, `dNetwork`,
+`dOpen`, `dPtrace`, `dRandomx`, `dSeccomp`, `dSsh`, `dSymlink`, `dTop`, `dUnshare`.
+
+A variable is the option name in upper case: `DEXEC` sets `dExec`, `EXCLUDEJSONPATHS` sets
+`excludeJsonPaths`, `EXCLUDENAMESPACES` sets `excludeNamespaces`, and so on. Non-empty environment
+variables take precedence over the config file, so setting the key in `config.json` does not
+neutralize a non-empty variable; remove or correct the variable. A set-but-empty environment
+variable is ignored and leaves the `config.json` value or default in effect. An invalid non-empty
+value for a now-bound variable (for example `RUNTIMEDETECTIONENABLED=yes`) fails startup with
+`load config error` instead of being ignored.
+
+Two settings need extra care during an upgrade:
+
+- `DEXEC=true` sets `dExec` and disables the exec tracer (`trace_exec`). The agent keeps running,
+  but profiles and rules that rely on exec events no longer receive them.
+- `EXCLUDEJSONPATHS` sets `excludeJsonPaths`. The entries are dropped from the pod spec before its
+  hash is computed for CronJob-owned pod instance IDs. Changing the list changes the workload
+  profile identity: the `ContainerProfile` name changes and profile-dependent rules no longer see
+  the previous baseline until learning finishes for the new identity.
+
+The namespace variables (`EXCLUDENAMESPACES`, `INCLUDENAMESPACES`) also strip spaces around entries,
+warn when `includeNamespaces` has only blank entries or a name is not a valid namespace, and treat
+an empty entry such as `kube-system,` as matching containers without a Kubernetes namespace. An
+`includeNamespaces` list takes precedence over `excludeNamespaces`, and a configured
+`namespaceFilterFile` (`NAMESPACEFILTERFILE`) overrides both startup lists with the mounted JSON
+file.
+
+### Before the upgrade
+
+1. Inspect the rendered environment of the node-agent DaemonSet, including `envFrom` sources and
+   the Helm/operator values that render `nodeAgent.env`. List every affected variable with its
+   literal value, plus any environment variables referenced by those values as `$(NAME)`, while
+   hiding unrelated literal values:
+
+   ```bash
+   kubectl get daemonset -n kubescape node-agent -o json \
+     | jq --arg re '^(APPLICATIONPROFILESERVICEENABLED|RUNTIMEDETECTIONENABLED|MALWAREDETECTIONENABLED|NETWORKSERVICEENABLED|NODEPROFILESERVICEENABLED|SBOMGENERATIONENABLED|SECCOMPSERVICEENABLED|HTTPDETECTIONENABLED|PROMETHEUSEXPORTERENABLED|EXCLUDEJSONPATHS|EXCLUDENAMESPACES|INCLUDENAMESPACES|STORAGERPCBUDGET|D(?:BPF|CAPSYS|DNS|EXEC|EXIT|FORK|HARDLINK|HTTP|IOURING|KMOD|NETWORK|OPEN|PTRACE|RANDOMX|SECCOMP|SSH|SYMLINK|TOP|UNSHARE))$' '
+       .spec.template.spec.containers[] | select(.name == "node-agent")
+       | .env as $env
+       | ([$env[]? | select(.name | test($re)) | .value? // ""
+           | scan("\\$\\(([A-Za-z_][A-Za-z0-9_]*)\\)") | .[0]]) as $refs
+       | {
+           env: [$env[]?
+             | select((.name | test($re)) or (.name as $name | $refs | index($name)))
+             | {name, valueFrom, value: (.value // null)}],
+           envFrom: [.envFrom[]? | {prefix, configMapRef, secretRef}]
+         }'
+   ```
+
+   Kubernetes expands `$(NAME)` references in an environment value using entries defined earlier
+   in the same container. The filter above surfaces an `env` entry that an affected value
+   references; if a referenced `NAME` comes from an `envFrom` ConfigMap or Secret instead, check
+   that source for `NAME` using the prefix and key commands below.
+
+   For each referenced `envFrom` ConfigMap or Secret, inspect the keys and add the entry's
+   `prefix` before comparing them with the affected keys above:
+
+   ```bash
+   kubectl get configmap -n kubescape <configmap> -o json \
+     | jq -r --arg prefix '<prefix>' '.data | keys[] | ($prefix + .)'
+   kubectl get secret -n kubescape <secret> -o json \
+     | jq -r --arg prefix '<prefix>' '.data | keys[] | ($prefix + .)'
+   ```
+
+   A prefixed key can resolve to an affected variable: prefix `D` with key `EXEC` sets `DEXEC`.
+   Read only the matching key value, without printing unrelated secret entries:
+
+   ```bash
+   kubectl get configmap -n kubescape <configmap> -o json \
+     | jq --arg key '<key-without-prefix>' '.data[$key]'
+   kubectl get secret -n kubescape <secret> -o json \
+     | jq -r --arg key '<key-without-prefix>' '.data[$key]' | base64 -d
+   ```
+
+   Resolve direct `valueFrom.configMapKeyRef` and `valueFrom.secretKeyRef` entries the same way
+   using their referenced name and key (direct references have no `envFrom` prefix). Note any
+   variable whose resolved name matches one of the affected keys above, especially `DEXEC`,
+   `EXCLUDEJSONPATHS`, `EXCLUDENAMESPACES` and `INCLUDENAMESPACES`.
+
+2. Read the live `config.json` and compare it with those variables (a non-empty environment
+   variable wins over the file). The DaemonSet may mount a ConfigMap other than `node-agent`, and
+   `CONFIG_DIR` may change the config directory from the default `/etc/config`. Resolve the
+   effective `CONFIG_DIR` as the container does (`envFrom` sources in order, then an explicit
+   `env` entry, with an unset or empty value falling back to `/etc/config`), then find the
+   ConfigMap volume that backs `$CONFIG_DIR/config.json`:
+
+   ```bash
+   ds=$(kubectl get daemonset -n kubescape node-agent -o json)
+
+   read_kube_env() { # kind name key -> 0 found, 1 missing, 2 read error
+     local kind=$1 name=$2 key=$3 json value
+     if ! json=$(kubectl get "$kind" -n kubescape "$name" -o json); then
+       return 2
+     fi
+     if ! value=$(jq -r -e --arg key "$key" '.data[$key] // empty' <<<"$json"); then
+       return 1
+     fi
+     case "$kind" in
+       configmap)
+         printf '%s' "$value"
+         ;;
+       secret)
+         if ! value=$(printf '%s' "$value" | base64 -d); then
+           return 2
+         fi
+         printf '%s' "$value"
+         ;;
+     esac
+   }
+
+   config_dir=""
+   config_read_failed=0
+   while IFS='|' read -r kind name prefix; do
+     [ "$kind" = "-" ] && continue
+     key=CONFIG_DIR
+     if [ -n "$prefix" ]; then
+       case "$key" in
+         "$prefix"*) key=${key#"$prefix"} ;;
+         *) continue ;;
+       esac
+       [ -n "$key" ] || continue
+     fi
+     if value=$(read_kube_env "$kind" "$name" "$key"); then
+       config_dir=$value
+     else
+       status=$?
+       if [ "$status" -eq 2 ]; then
+         config_read_failed=1
+         break
+       fi
+     fi
+   done < <(jq -r '
+     .spec.template.spec.containers[] | select(.name == "node-agent")
+     | .envFrom[]? | select(.configMapRef or .secretRef)
+     | [if .configMapRef then "configmap" else "secret" end,
+        (.configMapRef.name // .secretRef.name),
+        (.prefix // "")] | join("|")' <<<"$ds")
+
+   if [ "$config_read_failed" -eq 0 ]; then
+     env_kind=$(jq -r '
+       .spec.template.spec.containers[] | select(.name == "node-agent")
+       | [.env[]? | select(.name == "CONFIG_DIR")] | last
+       | if . == null then "-"
+         elif .valueFrom.configMapKeyRef then "configmap"
+         elif .valueFrom.secretKeyRef then "secret"
+         else "value" end' <<<"$ds")
+     case "$env_kind" in
+       configmap|secret)
+         IFS='|' read -r env_name env_key < <(jq -r '
+           .spec.template.spec.containers[] | select(.name == "node-agent")
+           | [.env[]? | select(.name == "CONFIG_DIR")] | last
+           | (.valueFrom.configMapKeyRef // .valueFrom.secretKeyRef)
+           | "\(.name)|\(.key)"' <<<"$ds")
+         if value=$(read_kube_env "$env_kind" "$env_name" "$env_key"); then
+           config_dir=$value
+         else
+           status=$?
+           if [ "$status" -eq 2 ]; then
+             config_read_failed=1
+           fi
+         fi
+         ;;
+       value)
+         config_dir=$(jq -r '
+           .spec.template.spec.containers[] | select(.name == "node-agent")
+           | [.env[]? | select(.name == "CONFIG_DIR")] | last | .value // ""' <<<"$ds")
+         ;;
+     esac
+   fi
+
+   if [ "$config_read_failed" -ne 0 ]; then
+     echo "failed to read a CONFIG_DIR source; check permissions and retry" >&2
+   else
+     config_dir=${config_dir:-/etc/config}
+     if ! config_target=$(jq -r --arg dir "$config_dir" '
+       .spec.template.spec as $pod
+       | ($dir | if . == "/" then "/" else sub("/+$"; "") end) as $dir
+       | (if $dir == "/" then "/config.json" else $dir + "/config.json" end) as $configFile
+       | ($pod.volumes // []) as $volumes
+       | [
+           ($pod.containers[] | select(.name == "node-agent") | .volumeMounts[]?) as $m
+           | ($m.mountPath | if . == "/" then "/" else sub("/+$"; "") end) as $mount
+           | ($m.subPath // "") as $subPath
+           | ($m.subPathExpr // "") as $subPathExpr
+           | if ($subPath != "" or $subPathExpr != "") then
+               select($mount == $configFile)
+             else
+               select($mount == "/" or ($configFile | startswith($mount + "/")))
+             end
+           | (
+               $volumes[] | select(.name == $m.name)
+               | {name, configMap, secret}
+             ) as $v
+           | if $v.configMap != null and $subPathExpr == "" then
+               ($v.configMap) as $cm
+               | (if $subPath != "" then
+                    ($subPath | ltrimstr("/")) as $rel
+                    | (if (($cm.items // []) | length) > 0
+                       then ([$cm.items[]? | select(.path == $rel) | .key] | first)
+                       elif ($rel | contains("/")) then null
+                       else $rel end)
+                  else
+                    (if $mount == "/" then ($configFile | ltrimstr("/"))
+                     else ($configFile | ltrimstr($mount + "/")) end) as $rel
+                    | (if (($cm.items // []) | length) > 0
+                       then ([$cm.items[]? | select(.path == $rel) | .key] | first)
+                       elif $rel == "config.json" then "config.json"
+                       else null end)
+                  end) as $key
+               | select($key != null)
+               | {kind: "configmap", name: $cm.name, detail: $key, priority: ($mount | length)}
+             else
+               {kind: "file", name: $configFile, detail: $v.name, priority: ($mount | length)}
+             end
+         ]
+       | sort_by(.priority) | last
+       | if . == null then error("no volume mount covers " + $configFile)
+         elif .kind == "configmap" then "configmap|\(.name)|\(.detail)"
+         else "file|\(.name)|\(.detail)" end' <<<"$ds"); then
+       echo "could not resolve the file backing ${config_dir%/}/config.json; inspect the pod mounts directly" >&2
+     else
+       IFS='|' read -r config_kind config_name config_detail <<<"$config_target"
+       if [ "$config_kind" = "file" ]; then
+         echo "configuration is mounted from volume $config_detail at $config_name; inspect that mounted file inside the running pod instead of querying a ConfigMap" >&2
+       else
+         kubectl get configmap -n kubescape "$config_name" -o json \
+           | jq -r --arg key "$config_detail" '.data[$key] // empty' | jq .
+       fi
+     fi
+   fi
+   ```
+
+   The mount selector matches a directory mount under `$CONFIG_DIR`, a parent-directory mount,
+   or a file mounted at `$CONFIG_DIR/config.json` with `subPath`, and reads the ConfigMap key
+   mapped to that path (not necessarily `config.json`). It checks every mount that covers the
+   target path; if a Secret or another volume takes precedence, it directs you to that mounted
+   file instead. If it reports no match or the mount uses `subPathExpr` or another dynamic
+   mapping, inspect the pod spec and mounted file directly.
+
+   The ConfigMap query reads the ConfigMap's current value, not necessarily the file a running
+   pod loaded. A `subPath` mount (as used by the Helm chart) is not updated when the ConfigMap
+   changes after pod start. To inspect the live configuration a running pod actually read, read
+   the mounted file from each pod instead:
+
+   ```bash
+   for pod in $(kubectl get pods -n kubescape -l app.kubernetes.io/name=node-agent -o name); do
+     name=${pod#pod/}
+     echo "== $name =="
+     kubectl exec -n kubescape "$name" -c node-agent -- cat "${config_dir%/}/config.json"
+   done
+   ```
+
+
+3. Assess profile identity before rolling out. List the profiles and their instance IDs for the
+   workloads that use excluded JSON paths:
+
+   ```bash
+   kubectl get containerprofiles -A -o json \
+     | jq -r '.items[] | [.metadata.namespace, .metadata.name, .metadata.annotations["kubescape.io/instance-id"]] | @tsv'
+   ```
+
+   If `EXCLUDEJSONPATHS` changes or is newly applied, expect new profile names and a fresh
+   learning period for affected workloads.
+
+### After the upgrade
+
+1. Confirm the rollout and check startup logs from every node-agent pod. A tracer can fail on one
+   node while startup continues and another pod still logs `Started tracer`:
+
+   ```bash
+   kubectl rollout status daemonset/node-agent -n kubescape --timeout=5m \
+     || echo "rollout did not complete within 5m; collecting pod logs anyway" >&2
+   for pod in $(kubectl get pods -n kubescape -l app.kubernetes.io/name=node-agent -o name); do
+     name=${pod#pod/}
+     echo "== $name =="
+     if ! output=$(kubectl logs -n kubescape "$name" -c node-agent --prefix=true --tail=-1 2>&1); then
+       echo "$name: logs unavailable; check this pod separately" >&2
+       continue
+     fi
+     printf '%s\n' "$output" \
+       | grep -E 'load config error|not a valid namespace name|includeNamespaces has only blank|error starting tracer|Started tracer' \
+       || echo "$name: no matching log lines"
+   done
+   ```
+
+2. Check tracer activation. Each enabled tracer logs `Started tracer` with its `tracer` field at
+   info level; the exec tracer is `trace_exec`. `Started tracer` is not emitted when
+   `KS_LOGGER_LEVEL` is `warning` or `error`; verify the configured log level and restart with
+   `KS_LOGGER_LEVEL=info` before treating a missing line as evidence that the tracer did not start.
+   Inspect the output for every pod and look for `error starting tracer` as well as missing
+   `Started tracer` lines. If the exec tracer is missing while exec-dependent profiles or rules are
+   expected, look for `DEXEC` in the environment or `dExec` in the effective configuration.
+
+3. Check namespace scope. Confirm the rendered namespace variables or live filter file match the
+   namespaces you expect to monitor. Profiles and alerts for a workload in an included namespace
+   should appear and those in an excluded namespace should stop. At `KS_LOGGER_LEVEL=debug`,
+   rule-binding handling also logs `ContainerWatcher - skipping pod` for pods ignored by the
+   startup namespace lists.
+
+4. Check profile identity. Existing `ContainerProfile` names should stay the same unless the
+   instance ID changed (for example through `EXCLUDEJSONPATHS`). If new names appear for the same
+   workload, check whether a previously ignored variable changed the hash before concluding the
+   baseline was lost.
+
+### Rollback
+
+To stop a variable from taking effect without downgrading, remove it from the DaemonSet/Helm values
+(or correct it) and restart the node-agent pods. Editing `config.json` alone is not enough while a
+non-empty variable remains set. For namespace scope with a live `namespaceFilterFile`, update the
+mounted file; the agent reloads it and logs `Namespace filter updated`.
+
+To return to the previous behavior, roll back the node-agent DaemonSet/Helm release:
+
+```bash
+helm rollback <release> <previous-revision> -n kubescape
+# or, if the deployment is not managed by Helm:
+kubectl rollout undo daemonset/node-agent -n kubescape
+```
+
+A rollback restores the earlier loader, which ignores an affected variable only when its key is
+absent from `config.json`. If the file contains the corresponding key, for example `dExec`, the
+older loader also reads `DEXEC` and gives it precedence. A rollback therefore does not make such a
+variable ineffective; remove or correct it when it must not take effect. Profiles already written
+under a temporary identity stay in the cluster; remove them only after confirming no workload still
+uses them. Restoring the old identity makes the older profiles active again if they still exist.
 
 ---
 
