@@ -177,6 +177,30 @@ func main() {
 	finishShutdown := flushOTEL
 	defer func() { finishShutdown() }()
 
+	var fimManager *fimmanager.FIMManager
+	var fimStopOnce sync.Once
+	var fimStopDone chan struct{}
+	stopFIM := func() {
+		if fimManager == nil {
+			return
+		}
+		fimStopOnce.Do(func() {
+			fimStopDone = make(chan struct{})
+			go func() {
+				defer close(fimStopDone)
+				fimManager.Stop()
+			}()
+		})
+	}
+	// Drain FIM before the final telemetry flush so exporter diagnostics are
+	// included. The drain starts at the shutdown signal and overlaps cleanup.
+	defer func() {
+		stopFIM()
+		if fimStopDone != nil {
+			<-fimStopDone
+		}
+	}()
+
 	// Emit Go runtime metrics only when metrics collection is configured;
 	// avoids ~2–3 KB/hr of metric volume for deployments without telemetry.
 	if cfg.IsMetricsEnabled() {
@@ -545,7 +569,6 @@ func main() {
 	}
 
 	// Create the FIM manager
-	var fimManager *fimmanager.FIMManager
 	if cfg.EnableFIM {
 		// Initialize FIM-specific exporters
 		fimExportersConfig := cfg.FIM.GetFIMExportersConfig()
@@ -596,7 +619,6 @@ func main() {
 		if err != nil {
 			logger.L().Ctx(ctx).Fatal("error starting FIM manager", helpers.Error(err))
 		}
-		defer fimManager.Stop()
 	}
 
 	// The sandbox policy service starts as soon as the container collection
@@ -800,6 +822,7 @@ func main() {
 		logger.L().Info("Received unknown signal")
 	}
 	stopHealth()
+	stopFIM()
 	// The sandbox first: on an uninstall it removes its pinned sets, which
 	// must not wait behind the health server's drain (the grace period ends
 	// in a SIGKILL). The server is asked to stop above and joined after cleanup.
