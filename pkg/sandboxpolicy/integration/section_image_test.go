@@ -116,8 +116,8 @@ func TestUnpinnedPrivilegeImageReportsNotReady(t *testing.T) {
 // engineStatusWriter with a shared exec engine that has not started. A mixed
 // (exec + privilege) policy whose privilege section image was refused keeps
 // the more specific SectionImageNotAdmitted reason and its detail, with the
-// node state appended; an exec-only policy with nothing refused reports
-// SharedNodeNotStarted.
+// node state appended; an exec-only policy with nothing refused and no
+// selected container keeps Ready=True.
 func TestMixedPolicySectionImageRefusalThroughIdleSharedEngine(t *testing.T) {
 	idle := func(w sandboxpolicy.StatusWriter) sandboxpolicy.StatusWriter {
 		return engineStatusWriter(fakeSharedHealthEngine{health: igbackend.SharedNodeHealth{}}, w)
@@ -141,9 +141,11 @@ func TestMixedPolicySectionImageRefusalThroughIdleSharedEngine(t *testing.T) {
 		}
 	})
 
+	// SUB-10719: a node that runs none of the policy's pods has nothing to
+	// enforce; it keeps the controller's Ready while the node is not started.
 	t.Run("exec-only policy with nothing refused", func(t *testing.T) {
 		ready := reportReady(t, syncPolicyStatus(t, false, nil, idle))
-		if ready.Status != metav1.ConditionFalse || ready.Reason != "SharedNodeNotStarted" || ready.Message != "shared node not started" {
+		if ready.Status != metav1.ConditionTrue || ready.Reason != "Reconciled" || ready.Message != "No selected running containers; shared node not started (it starts on the first exec binding)" {
 			t.Fatalf("exec-only policy on an idle shared engine: %+v", ready)
 		}
 	})
