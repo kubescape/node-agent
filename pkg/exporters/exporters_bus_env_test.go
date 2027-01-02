@@ -65,3 +65,32 @@ func TestInitExporters_ConfiguredURLWinsOverEnv(t *testing.T) {
 	assert.EqualValues(t, 1, configRequests.Load())
 	assert.Zero(t, envRequests.Load())
 }
+
+func TestInitExporters_HTTPCredentialsRequireConfiguredURL(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("test-token"), 0600))
+	for _, tc := range []struct {
+		name     string
+		settings string
+	}{
+		{"token file", `"tokenFile": "` + tokenFile + `"`},
+		{"header", `"headers": [{"key":"Authorization","value":"Bearer test"}]`},
+		{"query parameter", `"queryParams": [{"key":"api-key","value":"<env>"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("API_KEY", "test")
+			envURL, envRequests := countingServer(t)
+			t.Setenv("HTTP_ENDPOINT_URL", envURL)
+			cfg := loadExportersConfig(t, `{"exporters":{"stdoutExporter":true,"httpExporterConfig":{`+tc.settings+`}}}`)
+			sendOneAlert(cfg)
+			assert.Zero(t, envRequests.Load())
+			assert.Empty(t, cfg.HTTPExporterConfig.URL)
+
+			configURL, configRequests := countingServer(t)
+			cfg.HTTPExporterConfig.URL = configURL
+			sendOneAlert(cfg)
+			assert.EqualValues(t, 1, configRequests.Load())
+			assert.Zero(t, envRequests.Load())
+		})
+	}
+}
