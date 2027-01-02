@@ -1,5 +1,15 @@
 # TTL cache migration experiments
 
+## Production migration (2026-12-29)
+
+Issue #1014 migrated all remaining production `expirable.NewLRU` call sites to the passive
+`internal/ttlcache` adapter, so production caches no longer start Hashicorp's never-exiting
+expiration goroutines. The historical latency-gate failures below were not re-run by this
+migration and remain a known performance limitation; no passing gate result is claimed.
+The full comparative microbenchmark matrix, including active versus passive eviction
+allocations, and the node-agent performance benchmark suite remain deferred follow-up work
+tracked in issue #1014.
+
 The original evaluation adapter in PR #1018 used ttlcache v3.4.1 without `Start`, callbacks, or
 loaders. For the bounded-write follow-up and measurements, see [Fixed-TTL expiration](ttlcache-expiration.md).
 
@@ -34,12 +44,13 @@ mutex/block profile attributed **99.76% of mutex contention delay** to
 synchronous purge of the entire expired batch as the cause of reader stalls.
 
 The adapter, regression tests, and experiment harness are retained as evaluation
-work. Production process-tree caching has been restored to Hashicorp pending a
-passing migration gate. All other production caches also remain on Hashicorp.
-The original evaluation did not execute system harness changes, the remaining
-migration, the complete benchmark matrix, repository-wide privileged checks, or
-the system benchmark. These historical results do not establish an accepted
-production migration or a resolution of #1014.
+work. At the time of this evaluation production process-tree caching was
+restored to Hashicorp pending a passing migration gate, and all other production
+caches also remained on Hashicorp. The original evaluation did not execute
+system harness changes, the remaining migration, the complete benchmark matrix,
+repository-wide privileged checks, or the system benchmark. These historical
+results did not establish an accepted production migration or a resolution of
+#1014; the later lifecycle migration is described at the top of this file.
 
 Passed: adapter/process-tree race and leak tests; ten repetitions of the core
 unit tests; process-tree subtree race tests; focused builds and vet; Python
@@ -116,18 +127,22 @@ stable memory plateau.
 
 ## Scope of an unsuccessful prototype
 
-If the first-write gate fails, retain the evaluation adapter and evidence for
-review while keeping Hashicorp in production. Further subsystem migration
-requires a passing gate. Local package, component, and system checks validate
-the evaluation PR; they cannot override the failed adapter latency gate or
-establish migration completion.
+At the time of the evaluation, a failed first-write gate meant retaining the
+evaluation adapter and evidence for review while keeping Hashicorp in production,
+and further subsystem migration required a passing gate. Local package,
+component, and system checks validated the evaluation PR; they could not override
+the failed adapter latency gate or establish migration completion. The
+2026-12-29 lifecycle migration described at the top of this file proceeded
+without a passing latency gate; that gate remains unresolved.
 
 ## Review follow-up (2026-10-16)
 
-Production process-tree caching is restored to the upstream Hashicorp cache.
-The passive adapter remains available only for evaluation; its synchronous
-full-batch purge is unchanged and has not passed the migration gate. The
-production dependency graph contains neither ttlcache nor goleak.
+Production process-tree caching was restored to the upstream Hashicorp cache.
+The passive adapter remains available for evaluation and now backs production
+call sites after the #1014 lifecycle migration. Its `Set` path removes at most
+one expired entry per write, while `Len` still reclaims every expired entry; it
+has not passed the migration gate. At the time of this review the production
+dependency graph contained neither ttlcache nor goleak.
 
 Parallel latency sampling now retains up to 16,384 samples per worker while
 keeping the runner's 10,000-sample minimum and sampling every 64 operations.

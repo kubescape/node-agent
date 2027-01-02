@@ -580,8 +580,8 @@ func (s *SbomManager) stampHostSbomMetadata(wipSbom *v1beta1.SBOMSyft) {
 }
 
 func (s *SbomManager) resetHostSbomCounters(sbomName string) {
-	s.failureRetries.Remove(sbomName)
-	s.crashLoopRetries.Remove(sbomName)
+	s.failureRetries.Delete(sbomName)
+	s.crashLoopRetries.Delete(sbomName)
 	s.hostSidecarFailures = 0
 }
 

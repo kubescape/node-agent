@@ -137,7 +137,7 @@ func TestManager_GetContainerProcessTree_CarriesStartTime(t *testing.T) {
 
 	impl := mgr.(*ProcessTreeManagerImpl)
 	key := treeCacheKey{containerID: containerID, pid: self}
-	impl.containerProcessTreeCache.Add(key, armotypes.Process{Comm: "cached"})
+	impl.containerProcessTreeCache.Set(key, armotypes.Process{Comm: "cached"})
 	cached, err := mgr.GetContainerProcessTree(containerID, self, true)
 	require.NoError(t, err)
 	require.Equal(t, "cached", cached.Comm)

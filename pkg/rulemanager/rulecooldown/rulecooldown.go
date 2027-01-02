@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 )
 
 type RuleCooldownConfig struct {
@@ -25,7 +25,7 @@ type RuleCooldownConfig struct {
 type RuleCooldown struct {
 	cooldownConfig RuleCooldownConfig
 	mu             sync.Mutex // makes the lookup and creation of a counter one step
-	cooldownMap    *expirable.LRU[string, *atomic.Int64]
+	cooldownMap    *ttlcache.Cache[string, *atomic.Int64]
 }
 
 func NewRuleCooldown(config RuleCooldownConfig) *RuleCooldown {
@@ -33,7 +33,7 @@ func NewRuleCooldown(config RuleCooldownConfig) *RuleCooldown {
 		logger.L().Fatal("MaxSize must be greater than 0")
 	}
 
-	cache := expirable.NewLRU[string, *atomic.Int64](config.MaxSize, nil, config.CooldownDuration)
+	cache := ttlcache.New[string, *atomic.Int64](config.MaxSize, config.CooldownDuration)
 
 	return &RuleCooldown{
 		cooldownConfig: config,
@@ -50,13 +50,13 @@ func (rc *RuleCooldown) ShouldCooldown(uniqueID string, containerID string, rule
 		return false, 1
 	}
 
-	// Add renews the expiry of an entry, so call it only for the first event:
+	// Set renews the expiry of an entry, so call it only for the first event:
 	// otherwise a rule that keeps firing would never leave its cooldown.
 	rc.mu.Lock()
 	counter, exists := rc.cooldownMap.Get(key)
 	if !exists {
 		counter = &atomic.Int64{}
-		rc.cooldownMap.Add(key, counter)
+		rc.cooldownMap.Set(key, counter)
 	}
 	rc.mu.Unlock()
 

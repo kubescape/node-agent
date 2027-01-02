@@ -3,7 +3,7 @@ package rulemanager
 import (
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"golang.org/x/sync/singleflight"
@@ -40,7 +40,7 @@ func InitServicePeerLabelResolverWithCache(k8sClient k8sclient.K8sClientInterfac
 		ttl = defaultServiceCacheTTL
 	}
 
-	cache := expirable.NewLRU[string, serviceCacheEntry](size, nil, ttl)
+	cache := ttlcache.New[string, serviceCacheEntry](size, ttl)
 	var sf singleflight.Group
 
 	utils.SetServicePeerLabels(func(namespace, name string) map[string]string {
@@ -60,12 +60,12 @@ func InitServicePeerLabelResolverWithCache(k8sClient k8sclient.K8sClientInterfac
 				// Only cache negative results for confirmed NotFound responses;
 				// transient errors (timeouts, network issues, RBAC) must not be cached.
 				if apierrors.IsNotFound(err) {
-					cache.Add(key, serviceCacheEntry{selector: nil})
+					cache.Set(key, serviceCacheEntry{selector: nil})
 				}
 				return nil, nil
 			}
 			if svc == nil {
-				cache.Add(key, serviceCacheEntry{selector: nil})
+				cache.Set(key, serviceCacheEntry{selector: nil})
 				return nil, nil
 			}
 
@@ -77,7 +77,7 @@ func InitServicePeerLabelResolverWithCache(k8sClient k8sclient.K8sClientInterfac
 			}
 
 			copied := copyLabels(selector)
-			cache.Add(key, serviceCacheEntry{selector: copied})
+			cache.Set(key, serviceCacheEntry{selector: copied})
 			return copyLabels(copied), nil
 		})
 

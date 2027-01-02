@@ -11,11 +11,11 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	sbomscanner "github.com/kubescape/node-agent/pkg/sbomscanner/v1"
@@ -118,12 +118,12 @@ func (f *fakeScannerClient) ScanHostFilesystem(_ context.Context, _ sbomscanner.
 func (f *fakeScannerClient) Ready() bool  { return true }
 func (f *fakeScannerClient) Close() error { return nil }
 
-func newFailureRetries() *expirable.LRU[string, int] {
-	return expirable.NewLRU[string, int](maxFailureRetryEntries, nil, failureRetryTTL)
+func newFailureRetries() *ttlcache.Cache[string, int] {
+	return ttlcache.New[string, int](maxFailureRetryEntries, failureRetryTTL)
 }
 
-func newCrashLoopRetries() *expirable.LRU[string, int] {
-	return expirable.NewLRU[string, int](maxFailureRetryEntries, nil, crashLoopRetryTTL)
+func newCrashLoopRetries() *ttlcache.Cache[string, int] {
+	return ttlcache.New[string, int](maxFailureRetryEntries, crashLoopRetryTTL)
 }
 
 func newTestManager(fake *fakeSbomClient, version string) *SbomManager {
@@ -643,8 +643,8 @@ func Test_processContainerWithMetadata_CrashLoopBackstopSurvivesSparseCadence(t 
 		metrics:          metricsmanager.NewMetricsNoop(),
 		version:          "v2.0.0",
 		scannerMemLimit:  4096,
-		failureRetries:   expirable.NewLRU[string, int](maxFailureRetryEntries, nil, 5*time.Millisecond),
-		crashLoopRetries: expirable.NewLRU[string, int](maxFailureRetryEntries, nil, 5*time.Second),
+		failureRetries:   ttlcache.New[string, int](maxFailureRetryEntries, 5*time.Millisecond),
+		crashLoopRetries: ttlcache.New[string, int](maxFailureRetryEntries, 5*time.Second),
 		busyRetries:      newFailureRetries(),
 	}
 

@@ -1,4 +1,4 @@
-// Package ttlcache provides an experimental passive, fixed-TTL LRU cache.
+// Package ttlcache provides a passive, fixed-TTL LRU cache.
 // It starts no goroutines. Expired entries are unreadable immediately, but can
 // retain references until a subsequent write, Len, DeleteAll, or disposal.
 package ttlcache

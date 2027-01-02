@@ -12,11 +12,11 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/contextdetection"
 	"github.com/kubescape/node-agent/pkg/contextdetection/detectors"
@@ -70,7 +70,7 @@ type RuleManager struct {
 	rulePolicyValidator  *RulePolicyValidator
 	mntnsRegistry        contextdetection.Registry
 	detectorManager      *detectors.DetectorManager
-	alertLogDedup        *expirable.LRU[string, struct{}]
+	alertLogDedup        *ttlcache.Cache[string, struct{}]
 	alertLogDedupMu      sync.Mutex
 }
 
@@ -113,7 +113,7 @@ func CreateRuleManager(
 		rulePolicyValidator: rulePolicyValidator,
 		mntnsRegistry:       mntnsRegistry,
 		detectorManager:     detectorManager,
-		alertLogDedup:       expirable.NewLRU[string, struct{}](1000, nil, 60*time.Second),
+		alertLogDedup:       ttlcache.New[string, struct{}](1000, 60*time.Second),
 	}
 
 	r.ruleFailureCreator = ruleadapters.NewRuleFailureCreator(enricher, dnsManager, adapterFactory, armotypes.AlertSourcePlatformK8sAgent, agentVersion, &r.containerIdToPid)
@@ -479,9 +479,9 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			// Dedup key includes eventType to avoid collapsing distinct alert types.
 			dedupKey := rule.ID + "|" + enrichedEvent.ContainerID + "|" + string(eventType)
 			rm.alertLogDedupMu.Lock()
-			alreadySeen := rm.alertLogDedup.Contains(dedupKey)
+			alreadySeen := rm.alertLogDedup.Has(dedupKey)
 			if !alreadySeen {
-				rm.alertLogDedup.Add(dedupKey, struct{}{})
+				rm.alertLogDedup.Set(dedupKey, struct{}{})
 			}
 			rm.alertLogDedupMu.Unlock()
 			if !alreadySeen {

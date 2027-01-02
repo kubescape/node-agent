@@ -30,12 +30,12 @@ import (
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/distribution/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/objectcache"
@@ -107,12 +107,12 @@ type SbomManager struct {
 	// to maxScanRetries. TTL'd so short-lived images don't leak entries; a failure gap wider than
 	// failureRetryTTL resets the count, so this bounds a tight failure cadence, not every possible
 	// one. Crossing this threshold alone never produces TooLarge -- see crashLoopRetries.
-	failureRetries *expirable.LRU[string, int]
+	failureRetries *ttlcache.Cache[string, int]
 	// crashLoopRetries counts scanner crashes per sbomName (handleScannerCrash only, unaffected
 	// by interleaved generic failures), on crashLoopRetryTTL rather than failureRetryTTL, so it
 	// is the sole path to a TooLarge classification and survives the wider gaps a slow-cadence
 	// crash loop needs.
-	crashLoopRetries *expirable.LRU[string, int]
+	crashLoopRetries *ttlcache.Cache[string, int]
 	// hostSidecarFailures counts consecutive POST-DISPATCH sidecar failures for the host
 	// SBOM. It is deliberately a separate counter from crashLoopRetries and never feeds it:
 	// crashLoopRetries is the one mechanism that can pin an SBOM into the TooLarge one-way
@@ -128,7 +128,7 @@ type SbomManager struct {
 	// busyRetries counts the bounded ErrScannerBusy retries per sbomName on the container
 	// path. Busy is not a failure, so it gets its own budget rather than consuming
 	// failureRetries -- which would let contention alone push an image to Incomplete.
-	busyRetries *expirable.LRU[string, int]
+	busyRetries *ttlcache.Cache[string, int]
 	// busyPending reserves each image throughout backoff and worker-pool queuing.
 	busyPending     map[string]chan struct{}
 	busyMu          sync.Mutex
@@ -218,9 +218,9 @@ func CreateSbomManager(ctx context.Context, cfg config.Config, socketPath string
 		version:            packageVersion("github.com/anchore/syft"),
 		scannerClient:      scannerClient,
 		scannerMemLimit:    scannerMemLimit,
-		failureRetries:     expirable.NewLRU[string, int](maxFailureRetryEntries, nil, failureRetryTTL),
-		crashLoopRetries:   expirable.NewLRU[string, int](maxFailureRetryEntries, nil, crashLoopRetryTTL),
-		busyRetries:        expirable.NewLRU[string, int](maxFailureRetryEntries, nil, failureRetryTTL),
+		failureRetries:     ttlcache.New[string, int](maxFailureRetryEntries, failureRetryTTL),
+		crashLoopRetries:   ttlcache.New[string, int](maxFailureRetryEntries, crashLoopRetryTTL),
+		busyRetries:        ttlcache.New[string, int](maxFailureRetryEntries, failureRetryTTL),
 		pendingScans:       make(map[string]pendingScan),
 		failureReporter:    failureReporter,
 		metrics:            metrics,
@@ -667,9 +667,9 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 	}
 
 	// prepare the SBOM
-	s.failureRetries.Remove(sbomName)
-	s.crashLoopRetries.Remove(sbomName)
-	s.busyRetries.Remove(sbomName)
+	s.failureRetries.Delete(sbomName)
+	s.crashLoopRetries.Delete(sbomName)
+	s.busyRetries.Delete(sbomName)
 	delete(wipSbom.Annotations, NodeNameMetadataKey)
 	wipSbom.Spec.Metadata.Report.CreatedAt = wipSbom.CreationTimestamp
 	wipSbom.Spec.Metadata.Tool.Name = "syft"
@@ -736,7 +736,7 @@ func (s *SbomManager) handleScannerCrash(sbomName string, notif containercollect
 	// admission contention, so any busy-retry count from an earlier cycle
 	// must not carry forward.
 	if s.busyRetries != nil {
-		s.busyRetries.Remove(sbomName)
+		s.busyRetries.Delete(sbomName)
 	}
 	retryCount := s.incrementFailureCount(sbomName)
 	crashLoopCount := s.incrementCrashLoopCount(sbomName)
@@ -788,10 +788,10 @@ func (s *SbomManager) scheduleBusyRetry(sbomName string, retry func()) bool {
 	attempt, _ := s.busyRetries.Get(sbomName)
 	attempt++
 	if attempt > busyRetryMaxAttempts {
-		s.busyRetries.Remove(sbomName)
+		s.busyRetries.Delete(sbomName)
 		return false
 	}
-	s.busyRetries.Add(sbomName, attempt)
+	s.busyRetries.Set(sbomName, attempt)
 	if s.busyPending == nil {
 		s.busyPending = make(map[string]chan struct{})
 	}
@@ -938,9 +938,9 @@ func (s *SbomManager) incrementFailureCount(sbomName string) int {
 	count, _ := s.failureRetries.Get(sbomName)
 	count++
 	if count >= maxScanRetries {
-		s.failureRetries.Remove(sbomName)
+		s.failureRetries.Delete(sbomName)
 	} else {
-		s.failureRetries.Add(sbomName, count)
+		s.failureRetries.Set(sbomName, count)
 	}
 	return count
 }
@@ -954,9 +954,9 @@ func (s *SbomManager) incrementCrashLoopCount(sbomName string) int {
 	count, _ := s.crashLoopRetries.Get(sbomName)
 	count++
 	if count >= maxScanRetries {
-		s.crashLoopRetries.Remove(sbomName)
+		s.crashLoopRetries.Delete(sbomName)
 	} else {
-		s.crashLoopRetries.Add(sbomName, count)
+		s.crashLoopRetries.Set(sbomName, count)
 	}
 	return count
 }
@@ -981,7 +981,7 @@ func (s *SbomManager) handleGenericFailure(sbomName string) {
 	// by Requirement 3's mechanical check) to carry a field only the
 	// container path otherwise uses.
 	if s.busyRetries != nil {
-		s.busyRetries.Remove(sbomName)
+		s.busyRetries.Delete(sbomName)
 	}
 	if s.incrementFailureCount(sbomName) < maxScanRetries {
 		return

@@ -7,8 +7,8 @@ import (
 
 	"github.com/armosec/armoapi-go/armotypes"
 	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	"github.com/kubescape/node-agent/internal/ttlcache"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/contextdetection/detectors"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
@@ -53,7 +53,7 @@ func newAlertingRuleManager() (*RuleManager, *alertCapturingExporter) {
 		exporter:           exporter,
 		metrics:            &profileGateMetrics{},
 		ruleCooldown:       rulecooldown.NewRuleCooldown(rulecooldown.RuleCooldownConfig{Disabled: true, MaxSize: 1}),
-		alertLogDedup:      expirable.NewLRU[string, struct{}](1, nil, 0),
+		alertLogDedup:      ttlcache.New[string, struct{}](1, 0),
 		ruleFailureCreator: profileGateFailureCreator{},
 	}
 	return rm, exporter
